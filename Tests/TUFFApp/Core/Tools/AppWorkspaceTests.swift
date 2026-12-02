@@ -73,6 +73,27 @@ import TUFFInferenceTypes
         #expect(try String(contentsOf: outside, encoding: .utf8) == "fixture")
     }
 
+    @Test func reviewedEditsNeverOverwriteChangedOrNewlyCreatedFiles() throws {
+        let (base, root) = try fixture()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let files = AppWorkspaceFiles(root: root.path)
+        try files.write("existing", content: "first")
+        var review = AppWorkspaceReview()
+        _ = try review.propose(root: root.path, path: "existing", replacing: "first", with: "second")
+        _ = try review.propose(root: root.path, path: "existing", replacing: "second", with: "third")
+        _ = try review.propose(root: root.path, path: "new", with: "proposed")
+        #expect(review.edits.count == 2)
+        #expect(review.proposedText(root: root.path, path: "existing") == "third")
+        #expect(try files.read("existing") == "first")
+        try files.write("existing", content: "external edit")
+        try files.write("new", content: "external creation")
+        for edit in review.edits {
+            #expect(throws: AppWorkspaceFiles.Failure.self) { try review.resolve(edit.id, apply: true) }
+        }
+        #expect(try files.read("existing") == "external edit")
+        #expect(try files.read("new") == "external creation")
+    }
+
     @Test func oldCapabilitiesDecodeWithNewPermissionsOff() throws {
         let saved = Data(#"{"web":true,"files":true}"#.utf8)
         let capabilities = try JSONDecoder().decode(AppChatCapabilities.self, from: saved)

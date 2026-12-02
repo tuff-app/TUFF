@@ -634,6 +634,7 @@ public final class AppModel {
         self.toolStore.indexInSandbox = settings.runFilesInSandbox
         self.settingsStore.fileSearchEnabled = settings.fileSearchEnabled
         self.settingsStore.codingWriteEnabled = settings.codingWriteEnabled
+        self.settingsStore.codingReviewEnabled = settings.codingReviewEnabled
         self.settingsStore.codingCommandEnabled = settings.codingCommandEnabled
         self.settingsStore.codingNetworkEnabled = settings.codingNetworkEnabled
         self.settingsStore.codingFolderID = settings.codingFolderID
@@ -1057,6 +1058,9 @@ public final class AppModel {
             error = nil
         }
         endConversationSession(record.id)
+        #if os(macOS)
+        workspaceReviews.removeValue(forKey: record.id)
+        #endif
         conversationStore.deleteConversation(id: record.id)
         applySelectedConversationModelBinding()
     }
@@ -2912,6 +2916,7 @@ public final class AppModel {
             toolStore.indexInSandbox = settings.runFilesInSandbox
             settingsStore.fileSearchEnabled = settings.fileSearchEnabled
             settingsStore.codingWriteEnabled = settings.codingWriteEnabled
+            settingsStore.codingReviewEnabled = settings.codingReviewEnabled
             settingsStore.codingCommandEnabled = settings.codingCommandEnabled
             settingsStore.codingNetworkEnabled = settings.codingNetworkEnabled
             settingsStore.codingFolderID = settings.codingFolderID
@@ -3060,6 +3065,7 @@ public final class AppModel {
         settings.runFilesInSandbox = settingsStore.runFilesInSandbox
         settings.fileSearchEnabled = settingsStore.fileSearchEnabled
         settings.codingWriteEnabled = settingsStore.codingWriteEnabled
+        settings.codingReviewEnabled = settingsStore.codingReviewEnabled
         settings.codingCommandEnabled = settingsStore.codingCommandEnabled
         settings.codingNetworkEnabled = settingsStore.codingNetworkEnabled
         settings.codingFolderID = settingsStore.codingFolderID
@@ -3456,24 +3462,39 @@ public final class AppModel {
         // starting waits for it. Nothing else starts it.
         if webInSandbox, capabilities.web { startSandbox() }
         #endif
-        let workspace = selectedCodingFolder?.path
+        let workspace = codingWorkspacePath
+        let reviewEdits = codingEditMode == .review
         var toolLimits = AppToolLimits.standard
         if capabilities.fileWrite || capabilities.command { toolLimits.maximumToolRounds = 12 }
         let runner = AppAnswerRunner(
             client: scopedClient,
             toolbox: toolStore.makeToolbox(provider: settingsStore.searchProvider, limits: toolLimits,
                                        webInSandbox: webInSandbox, workspace: workspace,
-                                       workspaceWrite: capabilities.fileWrite, commandNetwork: capabilities.commandNetwork,
+                                       workspaceWrite: capabilities.fileWrite && !reviewEdits, commandNetwork: capabilities.commandNetwork,
+                                       wholeMacSearch: workspace == "/",
+                                       reviewCoding: { [weak self] call in
+                guard reviewEdits else { return nil }
+                guard let self, let workspace else {
+                    throw AppToolValidationError("Workspace review is unavailable.")
+                }
+                #if os(macOS)
+                return try await self.reviewCoding(call, root: workspace, conversationID: conversationID)
+                #else
+                return nil
+                #endif
+            },
                                        codingAllowed: { [weak self] call in
                 await MainActor.run {
-                    guard let self, self.selectedCodingFolder?.path == workspace else { return false }
+                    guard let self, self.codingWorkspacePath == workspace else { return false }
                     let current = self.effectiveChatCapabilities
                     switch call {
                     case .listFiles, .readFile: return current.workspaceRead
-                    case .writeFile, .editFile: return current.fileWrite
+                    case .writeFile, .editFile: return current.fileWrite && self.codingEditMode == (reviewEdits ? .review : .immediate)
                     case .runCommand:
-                        return current.command && (!capabilities.fileWrite || current.fileWrite)
+                        return current.command && (!capabilities.fileWrite
+                            || current.fileWrite && self.codingEditMode == (reviewEdits ? .review : .immediate))
                             && (!capabilities.commandNetwork || current.commandNetwork)
+                    case .searchFiles: return current.files
                     default: return false
                     }
                 }
@@ -3542,6 +3563,9 @@ public final class AppModel {
     public func editMessage(_ turn: AppChatTurn) -> Bool {
         guard canRewind(to: turn) else { return false }
         guard let removed = conversationStore.truncate(from: turn.id) else { return false }
+        #if os(macOS)
+        if let id = conversationStore.selectedConversationID { workspaceReviews.removeValue(forKey: id) }
+        #endif
         releaseTranscriptImages()
         clearImages()
         clearDocuments()
@@ -3750,11 +3774,18 @@ public final class AppModel {
         let effective = loadedRuntimeKey ?? currentRuntimeKey
         let instructions = AppToolCatalog.systemInstructions(
             for: capabilities, currentDate: Self.toolDate())
-        let workspaceInstruction: String
-        if capabilities.workspaceRead || capabilities.fileWrite || capabilities.command, let folder = selectedCodingFolder {
-            workspaceInstruction = "The selected coding workspace is \(String(reflecting: AppFileNameText.safe(folder.path))). list_files, read_file, write_file and edit_file use paths relative to that workspace; search_files can search all selected folders."
-        } else { workspaceInstruction = "" }
-        let systemPrompt = [effectiveSystemPrompt ?? "", instructions, workspaceInstruction]
+        var workspaceInstructions: [String] = []
+        if capabilities.workspaceRead, let workspace = codingWorkspacePath {
+            if workspace == "/" {
+                workspaceInstructions.append("The user has chosen Whole Mac file access. The workspace root is /. The user's home folder is \(String(reflecting: NSHomeDirectory())). search_files uses Spotlight. File tools accept absolute paths or paths relative to /.")
+            } else {
+                workspaceInstructions.append("The selected coding workspace is \(String(reflecting: AppFileNameText.safe(workspace))). File tools use paths relative to that workspace. search_files searches all selected folders.")
+            }
+            if capabilities.fileWrite, codingEditMode == .review {
+                workspaceInstructions.append("write_file and edit_file propose changes for user review. read_file can read those proposals. Report them as proposed, since only the user can apply them. Shell commands, if available, see the current disk contents and have read-only access.")
+            }
+        }
+        let systemPrompt = ([effectiveSystemPrompt ?? "", instructions] + workspaceInstructions)
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
         let request = AppGenerationRequest(
             modelDirectory: URL(fileURLWithPath: modelPathText),
@@ -3981,14 +4012,17 @@ public final class AppModel {
         if isAppleSelected { return .none }
         let support = toolSupport
         guard support.allowsTools else { return .none }
+        let fileAccess = settingsStore.fileSearchEnabled
+        let path = codingWorkspacePath
+        let workspace = fileAccess && path != nil
+        let commands = workspace && path != "/" && settingsStore.codingCommandEnabled
         return AppChatCapabilities(
             web: settingsStore.webSearchEnabled && !isWebSearchPaused,
-            files: settingsStore.fileSearchEnabled && !toolStore.folders.isEmpty,
-            workspaceRead: settingsStore.fileSearchEnabled && selectedCodingFolder != nil,
-            fileWrite: settingsStore.fileSearchEnabled && selectedCodingFolder != nil && settingsStore.codingWriteEnabled,
-            command: settingsStore.fileSearchEnabled && selectedCodingFolder != nil && settingsStore.codingCommandEnabled,
-            commandNetwork: settingsStore.fileSearchEnabled && selectedCodingFolder != nil
-                && settingsStore.codingCommandEnabled && settingsStore.codingNetworkEnabled)
+            files: fileAccess && (path == "/" || !toolStore.folders.isEmpty),
+            workspaceRead: workspace,
+            fileWrite: workspace && codingEditMode != .readOnly,
+            command: commands,
+            commandNetwork: commands && settingsStore.codingNetworkEnabled)
     }
 
     public var toolSupport: AppToolSupport {
@@ -4159,14 +4193,103 @@ public final class AppModel {
         guard let id = settingsStore.codingFolderID else { return nil }
         return toolStore.folders.first { $0.id.uuidString == id }
     }
+    public static let wholeMacWorkspaceID = "whole-mac"
+
+    private var codingWorkspacePath: String? {
+        #if os(macOS)
+        if codingFolderID == Self.wholeMacWorkspaceID { return "/" }
+        #endif
+        return selectedCodingFolder?.path
+    }
+
     public var codingFolderID: String {
-        get { selectedCodingFolder?.id.uuidString ?? "" }
-        set { settingsStore.codingFolderID = newValue; persistSettings() }
+        get {
+            if settingsStore.codingFolderID == Self.wholeMacWorkspaceID { return Self.wholeMacWorkspaceID }
+            return selectedCodingFolder?.id.uuidString ?? ""
+        }
+        set {
+            guard newValue != codingFolderID else { return }
+            if newValue == Self.wholeMacWorkspaceID {
+                // Entering a broader scope is separate from granting write
+                // access to it, even if the previous folder allowed writes.
+                settingsStore.codingWriteEnabled = false
+                settingsStore.codingReviewEnabled = false
+            }
+            settingsStore.codingFolderID = newValue
+            persistSettings()
+        }
     }
+
+    public enum CodingEditMode: String, CaseIterable {
+        case readOnly, review, immediate
+    }
+
+    public var codingEditMode: CodingEditMode {
+        get {
+            guard settingsStore.codingWriteEnabled else { return .readOnly }
+            return settingsStore.codingReviewEnabled ? .review : .immediate
+        }
+        set {
+            settingsStore.codingWriteEnabled = newValue != .readOnly
+            settingsStore.codingReviewEnabled = newValue == .review
+            persistSettings()
+        }
+    }
+
     public var codingWriteEnabled: Bool {
-        get { settingsStore.codingWriteEnabled }
-        set { settingsStore.codingWriteEnabled = newValue; persistSettings() }
+        get { codingEditMode != .readOnly }
+        set { codingEditMode = newValue ? .immediate : .readOnly }
     }
+
+    #if os(macOS)
+    private var workspaceReviews: [UUID: AppWorkspaceReview] = [:]
+
+    public var workspaceEdits: [AppWorkspaceEdit] {
+        guard let id = conversationStore.selectedConversationID else { return [] }
+        return workspaceReviews[id]?.edits ?? []
+    }
+
+    public func canApplyWorkspaceEdit(_ edit: AppWorkspaceEdit) -> Bool {
+        !isSelectedConversationRunning && codingWorkspacePath == edit.root
+            && settingsStore.fileSearchEnabled && codingEditMode != .readOnly
+    }
+
+    public func resolveWorkspaceEdit(_ edit: AppWorkspaceEdit, apply: Bool) throws {
+        guard !isSelectedConversationRunning, let id = conversationStore.selectedConversationID,
+              var review = workspaceReviews[id] else { return }
+        if apply, !canApplyWorkspaceEdit(edit) {
+            throw AppWorkspaceFiles.Failure("Select this workspace and enable editing to apply the change.")
+        }
+        try review.resolve(edit.id, apply: apply)
+        workspaceReviews[id] = review.edits.isEmpty ? nil : review
+        if apply, !toolStore.folders.isEmpty { toolStore.reindex() }
+    }
+
+    private func reviewCoding(_ call: AppValidatedToolCall, root: String, conversationID: UUID) throws -> String? {
+        let capabilities = effectiveChatCapabilities
+        guard let run = activeAnswerRuns[conversationID], !run.cancellationPending,
+              codingWorkspacePath == root, codingEditMode == .review, capabilities.fileWrite else {
+            throw AppToolValidationError("Workspace review access changed while this answer was running.")
+        }
+        var review = workspaceReviews[conversationID] ?? AppWorkspaceReview()
+        let result: String
+        switch call {
+        case .readFile(let path, let start, let count):
+            return review.proposedText(root: root, path: path).map {
+                AppToolStore.numberedLines($0, startLine: start, lineCount: count)
+            }
+        case .writeFile(let path, let content):
+            result = try review.propose(root: root, path: path, with: content)
+        case .editFile(let path, let old, let new):
+            result = try review.propose(root: root, path: path, replacing: old, with: new)
+        default:
+            return nil
+        }
+        workspaceReviews[conversationID] = review.edits.isEmpty ? nil : review
+        return result
+    }
+    #endif
+
     public var codingCommandEnabled: Bool {
         get { settingsStore.codingCommandEnabled }
         set { settingsStore.codingCommandEnabled = newValue; persistSettings() }

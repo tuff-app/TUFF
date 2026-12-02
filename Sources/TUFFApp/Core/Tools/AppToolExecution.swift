@@ -343,8 +343,8 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                             characterLimit: Int) -> AppToolResult {
         guard !passages.isEmpty else {
             return AppToolResult(callID: call.id, name: call.name, status: .succeeded,
-                                 modelText: "No passages in the selected folders matched \"\(query)\".",
-                                 summary: "No matching passages")
+                                 modelText: "No local files matched \"\(query)\".",
+                                 summary: "No matching files")
         }
         var blocks: [String] = []
         var ids: [Int] = []
@@ -365,7 +365,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
         }
         let files = Set(passages.map(\.filePath)).count
         return AppToolResult(callID: call.id, name: call.name, status: .succeeded,
-                             modelText: "Passages from the selected folders for \"\(query)\":\n\n"
+                             modelText: "Local file results for \"\(query)\":\n\n"
                                 + blocks.joined(separator: "\n\n"),
                              summary: "\(passages.count) passage\(passages.count == 1 ? "" : "s") from \(files) file\(files == 1 ? "" : "s")",
                              sourceIDs: ids)

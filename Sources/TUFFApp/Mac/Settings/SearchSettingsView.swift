@@ -70,7 +70,7 @@ struct SearchSettingsView: View {
                         + "and deletes its index of them.",
                      symbol: "folder", confirm: "Remove All") {
             model.toolStore.removeAllFolders()
-            model.fileSearchEnabled = false
+            if model.codingFolderID != AppModel.wholeMacWorkspaceID { model.fileSearchEnabled = false }
         }
     }
 

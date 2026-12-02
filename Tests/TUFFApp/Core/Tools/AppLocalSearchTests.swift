@@ -89,6 +89,64 @@ import Testing
         #expect(code.first?.displayName == "Pump.swift")
     }
 
+    @Test func searchFindsAnExactFilenameAheadOfContentMatches() async throws {
+        let box = try Self.sandbox()
+        defer { box.cleanUp() }
+        try box.write("project/Design.md", "Layout.")
+        try box.write("similar-Design.md", "Other notes.")
+        try box.write("notes.md", "The document is called Design.md.")
+        _ = try await box.indexer.update(box.folder)
+        let results = try await box.index.search("design.md", folders: [box.folder], limit: 3)
+        #expect(results.first?.displayName == "Design.md")
+        #expect(results.last?.displayName == "notes.md")
+    }
+
+    @Test func aFilenameMatchCarriesTheFilesText() async throws {
+        let box = try Self.sandbox()
+        defer { box.cleanUp() }
+        try box.write("budget.txt", "Rent is 1200 a month.")
+        _ = try await box.indexer.update(box.folder)
+        let results = try await box.index.search("budget", folders: [box.folder], limit: 1)
+        #expect(results.count == 1)
+        #expect(results.first?.displayName == "budget.txt")
+        #expect(results.first?.text.contains("Rent is 1200") == true)
+    }
+
+    @Test func spotlightRanksExactNamesAndExcludesUnreadablePaths() async throws {
+        let box = try Self.sandbox()
+        defer { box.cleanUp() }
+        try box.write("design-notes.md", "Find this by filename.")
+        try box.write("design.md", "Exact filename.")
+        let root = try #require(canonicalPath(box.root.path))
+        let exact = root + "/design.md"
+        let link = root + "/link.md"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: exact)
+        let paths = [root + "/design-notes.md", exact, link, root + "/missing.md"]
+        let runner = SpotlightFixture(output: paths.joined(separator: "\0") + "\0")
+        let results = try await AppSpotlightSearch.search("design", limit: 4, runner: runner)
+        #expect(results.map(\.displayName) == ["design-notes.md", "design.md"])
+        let exactResults = try await AppSpotlightSearch.search("design.md", limit: 4, runner: runner)
+        #expect(exactResults.map(\.filePath) == [exact])
+    }
+
+    private struct SpotlightFixture: SandboxProcessRunning {
+        let output: String
+
+        func run(executable: String, arguments: [String], timeout: TimeInterval) async throws -> SandboxProcessResult {
+            #expect(executable == "/usr/bin/mdfind")
+            #expect(arguments.first == "-0")
+            if arguments.last == #"kMDItemFSName == "design.md"cd"# {
+                let result = output.split(separator: "\0").first { $0.hasSuffix("/design.md") }
+                return SandboxProcessResult(status: 0, output: result.map { String($0) + "\0" } ?? "")
+            }
+            return SandboxProcessResult(status: 0, output: output)
+        }
+
+        func runBlocking(executable: String, arguments: [String], timeout: TimeInterval) -> SandboxProcessResult? {
+            nil
+        }
+    }
+
     @Test func changedAndDeletedFilesAreUpdatedIncrementally() async throws {
         let box = try Self.sandbox()
         defer { box.cleanUp() }

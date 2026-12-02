@@ -1,9 +1,10 @@
 # Web and Files search
 
 The globe and folder buttons under the message box let the model search the
-web or folders you choose. Both are off until you click them on, and they
-light up while on. Right-click the folder button to choose folders. Answers
-show what was searched and cite their sources with numbers you can click.
+web or your files. Click the globe to turn web search on. Click the folder to
+add folders, turn file access on and choose a workspace. Both are off until you
+turn them on, and they light up while on. Answers show what was searched and
+cite their sources with numbers you can click.
 
 Search results can be wrong, or written to mislead a model. They can't turn
 on tools or reach other folders, but check the sources on anything that
@@ -36,7 +37,7 @@ can pause web search automatically while you're offline.
 
 ## Files
 
-Files only reads folders you add. TUFF keeps a small text index in
+Files only reads folders you add, unless you choose Whole Mac (below). TUFF keeps a small text index in
 `~/Library/Caches/TUFF/LocalSearch` (no embedding model) covering text,
 Markdown, code, CSV, JSON, YAML and PDF. It skips hidden and build folders,
 links, and big files, and pauses while the model is answering. Removing a
@@ -58,8 +59,12 @@ Search has been checked with real tool rounds on every model except GPT-OSS
 Local Files alone never grants raw file access. Choose a workspace from the
 folders in the Files panel (the default is None); only then can the model list
 directories and read UTF-8 files there, hidden files included, alongside the
-existing search across all selected folders. Write and edit, command execution,
-and command network access have separate switches; all three default off.
+existing search across all selected folders. **File edits** sets what writes and edits do:
+Read Only (the default), Review Changes or Apply Immediately. In Review Changes
+the model's writes become proposals shown as a diff under the answer, and
+nothing changes on disk until you click Apply. A proposal is refused if the file
+changed on disk after the model read it. Command execution and command network
+access have separate switches; both default off.
 The workspace and switches apply to the next answer, and their controls are
 unavailable while it runs. A saved tool round records what happened; it does
 not grant a later answer permission. File reads and writes use relative paths,
@@ -74,6 +79,12 @@ build and editor configuration. TUFF blocks `.git` (hooks, `core.fsmonitor`
 and other configuration) in both tools and commands, but cannot block these,
 so review changes to such files before running a build, opening the folder in
 an editor that trusts it, or letting a direnv-style tool load it.
+
+**Whole Mac** is a workspace choice that needs confirmation. Search then uses
+Spotlight instead of TUFF's index, and the model can read any file TUFF has
+permission to open, by absolute path. It starts in Read Only; if you choose
+Apply Immediately the model can write anywhere TUFF can, except `.git`, so
+Review Changes is the safer choice. Commands are not available with Whole Mac.
 
 Answers with write or command access can use up to 12 tool rounds, subject to
 the existing total tool-time and context limits.

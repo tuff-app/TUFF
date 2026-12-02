@@ -35,10 +35,11 @@ import TUFFModelCatalog
     @Test func workspacePermissionsDefaultOffAndPersist() throws {
         let data = try JSONEncoder().encode(MacAppSettings())
         var old = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        for key in ["codingWriteEnabled", "codingCommandEnabled", "codingNetworkEnabled", "codingFolderID"] { old.removeValue(forKey: key) }
+        for key in ["codingWriteEnabled", "codingReviewEnabled", "codingCommandEnabled", "codingNetworkEnabled", "codingFolderID"] { old.removeValue(forKey: key) }
         var settings = try JSONDecoder().decode(MacAppSettings.self, from: JSONSerialization.data(withJSONObject: old))
-        #expect(!settings.codingWriteEnabled && !settings.codingCommandEnabled && !settings.codingNetworkEnabled)
+        #expect(!settings.codingWriteEnabled && !settings.codingReviewEnabled && !settings.codingCommandEnabled && !settings.codingNetworkEnabled)
         settings.codingWriteEnabled = true
+        settings.codingReviewEnabled = true
         settings.codingCommandEnabled = true
         settings.codingNetworkEnabled = true
         settings.codingFolderID = UUID().uuidString

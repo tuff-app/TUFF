@@ -200,6 +200,7 @@ struct MacAppSettings: Codable, Equatable, Sendable {
     var runFilesInSandbox: Bool = false
     var fileSearchEnabled: Bool = false
     var codingWriteEnabled: Bool = false
+    var codingReviewEnabled: Bool = false
     var codingCommandEnabled: Bool = false
     var codingNetworkEnabled: Bool = false
     var codingFolderID: String? = nil
@@ -273,7 +274,7 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         case runWebInSandbox
         case runFilesInSandbox
         case fileSearchEnabled
-        case codingWriteEnabled, codingCommandEnabled, codingNetworkEnabled, codingFolderID
+        case codingWriteEnabled, codingReviewEnabled, codingCommandEnabled, codingNetworkEnabled, codingFolderID
         case searchProvider
     }
 
@@ -388,6 +389,7 @@ struct MacAppSettings: Codable, Equatable, Sendable {
             fileSearchEnabled = try container.decodeIfPresent(
                 Bool.self, forKey: .fileSearchEnabled) ?? false
             codingWriteEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingWriteEnabled) ?? false
+            codingReviewEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingReviewEnabled) ?? false
             codingCommandEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingCommandEnabled) ?? false
             codingNetworkEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingNetworkEnabled) ?? false
             codingFolderID = try container.decodeIfPresent(String.self, forKey: .codingFolderID)

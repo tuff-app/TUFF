@@ -113,7 +113,7 @@ public enum AppToolCatalog {
             searchTool(.readWebpage, "Read a web page returned by web_search or named by the user.", "url")
         }
         if capabilities.files {
-            searchTool(.searchFiles, "Search the user's selected folders.", "query")
+            searchTool(.searchFiles, "Find local files by name or content.", "query")
         }
         func codingTool(_ name: AppToolName, _ description: String, _ fields: [String]) {
             var properties: [String: JSONValue] = [:]

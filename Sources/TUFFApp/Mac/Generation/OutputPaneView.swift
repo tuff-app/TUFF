@@ -25,7 +25,7 @@ struct OutputPaneView: View {
 
     var body: some View {
         Group {
-            if model.hasOutputTranscript {
+            if model.hasOutputTranscript || !model.workspaceEdits.isEmpty {
                 transcript
             } else {
                 placeholder
@@ -66,6 +66,9 @@ struct OutputPaneView: View {
                     }
                     if model.hasLiveMessage {
                         liveMessage.id(model.runIdentity)
+                    }
+                    if !model.workspaceEdits.isEmpty {
+                        WorkspaceChangesView(model: model)
                     }
                     // The scroll target. Anchoring on the last message instead
                     // stopped short whenever that message was taller than the

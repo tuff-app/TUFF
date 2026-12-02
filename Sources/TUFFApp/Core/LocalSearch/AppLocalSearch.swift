@@ -181,6 +181,11 @@ public struct AppIndexFolderStatus: Equatable, Sendable {
 /// No embedding model, nothing loaded beside the chat model.
 public actor AppLocalSearchIndex {
     public static func standardURL() -> URL {
+        if let root = ProcessInfo.processInfo.environment["TUFF_APPLICATION_SUPPORT_ROOT"],
+           root.hasPrefix("/"), !root.contains("\0") {
+            return AppSupportMigration.applicationSupportURL()
+                .appendingPathComponent("TUFF/LocalSearch/index-v1.sqlite")
+        }
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return caches.appendingPathComponent("TUFF/LocalSearch/index-v1.sqlite")
@@ -328,9 +333,28 @@ public actor AppLocalSearchIndex {
     public func search(_ query: String, folders: [AppSearchFolder],
                        limit: Int) throws -> [AppFilePassage] {
         guard !folders.isEmpty else { throw AppLocalSearchError.noFolders }
-        guard let match = Self.matchExpression(query) else { return [] }
+        let nameQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard limit > 0, !nameQuery.isEmpty else { return [] }
         let folderByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id.uuidString, $0) })
         let placeholders = folders.map { _ in "?" }.joined(separator: ",")
+        let nameRows = try database.query("""
+            SELECT path, folder FROM files
+            WHERE folder IN (\(placeholders)) AND instr(lower(path), lower(?)) > 0
+            """, folders.map { .text($0.id.uuidString) } + [.text(nameQuery)])
+        let nameMatches = nameRows.compactMap { row -> AppFilePassage? in
+            guard let path = row[0].string, let folderID = row[1].string,
+                  let folder = folderByID[folderID] else { return nil }
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            guard name.localizedStandardContains(nameQuery), Self.isInside(path, folder: folder) else { return nil }
+            let exact = name.compare(nameQuery, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+            return AppFilePassage(filePath: path, folderID: folder.id, page: nil, lineStart: nil, lineEnd: nil,
+                                  text: "Path: \(String(reflecting: path))", score: exact ? 2 : 1)
+        }.sorted {
+            $0.score == $1.score ? $0.filePath < $1.filePath : $0.score > $1.score
+        }
+        var passages = try withOpeningText(Array(nameMatches.prefix(limit)))
+        var perFile: [String: Int] = Dictionary(passages.map { ($0.filePath, 1) }, uniquingKeysWith: +)
+        guard passages.count < limit, let match = Self.matchExpression(query) else { return passages }
         let rows = try database.query("""
             SELECT p.text, p.path, p.page, p.line_start, p.line_end, bm25(passages), f.folder,
                    f.size, f.mtime
@@ -339,8 +363,6 @@ public actor AppLocalSearchIndex {
             ORDER BY bm25(passages) LIMIT ?
             """, [.text(match)] + folders.map { .text($0.id.uuidString) }
                 + [.integer(Int64(max(1, limit) * 4))])
-        var passages: [AppFilePassage] = []
-        var perFile: [String: Int] = [:]
         for row in rows {
             guard let text = row[0].string, let path = row[1].string,
                   let folderID = row[6].string, let folder = folderByID[folderID],
@@ -348,7 +370,8 @@ public actor AppLocalSearchIndex {
             guard Self.isInside(path, folder: folder),
                   let current = Self.fileStamp(path), current.size == size,
                   abs(current.mtime - mtime) < 0.001 else { continue }
-            guard perFile[path, default: 0] < 2 else { continue }
+            guard perFile[path, default: 0] < 2,
+                  !passages.contains(where: { $0.filePath == path && $0.text == text }) else { continue }
             perFile[path, default: 0] += 1
             passages.append(AppFilePassage(
                 filePath: path, folderID: folder.id, page: row[2].int,
@@ -357,6 +380,31 @@ public actor AppLocalSearchIndex {
             if passages.count == limit { break }
         }
         return passages
+    }
+
+    /// A file found by name carries its first indexed passage, so a search
+    /// that returns only name matches still shows what the files say.
+    private func withOpeningText(_ matches: [AppFilePassage]) throws -> [AppFilePassage] {
+        guard !matches.isEmpty else { return matches }
+        let placeholders = matches.map { _ in "?" }.joined(separator: ",")
+        let rows = try database.query("""
+            SELECT p.text, p.path, p.page, p.line_start, p.line_end, f.size, f.mtime
+            FROM passages p JOIN files f ON f.path = p.path
+            WHERE p.path IN (\(placeholders)) ORDER BY p.rowid
+            """, matches.map { .text($0.filePath) })
+        var opening: [String: [AppSQLiteDatabase.Value]] = [:]
+        for row in rows {
+            guard let path = row[1].string, opening[path] == nil else { continue }
+            opening[path] = row
+        }
+        return matches.map { match in
+            guard let row = opening[match.filePath], let text = row[0].string,
+                  let size = row[5].int, let mtime = row[6].double,
+                  let current = Self.fileStamp(match.filePath), current.size == size,
+                  abs(current.mtime - mtime) < 0.001 else { return match }
+            return AppFilePassage(filePath: match.filePath, folderID: match.folderID, page: row[2].int,
+                                  lineStart: row[3].int, lineEnd: row[4].int, text: text, score: match.score)
+        }
     }
 
     /// Whether `path` resolves to a regular file inside `folder` without

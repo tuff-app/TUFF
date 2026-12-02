@@ -649,6 +649,7 @@ public final class AppSettingsStore {
     public var runFilesInSandbox = false
     public var fileSearchEnabled = false
     public var codingWriteEnabled = false
+    public var codingReviewEnabled = false
     public var codingCommandEnabled = false
     public var codingNetworkEnabled = false
     public var codingFolderID: String?

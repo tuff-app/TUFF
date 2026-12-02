@@ -382,6 +382,14 @@ public final class AppToolStore {
 
     // MARK: Tools
 
+    nonisolated static func numberedLines(_ text: String, startLine: Int, lineCount: Int) -> String {
+        let lines = text.components(separatedBy: "\n")
+        let start = min(lines.count, startLine - 1)
+        let end = min(lines.count, start + lineCount)
+        return lines[start..<end].enumerated().map { "\(start + $0.offset + 1): \($0.element)" }
+            .joined(separator: "\n")
+    }
+
     /// The tools one answer runs with. The provider key is read here, in
     /// this process, and kept in the closure only for the answer's duration.
     /// With `webInSandbox` every web request goes through the sandbox
@@ -391,6 +399,8 @@ public final class AppToolStore {
                             limits: AppToolLimits = .standard,
                             webInSandbox: Bool = false, workspace: String? = nil,
                             workspaceWrite: Bool = false, commandNetwork: Bool = false,
+                            wholeMacSearch: Bool = false,
+                            reviewCoding: @escaping @Sendable (AppValidatedToolCall) async throws -> String? = { _ in nil },
                             codingAllowed: @escaping @Sendable (AppValidatedToolCall) async -> Bool = { _ in true }) -> AppToolbox {
         let timeout = limits.requestTimeoutSeconds
         let transport: any AppHTTPTransport
@@ -426,11 +436,20 @@ public final class AppToolStore {
                                  timeoutSeconds: timeout)
         }
         let folders = folders
-        let index = try? openIndex()
+        let index = wholeMacSearch ? nil : try? openIndex()
         return AppToolbox(
             webSearch: { query, count in try await provider.search(query, count: count) },
             readWebpage: readPage,
             searchFiles: { query, count in
+                #if os(macOS)
+                if wholeMacSearch {
+                    let call = AppValidatedToolCall.searchFiles(query: query, maxResults: count)
+                    guard await codingAllowed(call) else { throw AppToolValidationError("Whole Mac search is disabled.") }
+                    let results = try await AppSpotlightSearch.search(query, limit: count)
+                    guard await codingAllowed(call) else { throw AppToolValidationError("Whole Mac search is disabled.") }
+                    return results
+                }
+                #endif
                 guard let index else {
                     throw AppLocalSearchError.index("The local search index could not be opened.")
                 }
@@ -439,17 +458,17 @@ public final class AppToolStore {
                 #if os(macOS)
                 guard let workspace else { throw AppToolValidationError("No workspace is selected.") }
                 guard await codingAllowed(call) else { throw AppToolValidationError("Workspace access changed while this answer was running.") }
+                try Task.checkCancellation()
+                if let reviewed = try await reviewCoding(call) { return reviewed }
                 let files = AppWorkspaceFiles(root: workspace)
                 switch call {
                 case .listFiles(let path): return try files.list(path)
                 case .readFile(let path, let startLine, let lineCount):
-                    let lines = try files.read(path).components(separatedBy: "\n")
-                    let start = min(lines.count, startLine - 1)
-                    let end = min(lines.count, start + lineCount)
-                    return lines[start..<end].enumerated().map { "\(start + $0.offset + 1): \($0.element)" }.joined(separator: "\n")
+                    return Self.numberedLines(try files.read(path), startLine: startLine, lineCount: lineCount)
                 case .writeFile(let path, let content): try files.write(path, content: content); return "Wrote \(path)."
                 case .editFile(let path, let old, let new): try files.edit(path, old: old, new: new); return "Edited \(path)."
                 case .runCommand(let command):
+                    guard workspace != "/" else { throw AppToolValidationError("Commands require a specific workspace folder.") }
                     return try await AppWorkspaceCommand(root: workspace, allowWrite: workspaceWrite,
                                                          allowNetwork: commandNetwork).run(command)
                 default: throw AppToolValidationError("Command execution is unavailable.")

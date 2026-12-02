@@ -104,6 +104,65 @@ import TUFFEngine
         model.toolStore.cancelIndexing()
     }
 
+    #if os(macOS)
+    @MainActor
+    @Test func wholeMacUsesExistingToolsWithReviewOrImmediateWrites() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tuff-file-mode-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let root = try #require(canonicalPath(folder.path))
+        let existing = folder.appendingPathComponent("existing.txt")
+        try "before".write(to: existing, atomically: true, encoding: .utf8)
+        let existingPath = String(root.dropFirst()) + "/existing.txt"
+        let newPath = String(root.dropFirst()) + "/new.txt"
+        let client = ScriptedInferenceClient([
+            ToolLoopFixtures.callRound([
+                AppToolCall(id: "change", name: "edit_file", arguments: .object([
+                    "path": .string("/" + existingPath), "old_text": .string("before"), "new_text": .string("after")])),
+                AppToolCall(id: "create", name: "write_file", arguments: .object([
+                    "path": .string(newPath), "content": .string("proposed")])),
+            ]),
+            ToolLoopFixtures.answer("Two changes are ready for review."),
+            ToolLoopFixtures.callRound([
+                AppToolCall(id: "write", name: "write_file", arguments: .object([
+                    "path": .string(newPath), "content": .string("applied immediately")])),
+            ]),
+            ToolLoopFixtures.answer("File written."),
+        ])
+        let model = readyModel(client: client, transport: FixtureHTTPTransport { _ in .html("") })
+        model.fileSearchEnabled = true
+        model.codingEditMode = .immediate
+        model.codingCommandEnabled = true
+        model.codingFolderID = AppModel.wholeMacWorkspaceID
+        #expect(model.codingEditMode == .readOnly)
+        #expect(model.effectiveChatCapabilities == .init(files: true, workspaceRead: true))
+
+        model.codingEditMode = .review
+        model.promptText = "Propose edits to two files."
+        model.run()
+        try await waitUntilIdle(model)
+        #expect(try String(contentsOf: existing, encoding: .utf8) == "before")
+        let created = folder.appendingPathComponent("new.txt")
+        #expect(!FileManager.default.fileExists(atPath: created.path))
+        let edit = try #require(model.workspaceEdits.first { $0.path == existingPath })
+        let proposal = try #require(model.workspaceEdits.first { $0.path == newPath })
+        #expect(edit.diff().map(\.kind) == [.removed, .added])
+        try model.resolveWorkspaceEdit(edit, apply: true)
+        try model.resolveWorkspaceEdit(proposal, apply: false)
+        #expect(try String(contentsOf: existing, encoding: .utf8) == "after")
+        #expect(!FileManager.default.fileExists(atPath: created.path))
+        #expect(model.workspaceEdits.isEmpty)
+
+        model.codingEditMode = .immediate
+        model.promptText = "Write the new file."
+        model.run()
+        try await waitUntilIdle(model)
+        #expect(try String(contentsOf: created, encoding: .utf8) == "applied immediately")
+        #expect(model.workspaceEdits.isEmpty)
+    }
+    #endif
+
     @MainActor
     @Test func stoppingDuringASearchStopsTheAnswer() async throws {
         let transport = FixtureHTTPTransport { _ in
