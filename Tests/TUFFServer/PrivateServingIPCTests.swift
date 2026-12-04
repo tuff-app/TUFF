@@ -173,7 +173,12 @@ func servingTestRoot(_ name: String) throws -> URL {
     // An access control list can hand out what the mode bits withhold.
     @Test func aLinkedTUFFFolderWithGrantingACLsIsRefused() throws {
         let root = try servingTestRoot("acl")
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer {
+            // The deny entries would otherwise stop the folder being removed.
+            (try? Process.run(URL(fileURLWithPath: "/bin/chmod"), arguments: ["-R", "-N", root.path]))?
+                .waitUntilExit()
+            try? FileManager.default.removeItem(at: root)
+        }
         let support = root.appendingPathComponent("support", isDirectory: true)
         let parent = root.appendingPathComponent("drive", isDirectory: true)
         let drive = parent.appendingPathComponent("TUFF", isDirectory: true)
