@@ -28,7 +28,8 @@ import Testing
 
     @Test func legacyStatusDoesNotRemoveModelsOrChangeTheirIdentity() {
         let legacy = TUFFModelCatalog.all.filter { $0.maintenanceStatus == .legacy }
-        #expect(Set(legacy.map(\.id)) == [.gptOss_20B, .gptOss_120B, .minimaxM27, .bonsai2_27B])
+        #expect(Set(legacy.map(\.id)) == [.gptOss_20B, .gptOss_120B, .minimaxM27, .bonsai2_27B,
+                                           .qwen36_35B_A3B, .qwen38FlashNext])
         for model in legacy {
             #expect(TUFFModelCatalog.model(selector: model.selector)?.id == model.id)
             #expect(model.qualification == .qualified)
@@ -41,7 +42,7 @@ import Testing
     @Test func currentCatalogOrderAndSelectorsAreStable() {
         #expect(TUFFModelCatalog.all.map(\.selector) == [
             "gemma4-e2b", "gemma4-e4b", "gemma4-12b-qat", "gemma4", "qwen36",
-            "gpt-oss-20b", "gpt-oss-120b", "minimax-m2.7", "qwen38-flash-next", "ornith-9b", "ornith-35b", "ornith-122b", "ornith-397b", "qwen38-27b", "gemma4-heretic",
+            "gpt-oss-20b", "gpt-oss-120b", "minimax-m2.7", "qwen38-flash-next", "qwen4-35b", "ornith-9b", "ornith-35b", "ornith-122b", "ornith-397b", "qwen38-27b", "gemma4-heretic",
             "flint-40b", "bonsai-2-2b", "bonsai-2.5-27b", "bonsai-2-27b", "inkling-2-mini",
         ])
         #expect(TUFFModelCatalog.model(selector: "e2b")?.id == .gemma4_E2B)
@@ -90,7 +91,7 @@ import Testing
         #expect(bonsai25.maintenanceStatus == .maintained)
         #expect(TUFFModelCatalog.bonsai2_27B.maintenanceStatus == .legacy)
         #expect(bonsai25.installDirectoryName != TUFFModelCatalog.bonsai2_27B.installDirectoryName)
-        #expect(TUFFModelCatalog.all.count == 20)
+        #expect(TUFFModelCatalog.all.count == 21)
     }
 
     @Test func sourcesRemainPinnedAndUnique() {
@@ -107,7 +108,7 @@ import Testing
         }
     }
 
-    @Test func imageAddonsRemainSeparateAndM2Gated() {
+    @Test func imageAddonsRemainSeparateAndRunOnEveryAppleSiliconMac() {
         // GPT-OSS ships no image add-on; the Gemma and Qwen checkpoints
         // each carry a vision tower packaged separately.
         #expect(TUFFModelCatalog.gptOss_20B.addons.isEmpty)
@@ -118,10 +119,12 @@ import Testing
                       TUFFModelCatalog.gemma4_12B_QAT,
                       TUFFModelCatalog.gemma4_26B_A4B,
                       TUFFModelCatalog.qwen36_35B_A3B,
-                      TUFFModelCatalog.qwen38FlashNext] {
+                      TUFFModelCatalog.qwen38FlashNext,
+                      TUFFModelCatalog.qwen4_35B_A3B] {
             let addon = model.addons[0]
             #expect(addon.kind == .imageInput)
-            #expect(addon.hardware.minimumAppleSiliconGeneration == 2)
+            // M1 runs the portable image kernels.
+            #expect(addon.hardware.minimumAppleSiliconGeneration == 1)
             #expect(addon.source.repoID == model.source.repoID)
         }
     }

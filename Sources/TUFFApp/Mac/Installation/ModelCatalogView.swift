@@ -515,7 +515,7 @@ struct ModelCatalogRow: View {
     @ViewBuilder
     private var visionMessage: some View {
         if !model.isVisionRuntimeSupported {
-            Label("Image input requires an M2 or newer Mac", systemImage: "memorychip")
+            Label("Image input is not available on this Mac", systemImage: "memorychip")
                 .foregroundStyle(TUFFMacTheme.accentTextColor)
         } else if model.isVisionInstallTarget(install),
                   case .failed(let text) = model.visionInstallState {
@@ -578,7 +578,7 @@ struct ModelCatalogRow: View {
     }
 
     private var visionStatusText: String {
-        guard model.isVisionRuntimeSupported else { return "Requires M2 or newer" }
+        guard model.isVisionRuntimeSupported else { return "Not available on this Mac" }
         if model.isVisionInstallTarget(install) {
             if model.visionInstallState != .idle {
                 return model.visionInstallPhaseLabel

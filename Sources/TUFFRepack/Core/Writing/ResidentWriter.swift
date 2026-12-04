@@ -24,6 +24,10 @@ enum ResidentWriter {
         // shards in tile-bounded pwrites.
         for e in plan.entries {
             try Task.checkCancellation()
+            guard !e.widensQ4ToQ8 else {
+                throw RepackError.configurationInvalid(
+                    detail: "\(e.name) widens 4-bit codes, which only the range-copy installer writes")
+            }
             try copyOne(srcTensor: e.sourceWeight, dstFd: fd, dstPath: plan.path,
                         dstOffset: e.fileOffset, sizeBytes: e.sourceWeight.sizeBytes,
                         transform: e.weightTransform,

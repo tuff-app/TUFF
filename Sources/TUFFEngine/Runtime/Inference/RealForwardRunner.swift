@@ -97,12 +97,21 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     private let hyperConnection: HyperConnection?
     private let hcMixed: MTLBuffer?      // [D] FP16, the block's input
     private let hcLowRank: MTLBuffer?    // [lowRank] FP16
+    /// One token's hyper-connection read in three dispatches instead of six.
+    /// `TUFF_HC_FUSED=off` keeps the separate kernels, for comparison.
+    private let hcFusedRead: Bool
+    /// Speculative verification shares weight reads across its rows
+    /// (`DequantInt4GEMV.encodeRows`). `TUFF_VERIFY_SHARED_READS=off` restores
+    /// one GEMV per row for comparison.
+    private let verifySharedWeightReads =
+        ProcessInfo.processInfo.environment["TUFF_VERIFY_SHARED_READS"] != "off"
     private let hcMixUp: MTLBuffer?      // [streams * D] FP16
     private let hcInject: MTLBuffer?     // [streams] FP16, pre-sigmoid
     // Qwen4-Exp n-gram per-layer embedding, on one layer of the model.
     private let ngramPLE: NgramPLE?
     private let ngramRows: NgramRowIndex?
     private let ngramTable: NgramTableReader?
+    private let ngramQueue = DispatchQueue(label: "tuff.ngram-rows", qos: .userInitiated)
     private let pleEmbedding: MTLBuffer?   // [embedDim] FP16
     private let pleKeys: MTLBuffer?        // [streams * D] FP16
     private let pleValues: MTLBuffer?      // [D] FP16
@@ -258,6 +267,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     private let prefillTextChunkCapacity: Int
     private var speculativeStartPosition: Int?
     private var speculativeProcessedTokens = 0
+    /// Recurrent state (Gated DeltaNet, n-gram history) has no position to
+    /// rewind, so a hybrid model's block starts from a checkpoint. A partial
+    /// accept restores it and replays the accepted tokens. The storage is
+    /// reused from block to block.
+    private var speculativeCheckpoint: RunnerStateSnapshot?
+    private var speculativeCheckpointPending = false
     private var collectingSpeculativeMetrics = false
     private var speculativeExpertReads: UInt64 = 0
     private var speculativeExpertBytes: UInt64 = 0
@@ -578,13 +593,18 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             self.pleConvHistory = nil
         }
         if cfg.hyperConnection.isEnabled {
-            self.hyperConnection = try HyperConnection(context: ctx)
+            self.hyperConnection = try HyperConnection(context: ctx, groupSize: int4Groups)
+            self.hcFusedRead = HyperConnection.supportsFusedRead(
+                stackedWidth: D * streams, lowRank: cfg.hyperConnection.lowRank,
+                streamCount: streams)
+                && ProcessInfo.processInfo.environment["TUFF_HC_FUSED"] != "off"
             self.hcMixed   = try buf(D)
             self.hcLowRank = try buf(cfg.hyperConnection.lowRank)
             self.hcMixUp   = try buf(D * streams)
             self.hcInject  = try buf(streams)
         } else {
             self.hyperConnection = nil
+            self.hcFusedRead = false
             self.hcMixed = nil
             self.hcLowRank = nil
             self.hcMixUp = nil
@@ -913,11 +933,19 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     var batchedPrefillProjections: Int {
         prefillMPPAffine?.encodedProjections ?? 0
     }
-    /// The Qwen Gated-DeltaNet state is recurrent rather than rewindable KV,
-    /// so this POC advertises verification only for the fused-head affine
-    /// path without linear-attention layers.
+    /// Fused-head affine models verify blocks. State a KV rewind does not
+    /// undo (Gated-DeltaNet, PLE convolution, n-gram rows) is checkpointed
+    /// before the block and replayed for a partial accept.
     public var supportsSpeculativeVerification: Bool {
-        useFusedGreedyHead && gdnState == nil && cfg.family != .flint
+        guard useFusedGreedyHead, cfg.family != .flint else { return false }
+        return !speculativeNeedsCheckpoint || supportsPrefixCheckpoints
+    }
+
+    public var automaticSpeculationCanPay: Bool { moe == nil }
+
+    /// State a KV rewind does not undo.
+    private var speculativeNeedsCheckpoint: Bool {
+        gdnState != nil || pleConvHistory != nil || ngramRows != nil
     }
     public private(set) var totalRDAdviseNanos: UInt64 = 0
     public private(set) var totalRDAdviseCalls: UInt64 = 0
@@ -1012,6 +1040,15 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 "speculative verification could not allocate bounded prefill scratch")
         }
 
+        let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        if speculativeNeedsCheckpoint {
+            speculativeCheckpoint = try checkpointBuilder(position: startPosition).capture(
+                owner: self, queue: ctx.queue,
+                host: .init(position: startPosition, ngramContext: ngramContext, ropeDelta: 0),
+                reusing: speculativeCheckpoint)
+        }
+        speculativeCheckpointPending = speculativeNeedsCheckpoint
+
         speculativeExpertReads = 0
         speculativeExpertBytes = 0
         speculativeExpertCacheHits = 0
@@ -1026,7 +1063,6 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             candidatePointer[index] = UInt32(bitPattern: token)
         }
         let boundaryToken = lastGreedyToken
-        let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         do {
             try await executePrefillChunk(
                 tokens: tokens[...],
@@ -1044,6 +1080,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             // and the reusable prefill scratch state before propagating.
             kv.rewind(to: startPosition)
             prefillChunkState.markCommitted()
+            if speculativeCheckpointPending, let checkpoint = speculativeCheckpoint {
+                speculativeCheckpointPending = false
+                try? rewind(to: checkpoint)
+            }
             throw error
         }
         let wallNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start
@@ -1127,7 +1167,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         }
     }
 
-    public func commitSpeculativePrefix(_ count: Int) throws {
+    public func commitSpeculativePrefix(_ count: Int) async throws {
         guard let start = speculativeStartPosition else {
             throw SpeculativeDecodingError.noActiveTransaction
         }
@@ -1135,9 +1175,50 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             throw SpeculativeDecodingError.invalidCommitCount(
                 requested: count, processed: speculativeProcessedTokens)
         }
-        kv?.rewind(to: start + count)
+        let processed = speculativeProcessedTokens
         speculativeStartPosition = nil
         speculativeProcessedTokens = 0
+        let needsRestore = speculativeCheckpointPending && count < processed
+        speculativeCheckpointPending = false
+        guard needsRestore, let checkpoint = speculativeCheckpoint else {
+            kv?.rewind(to: start + count)
+            return
+        }
+        // The recurrent state has seen every candidate. Go back to the start
+        // of the block and run the accepted ones again, with the same
+        // per-row numerics the block was verified with.
+        try rewind(to: checkpoint)
+        guard count > 0 else { return }
+        guard let scratch = try? ensurePrefillScratch(
+            config: .production(chunkTokens: 32)) else {
+            reset()
+            throw PrefillError.chunkedUnsupported(
+                "speculative replay could not allocate bounded prefill scratch")
+        }
+        let pointer = speculativeTokenBuffer.contents().assumingMemoryBound(to: UInt32.self)
+        let accepted = (0..<count).map { Int32(bitPattern: pointer[$0]) }
+        do {
+            // A cancelled request still commits the tokens it already showed,
+            // so the replay runs in its own task, which does not inherit the
+            // caller's cancellation. Stopping here would lose the whole chat.
+            try await Task {
+                try await self.executePrefillChunk(
+                    tokens: accepted[...],
+                    startPosition: start,
+                    outputMode: .greedyIfAvailable,
+                    // No head runs, so nothing is written here.
+                    logits: self.speculativeTargetTokenBuf,
+                    scratch: scratch,
+                    config: .production(chunkTokens: 32),
+                    writeFinalHead: false,
+                    speculativeTargetTokens: self.speculativeTargetTokenBuf,
+                    tokenBufferOverride: self.speculativeTokenBuffer)
+            }.value
+        } catch {
+            // Half-replayed recurrent state cannot be continued.
+            reset()
+            throw error
+        }
     }
 
     public func produce(token: Int32, position: Int, into logits: MTLBuffer,
@@ -1474,6 +1555,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             throw PrefillError.chunkedUnsupported(
                 "chunked prefill token count \(tokens.count) exceeds scratch chunk size \(scratch.layout.chunkTokens)")
         }
+        let ngramGather = startNgramGather(tokens: tokens)
+        defer { ngramGather?.wait() }
         if let kv, kv.fp16RingEnabled, let ringLayer = (0..<cfg.numLayers).first(where: {
             kv.ringCapacity(layer: $0) > 0
         }) {
@@ -1573,11 +1656,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 >= tokenIDs.count * MemoryLayout<UInt32>.stride else {
                 throw ModelError.residentBufferWrapFailed
             }
-            tokenIDs.withUnsafeBytes { bytes in
-                if let baseAddress = bytes.baseAddress {
-                    memcpy(tokenBufferOverride.contents(), baseAddress, bytes.count)
-                }
-            }
+            // A typed store, not `withUnsafeBytes` + `memcpy`: with that copy
+            // the optimized build read the next `try` as a throw with a
+            // garbage error, which crashed every speculative block.
+            let destination = tokenBufferOverride.contents()
+                .bindMemory(to: UInt32.self, capacity: tokenIDs.count)
+            for (index, id) in tokenIDs.enumerated() { destination[index] = id }
             tokenBuffer = tokenBufferOverride
         } else {
             guard let allocated = ctx.device.makeBuffer(
@@ -1591,12 +1675,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         // A text-only follow-up still uses the position offset established by
         // the previous image. Decode already applies it; chunked prefill must
         // use the same positions when it appends several text tokens at once.
-        let positionIDs: MultimodalPositionIDs? = try positionIDs ?? {
-            guard cfg.family.usesQwenVisionTower, qwenMultimodalRopeDelta != 0 else { return nil }
-            let values = (0..<tokens.count).map { Int32(startPosition + $0) + qwenMultimodalRopeDelta }
-            return try MultimodalPositionIDs(temporal: values, height: values,
-                width: values, ropeDelta: qwenMultimodalRopeDelta)
-        }()
+        let positionIDs = try textPositionIDs(given: positionIDs, startPosition: startPosition,
+                                              count: tokens.count)
         let mropeBuffers: (temporal: MTLBuffer, height: MTLBuffer, width: MTLBuffer)?
         if let positionIDs {
             guard positionIDs.count == tokens.count,
@@ -1695,6 +1775,22 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                   t: tokenCount,
                                   n: rows,
                                   k: columns)
+                return
+            }
+            // A verification block reads each weight once for all its rows,
+            // with the per-row arithmetic of the loop below.
+            if isSpeculativeVerification, verifySharedWeightReads,
+               int4.encodeRows(commandBuffer: commandBuffer,
+                               weights: weights.buffer,
+                               weightsOffset: Int(weights.offset),
+                               scales: weights.buffer,
+                               scalesOffset: Int(weights.scaleOffset),
+                               biases: weights.buffer,
+                               biasesOffset: Int(weights.biasOffset),
+                               x: x, xStride: xStrideElements,
+                               y: y, yStride: yStrideElements,
+                               m: UInt32(rows), n: UInt32(columns),
+                               rowCount: tokenCount) {
                 return
             }
             for row in 0..<tokenCount {
@@ -1967,8 +2063,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 // would.
                 if cfg.ngramEmbedding.isEnabled, L == cfg.ngramEmbedding.layer {
                     let stride = D * streams * MemoryLayout<Float16>.stride
-                    for (index, token) in tokens.enumerated() {
-                        try encodeNgramPLE(cb, layer: L, token: token,
+                    let rows = try ngramGather!.values()
+                    let width = cfg.ngramEmbedding.embedDim
+                    for index in tokens.indices.map({ $0 - tokens.startIndex }) {
+                        try encodeNgramPLE(cb, layer: L,
+                                           gathered: rows[(index * width)..<((index + 1) * width)],
                                            residual: scratch.hidden,
                                            residualOffset: index * stride,
                                            embeddingStaging: scratch.ngramEmbedding,
@@ -3261,6 +3360,18 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         prefillChunkState.markCommitted()
     }
 
+    /// A text-only follow-up still uses the position offset established by
+    /// the previous image. Decode already applies it; chunked prefill must use
+    /// the same positions when it appends several text tokens at once.
+    private func textPositionIDs(given: MultimodalPositionIDs?, startPosition: Int,
+                                 count: Int) throws -> MultimodalPositionIDs? {
+        if let given { return given }
+        guard cfg.family.usesQwenVisionTower, qwenMultimodalRopeDelta != 0 else { return nil }
+        let values = (0..<count).map { Int32(startPosition + $0) + qwenMultimodalRopeDelta }
+        return try MultimodalPositionIDs(temporal: values, height: values,
+                                         width: values, ropeDelta: qwenMultimodalRopeDelta)
+    }
+
     private func produceToken(token: Int32,
                               position: Int,
                               into logits: MTLBuffer,
@@ -3284,6 +3395,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         // Settle every read before returning or throwing to the lease owner.
         // A layer's own defer dispatches any registered read before this runs.
         defer { _ = lookahead.drain() }
+        let ngramGather = startNgramGather(tokens: [token])
+        defer { ngramGather?.wait() }
         let D    = UInt32(cfg.hiddenSize)
         let FmoE = UInt32(cfg.moeIntermediateSize)
         let eps: Float = 1e-6
@@ -3474,7 +3587,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 // The n-gram embedding joins the residual before the layer's
                 // first hyper-connection reads it.
                 if cfg.ngramEmbedding.isEnabled, L == cfg.ngramEmbedding.layer {
-                    try encodeNgramPLE(cb, layer: L, token: token)
+                    try encodeNgramPLE(cb, layer: L, gathered: try ngramGather!.values()[...])
                 }
                 try encodeHyperConnectionRead(cb, slot: .attention, layer: L)
 
@@ -4555,15 +4668,33 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     /// is one of forty-eight, and its projections are small — so a loop costs
     /// little and avoids a second, differently-shaped implementation of the
     /// history window.
+    /// Starts reading `tokens`' n-gram rows on a background queue and
+    /// advances the n-gram context past them. The rows depend only on the
+    /// tokens, so their scattered SSD reads overlap the layers before the
+    /// n-gram layer instead of stalling its encode. Callers wait before
+    /// returning, so at most one read uses the table at a time.
+    private func startNgramGather<C: Collection>(tokens: C) -> NgramGather?
+        where C.Element == Int32 {
+        guard cfg.ngramEmbedding.isEnabled, let rowIndex = ngramRows,
+              let table = ngramTable, !tokens.isEmpty else { return nil }
+        let (rows, nextContext) = rowIndex.rows(for: Array(tokens), context: ngramContext)
+        ngramContext = nextContext
+        let gather = NgramGather()
+        nonisolated(unsafe) let reader = table
+        ngramQueue.async {
+            gather.finish { try reader.embedding(rows: rows) }
+        }
+        return gather
+    }
+
     private func encodeNgramPLE(_ cb: MTLCommandBuffer,
                                 layer L: Int,
-                                token: Int32,
+                                gathered: ArraySlice<Float16>,
                                 residual: MTLBuffer? = nil,
                                 residualOffset: Int = 0,
                                 embeddingStaging: MTLBuffer? = nil,
                                 embeddingRow: Int = 0) throws {
-        guard let ple = ngramPLE, let rowIndex = ngramRows,
-              let table = ngramTable,
+        guard let ple = ngramPLE,
               let embedding = embeddingStaging ?? pleEmbedding, let keys = pleKeys,
               let values = pleValues, let queries = pleQueries,
               let gated = pleGated, let normedConv = pleNormed,
@@ -4575,10 +4706,6 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         let width = UInt32(cfg.hiddenSize)
         let stacked = UInt32(streams * cfg.hiddenSize)
 
-        let (rows, nextContext) = rowIndex.rows(for: [token],
-                                                context: ngramContext)
-        ngramContext = nextContext
-        let gathered = try table.embedding(rows: rows)
         guard gathered.count == ngram.embedDim else {
             throw ModelError.indexCorrupt(detail:
                 "n-gram lookup produced \(gathered.count) values, expected "
@@ -4599,8 +4726,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             to: Float16.self,
             capacity: capacity
         ) { destination in
-            for index in 0..<gathered.count {
-                destination[embeddingOffset + index] = gathered[index]
+            for (index, value) in gathered.enumerated() {
+                destination[embeddingOffset + index] = value
             }
         }
         let embeddingByteOffset = embeddingOffset * MemoryLayout<Float16>.stride
@@ -4704,17 +4831,29 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             out: normed,
             d: width, groups: streams, eps: 1e-6)
 
-        let down = try model.hyperConnectionMixDown(slot: slot, layer: L)
-        int4.encode(commandBuffer: cb,
-                    weights: down.buffer, weightsOffset: Int(down.offset),
-                    scales: down.buffer, scalesOffset: Int(down.scaleOffset),
-                    biases: down.buffer, biasesOffset: Int(down.biasOffset),
-                    x: normed, y: lowRank,
-                    m: UInt32(config.lowRank), n: stacked)
-        hc.encodeLowRankSilu(commandBuffer: cb,
-                             x: lowRank, out: lowRank,
-                             count: config.lowRank,
-                             streamCount: streams)
+        // The down and injection projections share one split-K pass that
+        // also applies the SiLU; see `hc_down_inject_splitk`.
+        let fused = hcFusedRead ? hcInject : nil
+        if let inject = fused {
+            let down = try model.hyperConnectionMixDown(slot: slot, layer: L)
+            let gate = try L.map { try model.hyperConnectionInject(slot: slot, layer: $0) }
+            hc.encodeDownInject(commandBuffer: cb, down: down, inject: gate,
+                                normed: normed, lowRank: lowRank, injectOut: inject,
+                                lowRankCount: config.lowRank, stackedWidth: Int(stacked),
+                                streamCount: streams)
+        } else {
+            let down = try model.hyperConnectionMixDown(slot: slot, layer: L)
+            int4.encode(commandBuffer: cb,
+                        weights: down.buffer, weightsOffset: Int(down.offset),
+                        scales: down.buffer, scalesOffset: Int(down.scaleOffset),
+                        biases: down.buffer, biasesOffset: Int(down.biasOffset),
+                        x: normed, y: lowRank,
+                        m: UInt32(config.lowRank), n: stacked, splitK: true)
+            hc.encodeLowRankSilu(commandBuffer: cb,
+                                 x: lowRank, out: lowRank,
+                                 count: config.lowRank,
+                                 streamCount: streams)
+        }
 
         let up = try model.hyperConnectionMixUp(slot: slot, layer: L)
         int4.encode(commandBuffer: cb,
@@ -4728,14 +4867,14 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                          hiddenSize: cfg.hiddenSize, streamCount: streams)
 
         // The model-level mixer only collapses; it has no injection gate.
-        guard let L, let inject = hcInject else { return }
+        guard fused == nil, let L, let inject = hcInject else { return }
         let gate = try model.hyperConnectionInject(slot: slot, layer: L)
         int4.encode(commandBuffer: cb,
                     weights: gate.buffer, weightsOffset: Int(gate.offset),
                     scales: gate.buffer, scalesOffset: Int(gate.scaleOffset),
                     biases: gate.buffer, biasesOffset: Int(gate.biasOffset),
                     x: normed, y: inject,
-                    m: UInt32(streams), n: stacked)
+                    m: UInt32(streams), n: stacked, splitK: true)
     }
 
     /// Accumulate a block's output into every residual stream through the gate
@@ -5721,5 +5860,25 @@ extension RealForwardRunner {
         }
         kv.advance(by: T)
         prefillChunkState.markCommitted()
+    }
+}
+
+/// One background n-gram row read: its values, or the error it threw.
+final class NgramGather: @unchecked Sendable {
+    private let done = DispatchGroup()
+    private var result: Result<[Float16], any Error> = .success([])
+
+    init() { done.enter() }
+
+    func finish(_ body: () throws -> [Float16]) {
+        result = Result { try body() }
+        done.leave()
+    }
+
+    func wait() { done.wait() }
+
+    func values() throws -> [Float16] {
+        done.wait()
+        return try result.get()
     }
 }

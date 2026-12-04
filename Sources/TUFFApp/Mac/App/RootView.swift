@@ -562,7 +562,8 @@ struct RootView: View {
                                   ? AnyShapeStyle(TUFFMacTheme.accentTextColor)
                                   : AnyShapeStyle(.tertiary))
                             .frame(width: 6, height: 6)
-                        Text(model.isAppleSelected ? model.selectedAppleAvailability.label : model.presentation.label)
+                        Text(model.isAppleSelected ? model.selectedAppleAvailability.label
+                             : model.selectedRemoteLabel ?? model.presentation.label)
                             .appFont(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -981,7 +982,7 @@ private struct ModelsWorkspaceView: View {
 /// own destinations (the Navigate menu and its shortcuts still open them),
 /// shown here as tabs; the rest are the app's settings sections.
 enum SettingsHubTab: Hashable, Identifiable, CaseIterable {
-    case general, models, generation, tools, server, benchmarks, advanced
+    case general, models, generation, tools, providers, server, benchmarks, advanced
 
     var id: Self { self }
 
@@ -995,6 +996,7 @@ enum SettingsHubTab: Hashable, Identifiable, CaseIterable {
             case .general: self = .general
             case .models: self = .generation
             case .search: self = .tools
+            case .providers: self = .providers
             case .advanced: self = .advanced
             }
         }
@@ -1005,7 +1007,7 @@ enum SettingsHubTab: Hashable, Identifiable, CaseIterable {
         case .models: .models
         case .server: .server
         case .benchmarks: .benchmarks
-        case .general, .generation, .tools, .advanced: .settings
+        case .general, .generation, .tools, .providers, .advanced: .settings
         }
     }
 
@@ -1014,6 +1016,7 @@ enum SettingsHubTab: Hashable, Identifiable, CaseIterable {
         case .general: .general
         case .generation: .models
         case .tools: .search
+        case .providers: .providers
         case .advanced: .advanced
         case .models, .server, .benchmarks: nil
         }

@@ -24,12 +24,13 @@ struct AppSettingsView: View {
                 switch section {
                 case .general: generalSettings
                 case .models:
-                    if model.isAppleSelected { appleManagedSettings }
-                    else { modelSettings(advanced: false) }
+                    if model.usesLocalRuntime { modelSettings(advanced: false) }
+                    else { appleManagedSettings }
                 case .search: SearchSettingsView(model: model)
+                case .providers: ProvidersSettingsView(model: model)
                 case .advanced:
-                    if model.isAppleSelected { appleManagedSettings }
-                    else { modelSettings(advanced: true) }
+                    if model.usesLocalRuntime { modelSettings(advanced: true) }
+                    else { appleManagedSettings }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -52,7 +53,7 @@ struct AppSettingsView: View {
                     .padding(10)
                     .frame(minHeight: 120)
                     .background(TUFFDesign.insetColor, in: RoundedRectangle(cornerRadius: TUFFDesign.Radius.control))
-                    .accessibilityLabel("Apple system prompt")
+                    .accessibilityLabel("\(model.selectedModelName) system prompt")
                 Text("Applies from the next message.")
                     .settingsNote()
                 Button("Clear System Prompt") { model.modelSystemPrompt = "" }

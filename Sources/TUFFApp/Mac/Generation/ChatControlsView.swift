@@ -14,7 +14,8 @@ struct ChatControlsView: View {
     var body: some View {
         HStack(spacing: 6) {
             modelMenu
-            if !model.isAppleSelected { reasoningControl }
+            if model.isRemoteSelected { remoteReasoningControl }
+            else if !model.isAppleSelected { reasoningControl }
         }
         .appFont(.callout)
         .disabled(model.isRunning || model.loadState.isLoading)
@@ -40,6 +41,26 @@ struct ChatControlsView: View {
                     }
                 }
             }
+            // Providers the user added, each under a heading that says the
+            // model does not run in TUFF.
+            ForEach(model.providerStore.providers) { provider in
+                if !provider.models.isEmpty {
+                    Section("\(provider.name) (\(provider.isOnThisMac ? "another app on this Mac" : "remote"))") {
+                        ForEach(provider.models, id: \.self) { name in
+                            let id = provider.modelID(name)
+                            Button {
+                                model.selectRemoteModel(id)
+                            } label: {
+                                if id.rawValue == model.selectedModelID {
+                                    Label(name, systemImage: "checkmark")
+                                } else {
+                                    Text(name)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         } label: {
             ComposerIcon(systemImage: "shippingbox", isOn: false)
         }
@@ -50,6 +71,17 @@ struct ChatControlsView: View {
         .help("Model: \(model.selectedModelName)")
         .accessibilityLabel("Chat model")
         .accessibilityValue(model.selectedModelName)
+    }
+
+    /// Remote models: send nothing (the model's own default) or ask for a
+    /// level of reasoning.
+    private var remoteReasoningControl: some View {
+        ReasoningMorph(isOn: model.remoteReasoningEffort != nil,
+                       help: "Reasoning: \(model.remoteReasoningEffort?.capitalized ?? "Model default")",
+                       options: [("Default", String?.none)]
+                        + AppModel.remoteReasoningEfforts.map { ($0.capitalized, Optional($0)) },
+                       selection: $model.remoteReasoningEffort,
+                       isOpen: $showsReasoningChoices)
     }
 
     @ViewBuilder

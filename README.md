@@ -20,7 +20,7 @@
 
 TUFF runs language models on Apple Silicon Macs. The app is SwiftUI and the
 engine is my own, written in Swift and Metal. It's open source, and nothing you
-type leaves your Mac unless you turn on web search.
+type leaves your Mac unless you turn on web search or add an external provider.
 
 **Qwen3.8 Flash Next is a 111 GB model, and TUFF runs it on a 16 GB MacBook
 Air.** TUFF keeps a mixture-of-experts model's experts on the SSD and reads
@@ -66,6 +66,9 @@ TUFF updates itself. If an update stops it from opening, see
 - **Background API.** A local OpenAI-compatible server for agents and other
   apps. It loads whichever installed model a request names.
   [Server and API](docs/LOCAL_SERVER.md).
+- **External providers.** Optional. Chat with models from OpenAI, Anthropic,
+  OpenRouter, Ollama or LM Studio next to your local ones.
+  [External providers](#external-providers).
 
 | Model | Download | Minimum memory | Images |
 | --- | ---: | ---: | :-: |
@@ -73,11 +76,12 @@ TUFF updates itself. If an update stops it from opening, see
 | Gemma 4 E4B Q4 | 4.2 GB | 8 GB | Optional |
 | Gemma 4 12B QAT | 11.0 GB | 16 GB | Optional |
 | Gemma 4 26B-A4B Q4 | 14.3 GB | 8 GB | Optional |
+| Qwen 4 35B-A3B Q4 | 31.3 GB | 8 GB | Optional |
 | Qwen 3.6 35B-A3B Q4 | 19.6 GB | 8 GB | Optional |
 | GPT-OSS 20B Q4 | 13.8 GB | 16 GB | No |
 | GPT-OSS 120B Q4 | 65.3 GB | 16 GB | No |
-| MiniMax M2.7 Q4 | 128.7 GB | 16 GB, M2 or newer | No |
-| Qwen 3.8 Flash Next Q4 | 110.9 GB | 16 GB, M2 or newer | Optional |
+| MiniMax M2.7 Q4 | 128.7 GB | 16 GB | No |
+| Qwen 3.8 Flash Next Q4 | 110.9 GB | 16 GB | Optional |
 | Ornith 1.5 9B Q4 | 5.1 GB | 8 GB | Optional, 16 GB |
 | Ornith 1.5 35B-A3B Q4 | 19.6 GB | 8 GB | Optional, 16 GB |
 | Ornith 1.5 122B Q4 | 68.7 GB | 16 GB | Optional |
@@ -91,9 +95,11 @@ TUFF updates itself. If an update stops it from opening, see
 | Inkling 2 Mini Q4 | 16.7 GB | 16 GB | No |
 
 Models are grouped under **MoE**, **Dense** and **Legacy**. Each section can be
-collapsed. MiniMax, both GPT-OSS models and Bonsai 2 27B stay available under
-Legacy. Bonsai 2.5 27B replaces Bonsai 2 27B: same size and speed, stronger at
-coding and tool use.
+collapsed. MiniMax, both GPT-OSS models, Bonsai 2 27B, Qwen 3.6 35B-A3B and
+Qwen 3.8 Flash Next stay available under Legacy. Bonsai 2.5 27B replaces
+Bonsai 2 27B: same size and speed, stronger at coding and tool use. Qwen 4
+35B-A3B replaces Qwen 3.6 35B-A3B and is the released version of the
+architecture Flash Next previewed.
 
 The app downloads an inference engine when you install its first model. Models
 with compatible architectures share that engine. Auto chooses context, expert
@@ -110,7 +116,37 @@ Its routed experts and attention weights are Q4; shared MLPs and routers remain
 mean better accuracy. The ordinary Gemma model remains available.
 
 I test releases on a 16 GB M2 MacBook Air. Numbers for other Macs come from
-people's benchmarks. Images need an M2 or newer.
+people's benchmarks. Every model and image input is meant to run on any Apple
+Silicon Mac with enough memory. On M1, and on macOS 15, images use slower
+kernels than on M2 and newer with macOS 26, and I cannot test an M1 myself.
+
+## External providers
+
+TUFF runs models on your Mac by default, and it stays that way until you add a
+provider in **Settings > Providers**. With no provider, this feature makes no
+network calls.
+
+- **OpenAI-compatible:** a base URL and an optional key. This covers OpenAI,
+  OpenRouter, Ollama, LM Studio and most other servers.
+- **Anthropic:** the Messages API, with your key.
+
+**Check Connection** lists the provider's models, and the ones you pick show up
+in the model menu under the provider's name. The chat marks them as remote, or
+as another app on this Mac for Ollama and LM Studio. Streaming, tool calls,
+thinking text and images work where the provider supports them. Tool calls
+still go through TUFF's normal approval, so a provider can't run anything on
+its own.
+
+Keys are kept in your Keychain, never in settings files or logs. Each key is
+tied to the host you entered and is only ever sent there. Plain `http://` is
+allowed only for `localhost` and local network addresses such as
+`192.168.1.20`.
+
+The Background API can forward requests to a provider too, but only if you turn
+that on for the provider. A request naming `provider:<id>/<model>` is sent there
+after the usual API key and network checks. Because the Background API runs on
+its own, TUFF keeps a copy of that provider's key in a file only your account
+can read, and deletes it when you turn the option or the API off.
 
 ## How TUFF compares
 

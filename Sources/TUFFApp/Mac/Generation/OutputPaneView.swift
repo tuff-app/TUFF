@@ -254,7 +254,7 @@ struct OutputPaneView: View {
     }
 
     private var needsModelLoad: Bool {
-        !model.isAppleSelected && !model.loadState.isReady
+        model.usesLocalRuntime && !model.loadState.isReady
     }
 
     private var isLoadingModel: Bool {

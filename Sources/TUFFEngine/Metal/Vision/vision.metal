@@ -950,3 +950,156 @@ kernel void vision_qwen_gelu_erf_bias(
     values[index] = bfloat(
         0.5f * x * (1.0f + vision_qwen_erf(x * 0.7071067811865475f)));
 }
+
+// ============================================================================
+// Portable vision GEMM: output[m, n] = sum_k input[m, k] * weights[n, k].
+//
+// The image tower's default linear kernels use Metal tensor ops, which need an
+// Apple8 (M2) GPU or newer. This one uses only simdgroup matrices, which every
+// Apple Silicon GPU has, so the image tower can run on M1 as well. It takes
+// the same arguments and writes the same layouts as tff_vision_register_gemm:
+// the plain row-major store, the head-major padded store and the fused GeGLU
+// epilogue, with FP32 accumulation and one rounding to bfloat at the end.
+//
+// A threadgroup computes a 32 x 64 tile with four SIMD groups (16 x 32 each),
+// staging 16-deep slices of both operands in threadgroup memory as FP32.
+// ============================================================================
+
+struct VisionPortablePaddedStore {
+    uint rowStride;
+    uint headDim;
+    uint paddedHeadDim;
+};
+
+constant constexpr uint kPortableTileM = 32;
+constant constexpr uint kPortableTileN = 64;
+constant constexpr uint kPortableTileK = 16;
+constant constexpr uint kPortableThreads = 128;
+
+template <bool FuseGeGLU>
+inline void vision_portable_gemm_impl(
+    device const bfloat* input,
+    device const bfloat* weights,
+    device bfloat* output,
+    uint rows, uint columns, uint inner,
+    VisionPortablePaddedStore paddedStore,
+    threadgroup float* tileA,     // [32][16]
+    threadgroup float* tileB,     // [64][16]
+    threadgroup float* tileC,     // [32][64]
+    uint2 group, ushort tid, ushort sgIndex) {
+    const uint startM = group.y * kPortableTileM;
+    const uint startN = group.x * kPortableTileN;
+    const uint sgM = uint(sgIndex / 2) * 16u;
+    const uint sgN = uint(sgIndex % 2) * 32u;
+
+    simdgroup_float8x8 acc[2][4];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = simdgroup_float8x8(0.0f);
+
+    for (uint k0 = 0; k0 < inner; k0 += kPortableTileK) {
+        for (uint index = tid; index < kPortableTileM * kPortableTileK;
+             index += kPortableThreads) {
+            const uint r = index / kPortableTileK;
+            const uint c = index % kPortableTileK;
+            const uint m = startM + r;
+            const uint k = k0 + c;
+            tileA[index] = (m < rows && k < inner) ? float(input[m * inner + k]) : 0.0f;
+        }
+        for (uint index = tid; index < kPortableTileN * kPortableTileK;
+             index += kPortableThreads) {
+            const uint r = index / kPortableTileK;
+            const uint c = index % kPortableTileK;
+            const uint n = startN + r;
+            const uint k = k0 + c;
+            tileB[index] = (n < columns && k < inner) ? float(weights[n * inner + k]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < kPortableTileK; kk += 8) {
+            simdgroup_float8x8 a[2];
+            simdgroup_float8x8 b[4];
+            for (uint i = 0; i < 2; ++i)
+                simdgroup_load(a[i], tileA + (sgM + i * 8) * kPortableTileK + kk,
+                               kPortableTileK);
+            // tileB is [n][k]; loading it transposed gives the k x n operand.
+            for (uint j = 0; j < 4; ++j)
+                simdgroup_load(b[j], tileB + (sgN + j * 8) * kPortableTileK + kk,
+                               kPortableTileK, ulong2(0, 0), true);
+            for (uint i = 0; i < 2; ++i)
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 4; ++j)
+            simdgroup_store(acc[i][j],
+                            tileC + (sgM + i * 8) * kPortableTileN + sgN + j * 8,
+                            kPortableTileN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool storePadded = paddedStore.rowStride != 0u;
+    for (uint index = tid; index < kPortableTileM * kPortableTileN;
+         index += kPortableThreads) {
+        const uint m = startM + index / kPortableTileN;
+        const uint n = startN + index % kPortableTileN;
+        if (m >= rows || n >= columns) continue;
+        uint offset;
+        if (storePadded) {
+            const uint head = n / paddedStore.headDim;
+            const uint lane = n % paddedStore.headDim;
+            offset = (head * paddedStore.rowStride + m) * paddedStore.paddedHeadDim + lane;
+        } else {
+            offset = m * columns + n;
+        }
+        const float sum = tileC[index];
+        if (FuseGeGLU) {
+            // vision_geglu's expression; `up` rounds to bfloat first, as the
+            // split path stored it.
+            const float x = float(output[offset]);
+            const float tanhInput = clamp(
+                0.7978845608f * (x + 0.044715f * x * x * x), -20.0f, 20.0f);
+            const float activated = 0.5f * x * (1.0f + tanh(tanhInput));
+            output[offset] = bfloat(activated * float(bfloat(sum)));
+        } else {
+            output[offset] = bfloat(sum);
+        }
+    }
+}
+
+kernel void vision_portable_gemm(
+    device const bfloat* input [[buffer(0)]],
+    device const bfloat* weights [[buffer(1)]],
+    device bfloat* output [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& columns [[buffer(4)]],
+    constant uint& inner [[buffer(5)]],
+    constant VisionPortablePaddedStore& paddedStore [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sgIndex [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float tileA[kPortableTileM * kPortableTileK];
+    threadgroup float tileB[kPortableTileN * kPortableTileK];
+    threadgroup float tileC[kPortableTileM * kPortableTileN];
+    vision_portable_gemm_impl<false>(input, weights, output, rows, columns, inner,
+        paddedStore, tileA, tileB, tileC, group, tid, sgIndex);
+}
+
+kernel void vision_portable_gemm_geglu(
+    device const bfloat* input [[buffer(0)]],
+    device const bfloat* weights [[buffer(1)]],
+    device bfloat* output [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& columns [[buffer(4)]],
+    constant uint& inner [[buffer(5)]],
+    constant VisionPortablePaddedStore& paddedStore [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sgIndex [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float tileA[kPortableTileM * kPortableTileK];
+    threadgroup float tileB[kPortableTileN * kPortableTileK];
+    threadgroup float tileC[kPortableTileM * kPortableTileN];
+    vision_portable_gemm_impl<true>(input, weights, output, rows, columns, inner,
+        paddedStore, tileA, tileB, tileC, group, tid, sgIndex);
+}

@@ -51,7 +51,7 @@ package enum ServerLog {
     }
 
     package static func visionRuntimeUnsupported() {
-        write("vision runtime is unsupported: the image tower requires an M2 or newer Mac")
+        write("vision runtime is unsupported: this GPU cannot run the image tower")
     }
 
     /// A prefix that could not be continued because its bridge failed to

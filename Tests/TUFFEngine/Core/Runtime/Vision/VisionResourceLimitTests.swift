@@ -65,7 +65,7 @@ import Testing
     /// GPU kernels consume. The validation added to prevent GPU faults must
     /// throw, not fault first.
     @Test(.enabled(if: Self.visionModelURL != nil && Self.supportsVisionRuntime,
-                   "requires an installed vision model on M2 or newer"))
+                   "requires an installed vision model"))
     func privateStoragePositionsAreRefusedRatherThanDereferenced() throws {
         let modelURL = try #require(Self.visionModelURL)
         let context = try MetalContext()
@@ -99,7 +99,7 @@ import Testing
     /// existence check in front of it had already been added for exactly this
     /// reason; the validity check still ran after the lease.
     @Test(.enabled(if: Self.visionModelURL != nil && Self.supportsVisionRuntime,
-                   "requires an installed vision model on M2 or newer"))
+                   "requires an installed vision model"))
     func aDirectoryThatIsNotAPackLeavesNoLockFileBehind() throws {
         let modelURL = try #require(Self.visionModelURL)
         let manager = FileManager.default
@@ -139,20 +139,20 @@ import Testing
         #expect(first === second, "the same module was compiled twice for one device")
     }
 
-    @Test func imageTowerFailsClosedBeforeApple8() throws {
+    @Test func imageTowerFailsClosedOnUnsupportedGPUs() throws {
         #expect {
-            try VisionRuntime.requireSupportedDevice(supportsApple8: false)
+            try VisionRuntime.requireSupportedDevice(supported: false)
         } throws: { error in
             guard case VisionRuntimeError.unsupportedKernel(let detail) = error else {
                 return false
             }
-            return detail.contains("M2 or newer")
+            return detail.contains("requires an Apple Silicon Mac")
         }
-        try VisionRuntime.requireSupportedDevice(supportsApple8: true)
+        try VisionRuntime.requireSupportedDevice(supported: true)
     }
 
     @Test(.enabled(if: !Self.supportsVisionRuntime,
-                   "requires an Apple7 or older Metal device"))
+                   "requires a GPU below Apple7"))
     func unsupportedDeviceIsRejectedBeforeModelIO() throws {
         let context = try MetalContext()
         let missing = FileManager.default.temporaryDirectory
@@ -163,7 +163,7 @@ import Testing
             guard case VisionRuntimeError.unsupportedKernel(let detail) = error else {
                 return false
             }
-            return detail.contains("M2 or newer")
+            return detail.contains("requires an Apple Silicon Mac")
         }
     }
 
@@ -249,7 +249,7 @@ import Testing
     }
 
     static var supportsVisionRuntime: Bool {
-        MTLCreateSystemDefaultDevice()?.supportsFamily(.apple8) == true
+        MTLCreateSystemDefaultDevice()?.supportsFamily(.apple7) == true
     }
 
     @Test(.enabled(if: Self.qwenOptInModelURL != nil && Self.supportsVisionRuntime,

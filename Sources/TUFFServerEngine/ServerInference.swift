@@ -1252,6 +1252,7 @@ extension ServerModelSession {
             }
         }
 
+        let config = config.withAutomaticSpeculation()
         let result = try await runRawCompletion(
             producer: producer,
             tokenizer: tokenizer,
@@ -1262,6 +1263,7 @@ extension ServerModelSession {
             scratch: scratch,
             prefillConfig: prefillConfig,
             start: start,
+            draftProducer: config.automaticDraftProducer,
             prefixCheckpointPositions: prefixCheckpointPositions,
             stateSnapshotPosition: stateSnapshotPosition,
             checkpointBudgetBytes: checkpointBudgetBytes,

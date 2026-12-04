@@ -227,9 +227,9 @@ import TUFFEngine
     }
 
     @Test(.enabled(
-        if: MTLCreateSystemDefaultDevice()?.supportsFamily(.apple8) == false,
-        "requires an Apple7 or older Metal device"))
-    func apple7ImageRunRejectsHardwareBeforeReadingTheModel() async throws {
+        if: MTLCreateSystemDefaultDevice()?.supportsFamily(.apple7) == false,
+        "requires a GPU below Apple7"))
+    func unsupportedGPUImageRunRejectsHardwareBeforeReadingTheModel() async throws {
         let missing = FileManager.default.temporaryDirectory
             .appendingPathComponent("missing-cli-model-\(UUID().uuidString).gturbo")
         let arguments = try Args.parse([
@@ -246,11 +246,11 @@ import TUFFEngine
             as: UTF8.self)
 
         #expect(result.exitCode == 1)
-        #expect(message.contains("M2 or newer"),
+        #expect(message.contains("requires an Apple Silicon Mac"),
                 "model IO masked the unsupported-hardware error: \(message)")
     }
 
-    /// The check above only runs on an Apple7 Mac, so on every development
+    /// The check above only runs on a GPU below Apple7, so on every development
     /// machine here it is skipped and the ordering it guards went unproven
     /// until CI — which runs on M1 — reached it. Answering the support
     /// question directly covers the same ordering on any hardware.
@@ -273,7 +273,7 @@ import TUFFEngine
             as: UTF8.self)
 
         #expect(result.exitCode == 1)
-        #expect(message.contains("M2 or newer"),
+        #expect(message.contains("requires an Apple Silicon Mac"),
                 "model IO masked the unsupported-hardware error: \(message)")
     }
 
@@ -298,7 +298,7 @@ import TUFFEngine
             as: UTF8.self)
 
         #expect(result.exitCode == 1)
-        #expect(!message.contains("M2 or newer"))
+        #expect(!message.contains("requires an Apple Silicon Mac"))
         #expect(message.contains(missing.path),
                 "the model that could not be opened went unnamed: \(message)")
     }

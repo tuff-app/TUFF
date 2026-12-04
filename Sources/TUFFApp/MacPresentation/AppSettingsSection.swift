@@ -2,6 +2,7 @@ public enum AppSettingsSection: String, CaseIterable, Hashable, Identifiable, Se
     case general
     case models
     case search
+    case providers
     case advanced
 
     public var id: String { rawValue }
@@ -12,6 +13,7 @@ public enum AppSettingsSection: String, CaseIterable, Hashable, Identifiable, Se
         // "Models" is the tab that downloads and manages them.
         case .models: "Generation"
         case .search: "Tools"
+        case .providers: "Providers"
         case .advanced: "Advanced"
         }
     }
@@ -21,6 +23,7 @@ public enum AppSettingsSection: String, CaseIterable, Hashable, Identifiable, Se
         case .general: "switch.2"
         case .models: "memorychip"
         case .search: "magnifyingglass"
+        case .providers: "network"
         case .advanced: "gearshape.2"
         }
     }

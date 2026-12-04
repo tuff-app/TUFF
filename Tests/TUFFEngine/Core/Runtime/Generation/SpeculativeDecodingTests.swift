@@ -174,6 +174,74 @@ import Testing
         #expect(controller.blockSize(remainingTokens: 8) == 0)
     }
 
+    @Test func adaptiveControllerResumesAfterAPauseAndDoublesTheNext() {
+        var controller = SpeculativeDecodeController(
+            config: SpeculativeDecodeConfig(mode: .auto, draftTokens: 4))
+        controller.record(proposedTokens: 2, acceptedTokens: 0,
+                          verificationWallNanos: 90, draftWallNanos: 0,
+                          boundaryAdvanceNanos: 100)
+        #expect(!controller.isEnabled)
+        for _ in 0..<(SpeculativeDecodeController.firstPauseTokens - 1) {
+            controller.recordScalarToken()
+        }
+        #expect(!controller.isEnabled)
+        controller.recordScalarToken()
+        #expect(controller.isEnabled)
+        #expect(controller.blockSize(remainingTokens: 100) == 2)
+
+        controller.record(proposedTokens: 2, acceptedTokens: 0,
+                          verificationWallNanos: 90, draftWallNanos: 0,
+                          boundaryAdvanceNanos: 100)
+        for _ in 0..<SpeculativeDecodeController.firstPauseTokens {
+            controller.recordScalarToken()
+        }
+        #expect(!controller.isEnabled)
+        #expect(controller.pauses == 2)
+    }
+
+    @Test func adaptiveControllerRidesOutOneSlowRound() {
+        var controller = SpeculativeDecodeController(
+            config: SpeculativeDecodeConfig(mode: .auto, draftTokens: 2))
+        for verify: UInt64 in [150, 150, 400, 150, 150] {
+            controller.record(proposedTokens: 2, acceptedTokens: 2,
+                              verificationWallNanos: verify, draftWallNanos: 0,
+                              boundaryAdvanceNanos: 100)
+        }
+        #expect(controller.isEnabled)
+        #expect(controller.pauses == 0)
+    }
+
+    @Test func aBoundaryMissDoesNotPause() {
+        var controller = SpeculativeDecodeController(
+            config: SpeculativeDecodeConfig(mode: .auto, draftTokens: 4))
+        controller.record(proposedTokens: 2, acceptedTokens: 0,
+                          verificationWallNanos: 0, draftWallNanos: 10,
+                          boundaryAdvanceNanos: 100)
+        #expect(controller.isEnabled)
+    }
+
+    @Test func appAndServerSpeculateOnlyForPlainGreedyRequests() {
+        let greedy = GenerationConfig(maxNewTokens: 64, temperature: 0)
+        #expect(greedy.withAutomaticSpeculation(environment: [:]).speculative.mode == .auto)
+        #expect(greedy.withAutomaticSpeculation(environment: [:]).automaticDraftProducer != nil)
+        #expect(greedy.withAutomaticSpeculation(environment: ["TUFF_SPECULATIVE": "off"])
+            .speculative.mode == .off)
+        let sampled = GenerationConfig(maxNewTokens: 64, temperature: 0.7)
+        #expect(sampled.withAutomaticSpeculation(environment: [:]).speculative.mode == .off)
+        #expect(sampled.automaticDraftProducer == nil)
+        let benchmark = GenerationConfig(maxNewTokens: 64, temperature: 0, ignoreEOS: true)
+        #expect(benchmark.withAutomaticSpeculation(environment: [:]).speculative.mode == .off)
+        let penalized = GenerationConfig(maxNewTokens: 64, temperature: 0, repetitionPenalty: 1.1)
+        #expect(penalized.withAutomaticSpeculation(environment: [:]).speculative.mode == .off)
+    }
+
+    @Test func offModeNeverResumes() {
+        var controller = SpeculativeDecodeController(
+            config: SpeculativeDecodeConfig(mode: .off, draftTokens: 4))
+        for _ in 0..<1_000 { controller.recordScalarToken() }
+        #expect(!controller.isEnabled)
+    }
+
     final class TransactionalVerifier: SpeculativeVerificationRunner,
         @unchecked Sendable {
         let targetTokenIDs: [Int32]

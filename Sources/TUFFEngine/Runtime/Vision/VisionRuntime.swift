@@ -261,7 +261,8 @@ public final class VisionRuntime {
             compatibleTextSourceSnapshotHash: source,
             compatibleTextManifestSha256: textManifestSHA)
         let runtimeEnvironment = resolvedKernelEnvironment(
-            environment, family: textFamily)
+            environment, family: textFamily,
+            tensorOps: VisionLinearBF16.supportsTensorOps(context.device))
         return try VisionRuntime(
             context: context,
             store: store,
@@ -271,11 +272,23 @@ public final class VisionRuntime {
             environment: runtimeEnvironment)
     }
 
+    /// `tensorOps` false (M1, macOS 15, or `TUFF_VISION_PORTABLE_GEMM=1`)
+    /// keeps every kernel off tensor ops: the portable GEMM and native
+    /// attention.
     static func resolvedKernelEnvironment(
         _ environment: [String: String],
-        family: ModelFamily = .gemma4
+        family: ModelFamily = .gemma4,
+        tensorOps: Bool = true
     ) -> [String: String] {
         var runtimeEnvironment = environment
+        if !tensorOps || environment["TUFF_VISION_PORTABLE_GEMM"] == "1" {
+            runtimeEnvironment["TUFF_VISION_PORTABLE_GEMM"] = "1"
+            for key in ["TUFF_VISION_ATTENTION_MPP", "TUFF_VISION_MLX_METALLIB",
+                        "TUFF_VISION_MLX_GEMM_METALLIB"] {
+                runtimeEnvironment.removeValue(forKey: key)
+            }
+            return runtimeEnvironment
+        }
         if environment["TUFF_VISION_BASELINE_KERNELS"] != "1" {
             let explicitAttention = [
                 "TUFF_VISION_ATTENTION_Q8",
@@ -303,8 +316,10 @@ public final class VisionRuntime {
         return runtimeEnvironment
     }
 
+    /// Every Apple Silicon GPU. Without tensor ops (M1, or macOS 15), the
+    /// tower uses the portable GEMM and the native attention kernel instead.
     public static func isSupported(on device: MTLDevice) -> Bool {
-        device.supportsFamily(.apple8)
+        device.supportsFamily(.apple7)
     }
 
     public static var isSupportedOnDefaultDevice: Bool {
@@ -313,13 +328,13 @@ public final class VisionRuntime {
     }
 
     public static func requireSupportedDevice(_ device: MTLDevice) throws {
-        try requireSupportedDevice(supportsApple8: isSupported(on: device))
+        try requireSupportedDevice(supported: isSupported(on: device))
     }
 
-    public static func requireSupportedDevice(supportsApple8: Bool) throws {
-        guard supportsApple8 else {
+    public static func requireSupportedDevice(supported: Bool) throws {
+        guard supported else {
             throw VisionRuntimeError.unsupportedKernel(
-                "the image tower requires an M2 or newer Apple Silicon Mac")
+                "the image tower requires an Apple Silicon Mac")
         }
     }
 
@@ -337,6 +352,10 @@ public final class VisionRuntime {
         // pack for one Qwen checkpoint never feeds another's.
         if family == .qwen36,
            (store.manifest.textHiddenSize ?? 2_048) != config.textHiddenSize {
+            throw VisionPackError.incompatibleTextArtifact
+        }
+        if family == .qwen4Exp,
+           (store.manifest.textHiddenSize ?? 2_560) != config.textHiddenSize {
             throw VisionPackError.incompatibleTextArtifact
         }
         let shape = config

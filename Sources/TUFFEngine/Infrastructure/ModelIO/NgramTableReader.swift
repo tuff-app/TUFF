@@ -118,9 +118,11 @@ final class NgramTableReader {
             "n-gram row \(row) is outside the table's \(rowCount) rows")
     }
 
-    private func read(into buffer: UnsafeMutableRawPointer,
-                      count: Int,
-                      offset: UInt64) throws {
+    /// Static so concurrent reads share only the descriptor and path.
+    private static func read(descriptor: Int32, path: String,
+                             into buffer: UnsafeMutableRawPointer,
+                             count: Int,
+                             offset: UInt64) throws {
         var read = 0
         while read < count {
             let n = pread(descriptor,
@@ -141,12 +143,23 @@ final class NgramTableReader {
 
     /// Dequantize the rows `rows` names, concatenated in order, into
     /// `rows.count * rowWidth` values.
+    ///
+    /// A token's rows are scattered by a hash, so each one is a cold read in
+    /// a different part of the file, and each row is three reads (weight,
+    /// scales, biases). Issued one after another they cost a token about
+    /// 8 ms on a 16 GB M2; issued together the SSD serves them in about the
+    /// time of one.
     func embedding(rows: [Int64]) throws -> [Float16] {
         var out = [Float16](repeating: 0, count: rows.count * rowWidth)
-        var packed = [UInt8](repeating: 0, count: packedBytesPerRow)
-        var scaleBits = [UInt16](repeating: 0, count: groupsPerRow)
-        var biasBits = [UInt16](repeating: 0, count: groupsPerRow)
+        let auxBytes = groupsPerRow * MemoryLayout<UInt16>.size
+        let recordBytes = packedBytesPerRow + 2 * auxBytes
 
+        // Rows not cached, each once, with where its three regions live.
+        // Cached rows are copied out now: caching the new ones below can
+        // evict them when a prompt chunk asks for more rows than it holds.
+        var missing: [Int64] = []
+        var offsets: [(weight: UInt64, scale: UInt64, bias: UInt64)] = []
+        var missingSlots: [Int64: [Int]] = [:]
         for (slot, row) in rows.enumerated() {
             guard row >= 0, UInt64(row) < rowCount else {
                 throw ModelError.indexCorrupt(detail:
@@ -156,32 +169,58 @@ final class NgramTableReader {
                 out.replaceSubrange((slot * rowWidth)..<((slot + 1) * rowWidth), with: cached)
                 continue
             }
+            guard missingSlots[row] == nil else {
+                missingSlots[row]!.append(slot)
+                continue
+            }
+            missingSlots[row] = [slot]
             let shard = shards[try shardIndex(for: UInt64(row))]
             let local = UInt64(row) - shard.rowStart
+            missing.append(row)
+            offsets.append((shard.weightOffset + local * UInt64(packedBytesPerRow),
+                            shard.scaleOffset + local * UInt64(auxBytes),
+                            shard.biasOffset + local * UInt64(auxBytes)))
+        }
 
-            try packed.withUnsafeMutableBytes {
-                try read(into: $0.baseAddress!, count: packedBytesPerRow,
-                         offset: shard.weightOffset
-                            + local * UInt64(packedBytesPerRow))
+        var records = [UInt8](repeating: 0, count: missing.count * recordBytes)
+        if !missing.isEmpty {
+            let failure = FirstError()
+            let (descriptor, path, packedBytes) = (descriptor, path, packedBytesPerRow)
+            let offsets = offsets
+            records.withUnsafeMutableBytes { raw in
+                nonisolated(unsafe) let base = raw.baseAddress!
+                DispatchQueue.concurrentPerform(iterations: missing.count * 3) { index in
+                    let record = index / 3
+                    let part = index % 3
+                    let target = base.advanced(by: record * recordBytes
+                        + (part == 0 ? 0 : packedBytes + (part - 1) * auxBytes))
+                    let offset = part == 0 ? offsets[record].weight
+                        : part == 1 ? offsets[record].scale : offsets[record].bias
+                    do {
+                        try Self.read(descriptor: descriptor, path: path, into: target,
+                                      count: part == 0 ? packedBytes : auxBytes, offset: offset)
+                    } catch {
+                        failure.record(error)
+                    }
+                }
             }
-            let auxBytes = groupsPerRow * MemoryLayout<UInt16>.size
-            try scaleBits.withUnsafeMutableBytes {
-                try read(into: $0.baseAddress!, count: auxBytes,
-                         offset: shard.scaleOffset + local * UInt64(auxBytes))
-            }
-            try biasBits.withUnsafeMutableBytes {
-                try read(into: $0.baseAddress!, count: auxBytes,
-                         offset: shard.biasOffset + local * UInt64(auxBytes))
-            }
+            if let error = failure.error { throw error }
+        }
 
-            let base = slot * rowWidth
+        for (index, row) in missing.enumerated() {
+            let record = index * recordBytes
+            var values = [Float16](repeating: 0, count: rowWidth)
             for i in 0..<rowWidth {
-                let byte = packed[i >> 1]
+                let byte = records[record + (i >> 1)]
                 let nibble = (i & 1) == 0 ? (byte & 0x0F) : (byte >> 4)
                 let group = i / groupSize
-                let scale = Quantization.bf16ToFloat(scaleBits[group])
-                let bias = Quantization.bf16ToFloat(biasBits[group])
-                out[base + i] = Float16(Float(nibble) * scale + bias)
+                let scaleAt = record + packedBytesPerRow + group * 2
+                let biasAt = record + packedBytesPerRow + auxBytes + group * 2
+                let scale = Quantization.bf16ToFloat(
+                    UInt16(records[scaleAt]) | UInt16(records[scaleAt + 1]) << 8)
+                let bias = Quantization.bf16ToFloat(
+                    UInt16(records[biasAt]) | UInt16(records[biasAt + 1]) << 8)
+                values[i] = Float16(Float(nibble) * scale + bias)
             }
             physicalRowReads += 1
             if cacheOrder.count == cacheCapacity {
@@ -191,7 +230,10 @@ final class NgramTableReader {
             } else {
                 cacheOrder.append(row)
             }
-            rowCache[row] = Array(out[base..<(base + rowWidth)])
+            rowCache[row] = values
+            for slot in missingSlots[row]! {
+                out.replaceSubrange((slot * rowWidth)..<((slot + 1) * rowWidth), with: values)
+            }
         }
         return out
     }
@@ -202,4 +244,18 @@ final class NgramTableReader {
 // F_RDAHEAD takes the integer value itself; a pointer would enable read-ahead.
 private func posix_fadvise_random(_ fd: Int32) -> Int32 {
     return fcntl(fd, F_RDAHEAD, 0)
+}
+
+/// The first error from a set of concurrent reads.
+private final class FirstError: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: (any Error)?
+    func record(_ error: any Error) {
+        lock.lock(); defer { lock.unlock() }
+        if stored == nil { stored = error }
+    }
+    var error: (any Error)? {
+        lock.lock(); defer { lock.unlock() }
+        return stored
+    }
 }

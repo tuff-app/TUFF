@@ -3629,6 +3629,272 @@
         "weightsSHA256": "6780f7f44b67b04c14199b1cab78a11880a0d9c67bf4faa64eda0b4d0a5478cc"
       },
       "sourceIndexSHA256": "da5095b9f34d7f0d5094090afeeadf124eef821c75136dc28957ce586ae7ac0c"
+    },
+    "qwen4-35b-a3b": {
+      "layout": {
+        "architectureID": "qwen4-35b-a3b",
+        "layout": {
+          "denseGroupBytes": [
+            26427392,
+            38502400,
+            26492928,
+            23560192,
+            26492928,
+            26492928,
+            26476544,
+            23560192,
+            26492928,
+            26492928,
+            26492928,
+            23543808,
+            26492928,
+            26492928,
+            26492928,
+            23543808,
+            26492928,
+            26492928,
+            26492928,
+            23543808,
+            26492928,
+            26492928,
+            26492928,
+            23560192,
+            26492928,
+            26476544,
+            26492928,
+            23560192,
+            26476544,
+            26492928,
+            26492928,
+            23543808,
+            26492928,
+            26492928,
+            26460160,
+            23543808,
+            26492928,
+            26492928,
+            26492928,
+            23543808
+          ],
+          "expertLayers": [
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            },
+            {
+              "bytesPerExpert": 1769472,
+              "expertCount": 256,
+              "minimumSlots": 8
+            }
+          ],
+          "fixedResidentBytes": 574570496,
+          "rowAccessTables": [
+            {
+              "bytesPerRow": 72,
+              "maximumRowsPerToken": 16,
+              "rowCount": 160003086
+            }
+          ]
+        },
+        "manifestSHA256": "1a45c71c941df2da47a42d3c6922af2f092b8eb9ba45cb17455a313be49f44be",
+        "minimumDenseStagingBytes": 38042624,
+        "modelID": "mlx-community/Qwen4-35B-A3B-4bit",
+        "packedResidentPayloadBytes": 1602256128,
+        "schemaVersion": 1,
+        "weightsSHA256": "4898b3ce3376b70719e3ff4314954b1065c62e471ab82106c8dd58d610c7e492"
+      },
+      "sourceIndexSHA256": "4bad7e8963ea62c61c6ac3d0d09c8368fbdb61a73e12d995fb76a29ae6b5712d"
     }
   },
   "schemaVersion": 1

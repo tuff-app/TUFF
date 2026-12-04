@@ -70,7 +70,7 @@ providers:
         compat:
           supportsReasoningEffort: false
           thinkingFormat: qwen-chat-template
-      qwen3.6-35b-a3b:
+      qwen4-35b-a3b:
         maxTokens: 4096
         compat:
           supportsReasoningEffort: false
@@ -85,7 +85,7 @@ Restart OMP, then check it found the models and pick one:
 
 ```sh
 omp models tuff
-omp --model tuff/qwen3.6-35b-a3b
+omp --model tuff/qwen4-35b-a3b
 ```
 
 Big streamed models can take minutes to read OMP's instructions before the

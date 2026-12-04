@@ -3,6 +3,7 @@ import NIOCore
 import NIOHTTP1
 import NIOPosix
 import Synchronization
+import TUFFAppCore
 import TUFFInferenceTypes
 import TUFFRuntimeDescriptions
 import TUFFModelMetadata
@@ -479,7 +480,8 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
                 dialect: target.dialect,
                 preStagedImages: body.stagedImages,
                 attachmentLease: body.lease,
-                appleModel: modelID == "apple.on-device")
+                appleModel: modelID == "apple.on-device",
+                remoteModel: RemoteModelID(modelID) != nil)
             // A router stages images before it knows the model, so the model
             // it chose must take them. Images never pass silently unused.
             if !request.imageFiles.isEmpty, target.visionCapability != "ready" {
@@ -1074,7 +1076,7 @@ private extension ServerRequestError {
             .tooManyRequests
         case .modelMemoryBusy, .hostUnavailable, .modelBusy:
             .serviceUnavailable
-        case .malformedToolCall:
+        case .malformedToolCall, .providerFailed:
             // The request was fine; the model's output was not.
             .badGateway
         case .invalid(_, _, let code):

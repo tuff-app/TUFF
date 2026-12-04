@@ -94,6 +94,7 @@ public struct AppBugReport: Sendable {
         case .gemma4_26B_Heretic: "Gemma 4 26B Heretic"
         case .qwen36_35B_A3B: "Qwen3.6 35B-A3B"
         case .qwen38FlashNext: "Qwen3.8 Flash Next"
+        case .qwen4_35B_A3B: "Qwen4 35B-A3B"
         case .gptOss_20B: "GPT-OSS 20B"
         case .gptOss_120B: "GPT-OSS 120B"
         case .minimaxM27: "MiniMax M2.7"

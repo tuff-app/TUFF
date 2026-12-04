@@ -225,7 +225,7 @@ struct PromptComposerView: View {
             // the message box depending on which model was selected and how far
             // its optional pack had got. That belongs on Models, with the model
             // it is part of; this is the signpost.
-            if !model.isAppleSelected, !model.isImageInputAvailable,
+            if model.usesLocalRuntime, !model.isImageInputAvailable,
                model.selectedDescriptor.supportsImageInput,
                model.isVisionRuntimeSupported {
                 Divider()

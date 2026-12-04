@@ -15,11 +15,68 @@ final class HyperConnection {
     private let lowRankSiluPSO: MTLComputePipelineState
     private let combinePSO: MTLComputePipelineState
     private let injectPSO: MTLComputePipelineState
+    private let downInjectPSO: MTLComputePipelineState
 
-    init(context: MetalContext) throws {
+    /// `groupSize` is the INT4 affine group of the model's projections, which
+    /// `encodeDownInject` dequantizes.
+    init(context: MetalContext, groupSize: Int = Quantization.groupSize) throws {
+        precondition(Quantization.supportedGroupSizes.contains(groupSize),
+                     "unsupported affine group size \(groupSize)")
+        let groupConstants: [MetalFunctionConstant] =
+            groupSize == Quantization.groupSize
+                ? []
+                : [MetalFunctionConstant(index: Quantization.groupSizeFunctionConstantIndex,
+                                         value: .uint32(UInt32(groupSize)))]
         self.lowRankSiluPSO = try context.pipeline("hc_lowrank_silu_fp16")
         self.combinePSO = try context.pipeline("hc_combine_fp16")
         self.injectPSO = try context.pipeline("hc_inject_fp16")
+        self.downInjectPSO = try context.pipeline("hc_down_inject_splitk",
+            constants: groupConstants, maxTotalThreadsPerThreadgroup: 256)
+    }
+
+    /// Whether `encodeDownInject` covers a model's shapes: whole 128-byte
+    /// weight blocks over the stacked streams.
+    static func supportsFusedRead(stackedWidth: Int, lowRank: Int, streamCount: Int) -> Bool {
+        stackedWidth > 0 && stackedWidth % 256 == 0 && lowRank > 0 && streamCount > 0
+    }
+
+    /// One token's down and injection projections in one pass:
+    /// `lowRank[r] = silu(half(W_down[r] @ normed) / streamCount)` and
+    /// `inject[g] = W_inject[g] @ normed`. `inject` is nil for the
+    /// model-level mixer, which has no injection gate.
+    func encodeDownInject(commandBuffer: MTLCommandBuffer,
+                          down: TensorView,
+                          inject: TensorView?,
+                          normed: MTLBuffer,
+                          lowRank: MTLBuffer,
+                          injectOut: MTLBuffer,
+                          lowRankCount: Int,
+                          stackedWidth: Int,
+                          streamCount: Int) {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+        enc.setComputePipelineState(downInjectPSO)
+        enc.setBuffer(down.buffer, offset: Int(down.offset), index: 0)
+        enc.setBuffer(down.buffer, offset: Int(down.scaleOffset), index: 1)
+        enc.setBuffer(down.buffer, offset: Int(down.biasOffset), index: 2)
+        let gate = inject ?? down
+        enc.setBuffer(gate.buffer, offset: Int(gate.offset), index: 3)
+        enc.setBuffer(gate.buffer, offset: Int(gate.scaleOffset), index: 4)
+        enc.setBuffer(gate.buffer, offset: Int(gate.biasOffset), index: 5)
+        enc.setBuffer(normed, offset: 0, index: 6)
+        enc.setBuffer(lowRank, offset: 0, index: 7)
+        enc.setBuffer(injectOut, offset: 0, index: 8)
+        var rows = UInt32(lowRankCount)
+        var injectRows = UInt32(inject == nil ? 0 : streamCount)
+        var n = UInt32(stackedWidth)
+        var scale = 1.0 / Float(streamCount)
+        enc.setBytes(&rows, length: 4, index: 9)
+        enc.setBytes(&injectRows, length: 4, index: 10)
+        enc.setBytes(&n, length: 4, index: 11)
+        enc.setBytes(&scale, length: 4, index: 12)
+        enc.dispatchThreadgroups(
+            MTLSize(width: Int(rows + injectRows), height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.endEncoding()
     }
 
     /// `out[i] = silu(x[i] / streamCount)` over the low-rank projection.

@@ -1,3 +1,4 @@
+import TUFFRuntimeDescriptions
 import Foundation
 import TUFFFormat
 
@@ -39,6 +40,10 @@ struct ResidentEntry: Sendable {
     let weightTransform: RangeCopyTransform
     let scaleTransform: RangeCopyTransform
     let biasTransform: RangeCopyTransform
+    /// The source holds 4-bit codes that this entry stores as 8-bit codes
+    /// under the same scales and biases. The range-copy planner writes it
+    /// word by word.
+    let widensQ4ToQ8: Bool
 
     init(name: String,
          dtype: UInt8,
@@ -55,7 +60,8 @@ struct ResidentEntry: Sendable {
          sourceBiases: SourceTensor?,
          companionTransform: RangeCopyTransform = .identity,
          weightTransform: RangeCopyTransform = .identity,
-         scaleTransform: RangeCopyTransform? = nil, biasTransform: RangeCopyTransform? = nil) {
+         scaleTransform: RangeCopyTransform? = nil, biasTransform: RangeCopyTransform? = nil,
+         widensQ4ToQ8: Bool = false) {
         self.name = name
         self.dtype = dtype
         self.logicalShape4 = logicalShape4
@@ -73,6 +79,7 @@ struct ResidentEntry: Sendable {
         self.weightTransform = weightTransform
         self.scaleTransform = scaleTransform ?? companionTransform
         self.biasTransform = biasTransform ?? companionTransform
+        self.widensQ4ToQ8 = widensQ4ToQ8
     }
 }
 
@@ -200,6 +207,12 @@ struct VisionPackPlan: Sendable {
         /// A Transformers Conv3D kernel, `[out, channels, t, h, w]`, that has
         /// to be reordered channels-last after it is copied.
         let reordersChannelsLast: Bool
+        /// The kernel's `[out, channels, t, h, w]` shape when it is reordered.
+        /// mlx-lm stores the same kernel flattened to `[out, channels*t*h*w]`.
+        var channelsFirstShape: [UInt64] {
+            guard source.shape.count == 2, shape.count == 5 else { return source.shape }
+            return [shape[0], shape[4], shape[1], shape[2], shape[3]]
+        }
 
         init(source: SourceTensor, executionPosition: Int, fileOffset: UInt64,
              quantSpec: QuantSpec?, groupSize: Int, name: String? = nil,
@@ -265,6 +278,9 @@ enum RepackPlanner {
             // Qwen 3.6's tower again; only the merger widens, to the 5,120-wide
             // residual: (5120 - 2048) * 4608 * 2 + (5120 - 2048) * 2 bytes more.
             expected = (333, 921_460_192)
+        case SupportedModelSource.qwen4_35B_A3B.modelID:
+            // Qwen 4 35B-A3B keeps Qwen 3.6's tower and 2,048-wide merger.
+            expected = (333, 893_142_496)
         case "ornith-ai/Ornith-1.5-35B-A3B":
             // Ornith's BF16 release of the 35B: Qwen 3.6's tower and width.
             expected = (333, 893_142_496)
@@ -330,9 +346,14 @@ enum RepackPlanner {
                 quantSpec = nil
             }
             let name = canonicalVisionName(tensor.name)
-            let reorders = name == "vision_tower.patch_embed.proj.weight"
-                && tensor.shape.count == 5 && tensor.shape[1] == 3
-            let shape = reorders
+            let isPatchEmbed = name == "vision_tower.patch_embed.proj.weight"
+            // mlx-lm's Linear form of the kernel: `[out, channels, t, h, w]`
+            // flattened, which for Qwen's tower is 3 x 2 x 16 x 16.
+            let flattened = isPatchEmbed && tensor.shape == [1_152, 1_536]
+            let reorders = isPatchEmbed
+                && ((tensor.shape.count == 5 && tensor.shape[1] == 3) || flattened)
+            let shape = flattened ? [1_152, 2, 16, 16, 3]
+                : reorders
                 ? [tensor.shape[0], tensor.shape[2], tensor.shape[3], tensor.shape[4], tensor.shape[1]]
                 : tensor.shape
             entries.append(.init(source: tensor,
@@ -349,9 +370,12 @@ enum RepackPlanner {
     }
 
     /// Transformers names the Qwen tower `model.visual.*`; MLX, and the pack,
-    /// `vision_tower.*`.
+    /// `vision_tower.*`. mlx-lm conversions keep it under the text model as
+    /// `model.vision_tower.*`.
     static func canonicalVisionName(_ name: String) -> String {
-        name.hasPrefix("model.visual.") ? "vision_tower." + name.dropFirst("model.visual.".count) : name
+        if name.hasPrefix("model.visual.") { return "vision_tower." + name.dropFirst("model.visual.".count) }
+        if name.hasPrefix("model.vision_tower.") { return String(name.dropFirst("model.".count)) }
+        return name
     }
 
     private static func visionExecutionKey(_ name: String) -> String {
@@ -509,6 +533,12 @@ enum RepackPlanner {
         for h in shardHeaders {
             for t in h.tensors { registry[t.name] = t }
         }
+        var treatments: [String: Qwen4MLXSourceAdapter.ResidentTreatment] = [:]
+        if Qwen4MLXSourceAdapter.applies(to: registry, arch: arch) {
+            let adapted = try Qwen4MLXSourceAdapter.adapt(registry: registry, arch: arch)
+            registry = adapted.registry
+            treatments = adapted.treatments
+        }
 
         // Source allowlisting owns exact fingerprint validation. Preserve the
         // declared override count for the output manifest audit.
@@ -562,7 +592,8 @@ enum RepackPlanner {
         let resident = try planResidentFile(path: residentPath,
                                             baseNames: lmResidentBases,
                                             registry: registry, meta: meta,
-                                            family: arch.family)
+                                            family: arch.family,
+                                            treatments: treatments)
 
         var layerPlans: [LayerFilePlan] = []
         if arch.feedForwardKind == .mixtureOfExperts {
@@ -645,7 +676,8 @@ enum RepackPlanner {
                                          baseNames: [String],
                                          registry: [String: SourceTensor],
                                          meta: IndexLoader.SourceMetadata,
-                                         family: RepackModelFamily) throws
+                                         family: RepackModelFamily,
+                                         treatments: [String: Qwen4MLXSourceAdapter.ResidentTreatment] = [:]) throws
                                         -> ResidentFilePlan {
         let entryCount = baseNames.count
 
@@ -677,6 +709,61 @@ enum RepackPlanner {
             let dtype = ietnyDtype(weight.dtype)
             let isQuantizedPacked = (weight.dtype == .u32)
                 && sourceName.hasSuffix(".weight")
+            let treatment = treatments[sourceName]
+
+            if treatment == .quantizeBF16ToQ8 {
+                // A BF16 router quantized to 8-bit affine at 64, the format
+                // the router kernels read.
+                let wSize = try RangeCopyTransform.bf16Q8Weights.destinationSize(
+                    sourceBytes: weight.sizeBytes, name: name)
+                let cSize = try RangeCopyTransform.bf16Q8Scales.destinationSize(
+                    sourceBytes: weight.sizeBytes, name: name)
+                let wOff = fileCursor
+                let sOff = wOff + wSize
+                let bOff = sOff + cSize
+                fileCursor = bOff + cSize
+                entries.append(ResidentEntry(
+                    name: name, dtype: GTurboFormatV1.DType.u32.rawValue,
+                    logicalShape4: padTo4(weight.shape),
+                    fileOffset: wOff, sizeBytes: wSize,
+                    scaleOffset: sOff, scaleSize: cSize,
+                    biasOffset: bOff, biasSize: cSize,
+                    quantSpec: QuantSpec(bits: 8, groupSize: 64),
+                    sourceWeight: weight, sourceScales: weight, sourceBiases: weight,
+                    weightTransform: .bf16Q8Weights,
+                    scaleTransform: .bf16Q8Scales, biasTransform: .bf16Q8Biases))
+                continue
+            }
+
+            if treatment == .widenQ4ToQ8 {
+                let base = String(sourceName.dropLast(".weight".count))
+                guard let scales = registry[base + ".scales"],
+                      let biases = registry[base + ".biases"],
+                      scales.dtype == .bf16, biases.dtype == .bf16 else {
+                    throw RepackError.missingScalesCompanion(name: name)
+                }
+                let spec = IndexLoader.quantSpec(forTensor: sourceName, meta: meta)
+                guard spec.bits == 4 else {
+                    throw RepackError.dtypeMismatch(name: name,
+                        detail: "expected 4-bit codes to widen, got \(spec.bits)-bit")
+                }
+                let logical = logicalShape(forPackedSource: weight.shape, bits: 4)
+                let wOff = fileCursor
+                let wSize = weight.sizeBytes * 2
+                let sOff = wOff + wSize
+                let bOff = sOff + scales.sizeBytes
+                fileCursor = bOff + biases.sizeBytes
+                entries.append(ResidentEntry(
+                    name: name, dtype: GTurboFormatV1.DType.u32.rawValue,
+                    logicalShape4: padTo4(logical),
+                    fileOffset: wOff, sizeBytes: wSize,
+                    scaleOffset: sOff, scaleSize: scales.sizeBytes,
+                    biasOffset: bOff, biasSize: biases.sizeBytes,
+                    quantSpec: QuantSpec(bits: 8, groupSize: spec.groupSize),
+                    sourceWeight: weight, sourceScales: scales, sourceBiases: biases,
+                    widensQ4ToQ8: true))
+                continue
+            }
 
             if isQuantizedPacked {
                 let base = String(sourceName.dropLast(".weight".count))
@@ -733,7 +820,8 @@ enum RepackPlanner {
                     biasOffset: 0, biasSize: 0,
                     quantSpec: nil,
                     sourceWeight: weight, sourceScales: nil, sourceBiases: nil,
-                    companionTransform: .identity))
+                    companionTransform: .identity,
+                    weightTransform: treatment == .normMinusOne ? .bf16NormMinusOne : .identity))
             }
         }
 
@@ -787,6 +875,18 @@ enum RepackPlanner {
         var cursor: UInt64 = 0
         var rowStart: UInt64 = 0
         var rowWidth = 0
+        var groupSize = 0
+        // A table stored one head per shard must hold exactly the rows the
+        // hash can address: each head's prime vocabulary.
+        var headRows: [Int64]?
+        if shardBases.count == arch.ngramHeads, arch.variant == .qwen4_35B_A3B {
+            headRows = NgramEmbeddingConfig(
+                layer: arch.ngramLayer, ngramSize: arch.ngramSize, heads: arch.ngramHeads,
+                headsPerNgram: arch.ngramHeadsPerNgram, vocabSizeBase: arch.ngramVocabSizeBase,
+                shardCount: arch.ngramShardCount, embedDim: arch.ngramEmbedDim,
+                convKernelSize: arch.ngramConvKernelSize, eosTokenID: Int32(arch.ngramEosTokenID))
+                .derivedHashConstants(unigramVocabSize: arch.vocabSize).headVocabSizes
+        }
 
         for index in 0..<shardBases.count {
             guard let (_, base) = shardBases[index] else {
@@ -832,12 +932,24 @@ enum RepackPlanner {
                     "n-gram row width \(width) does not divide the embedding "
                         + "across \(arch.ngramHeads) heads")
             }
-            let groups = UInt64(width / ngramGroupSize)
-            guard width % ngramGroupSize == 0,
-                  scales.shape[1] == groups, biases.shape[1] == groups else {
+            // Flash Next groups the table at 32; the Qwen4 MLX conversion at
+            // 64. The scales say which.
+            guard scales.shape[1] > 0, UInt64(width) % scales.shape[1] == 0 else {
+                throw RepackError.shapeMismatch(name: base, detail:
+                    "n-gram scales do not divide the row into groups")
+            }
+            let shardGroupSize = width / Int(scales.shape[1])
+            if groupSize == 0 { groupSize = shardGroupSize }
+            guard RepackQuantGroup.supported.contains(shardGroupSize),
+                  shardGroupSize == groupSize,
+                  biases.shape[1] == scales.shape[1] else {
                 throw RepackError.shapeMismatch(name: base, detail:
                     "n-gram scales and biases must carry one value per "
-                        + "\(ngramGroupSize)-wide group")
+                        + "\(groupSize)-wide group")
+            }
+            if let headRows, rows != UInt64(headRows[index]) {
+                throw RepackError.shapeMismatch(name: base, detail:
+                    "n-gram head \(index) has \(rows) rows, the hash expects \(headRows[index])")
             }
 
             let weightOffset = cursor
@@ -861,7 +973,7 @@ enum RepackPlanner {
             path: path,
             layerIndex: layerIndex,
             rowWidth: rowWidth,
-            groupSize: ngramGroupSize,
+            groupSize: groupSize,
             rowCount: rowStart,
             shards: shards,
             fileSize: cursor)

@@ -98,6 +98,9 @@ public final class AppModel {
     public let networkStatus: AppNetworkStatus
     /// Folders, the local index, provider keys and the tools built from them.
     public let toolStore: AppToolStore
+    /// Model providers the user added, such as OpenAI or Anthropic, and
+    /// their keys. Empty until the user adds one.
+    public let providerStore: AppRemoteProviderStore
     #if os(macOS)
     /// The web sandbox: started and stopped here, used only through the
     /// tool store's sandbox access.
@@ -516,8 +519,10 @@ public final class AppModel {
     private let attachmentStore: AppImageAttachmentStore
     public let isVisionRuntimeSupported: Bool
 
+    /// Every Apple Silicon Mac: GPUs without tensor ops (M1) run the image
+    /// tower on portable kernels.
     public static var currentDeviceSupportsVisionRuntime: Bool {
-        TUFFDeviceCapabilities.current().appleSiliconGeneration >= 2
+        TUFFDeviceCapabilities.current().appleSiliconGeneration >= 1
     }
 
     /// `otherInstalls` replaces the coordinators the catalog would build for
@@ -536,6 +541,7 @@ public final class AppModel {
                 settingsPersistenceEnabled: Bool = false,
                 deviceCapabilities: TUFFDeviceCapabilities = .current(),
                 toolStore: AppToolStore? = nil,
+                providerStore: AppRemoteProviderStore? = nil,
                 networkStatus: AppNetworkStatus? = nil,
                 deletionCleanup: AppModelDeletionCleanup? = nil) {
         let directory = (modelDirectory ?? AppModelLocation.defaultURL()).standardizedFileURL
@@ -560,6 +566,7 @@ public final class AppModel {
         self.conversationStore = conversationStore
         let tools = toolStore ?? .inMemory()
         self.toolStore = tools
+        self.providerStore = providerStore ?? .inMemory()
         #if os(macOS)
         let sandbox = SandboxController()
         self.sandbox = sandbox
@@ -701,8 +708,10 @@ public final class AppModel {
         }
         if settingsPersistenceEnabled {
             for kind in AppleModelKind.allCases {
-                appleSystemPrompts[kind.rawValue] = UserDefaults.standard.string(forKey: kind.rawValue + ".systemPrompt") ?? ""
+                externalSystemPrompts[kind.rawValue] = UserDefaults.standard.string(forKey: kind.rawValue + ".systemPrompt") ?? ""
             }
+            remoteReasoningEffort = UserDefaults.standard.string(forKey: Self.remoteReasoningKey)
+                .flatMap { Self.remoteReasoningEfforts.contains($0) ? $0 : nil }
         }
         applySelectedConversationModelBinding()
         // Staged images of runs that were killed before they could clean up;
@@ -727,14 +736,39 @@ public final class AppModel {
     public static let appleModelID = "apple.on-device"
     public var selectedAppleModel: AppleModelKind? { AppleModelKind(rawValue: selectedModelID) }
     public var isAppleSelected: Bool { selectedAppleModel != nil }
-    public var selectedProviderKey: String { isAppleSelected ? selectedModelID : selectedDescriptor.settingsProfileKey }
-    public var selectedModelName: String { selectedAppleModel?.name ?? selectedDescriptor.shortName }
+    /// The selected model when it runs at a provider the user added.
+    public var selectedRemoteModel: RemoteModelID? { RemoteModelID(selectedModelID) }
+    public var isRemoteSelected: Bool { selectedRemoteModel != nil }
+    /// The selected provider for a remote model, while it is still set up
+    /// and still offers that model.
+    public var selectedRemoteProvider: RemoteProvider? { selectedRemoteModel.flatMap(providerStore.resolve) }
+    /// Whether the selected model runs in TUFF's own engine, with a load,
+    /// memory settings and a model directory. Apple and remote models don't.
+    public var usesLocalRuntime: Bool { !isAppleSelected && !isRemoteSelected }
+    public var selectedProviderKey: String { usesLocalRuntime ? selectedDescriptor.settingsProfileKey : selectedModelID }
+    public var selectedModelName: String {
+        selectedAppleModel?.name ?? selectedRemoteModel.map(providerStore.displayName) ?? selectedDescriptor.shortName
+    }
+    /// Where the selected remote model runs, for labels: "Remote" or "On
+    /// this Mac", and the provider's name.
+    public var selectedRemoteLabel: String? {
+        guard isRemoteSelected else { return nil }
+        guard let provider = selectedRemoteProvider else { return "Remote, provider removed" }
+        return (provider.isOnThisMac ? "On this Mac" : "Remote") + " \u{00B7} " + provider.name
+    }
+
+    /// Profile keys of models that do not run in TUFF's engine.
+    static func isExternalModelKey(_ key: String?) -> Bool {
+        guard let key else { return false }
+        return AppleModelKind(rawValue: key) != nil || RemoteModelID(key) != nil
+    }
     public private(set) var appleAvailability = AppleModelAvailability.current()
     @ObservationIgnored var appleAvailabilityProvider: () -> AppleModelAvailability = { .current() }
     @ObservationIgnored var appleCloudAvailabilityProvider: () -> AppleModelAvailability = { .current(for: .privateCloudCompute) }
     public private(set) var appleCloudAvailability = AppleModelAvailability.current(for: .privateCloudCompute)
     private var lastLocalModelID: String?
-    private var appleSystemPrompts: [String: String] = [:]
+    /// System prompts of Apple and remote models, which have no profile.
+    private var externalSystemPrompts: [String: String] = [:]
     public var availableAppleModels: [AppleModelKind] {
         AppleModelKind.allCases.filter { availability(for: $0).canGenerate }
     }
@@ -757,11 +791,48 @@ public final class AppModel {
         }
         if let id = conversationStore.selectedConversationID { endConversationSession(id) }
         persistSettings()
-        if !isAppleSelected { lastLocalModelID = selectedModelID }
+        if usesLocalRuntime { lastLocalModelID = selectedModelID }
         selectedModelID = kind.rawValue
         if conversationStore.selectedConversationID == nil { conversationStore.startNewConversation(modelID: kind.rawValue) }
         conversationStore.rebindConversation(to: kind.rawValue)
         error = nil
+    }
+
+    // MARK: - Remote models
+
+    /// Every model offered by the providers the user added, in their order.
+    public var remoteModelChoices: [(provider: RemoteProvider, model: RemoteModelID)] {
+        providerStore.providers.flatMap { provider in
+            provider.models.map { (provider, provider.modelID($0)) }
+        }
+    }
+
+    /// Chat with a model at a provider. The chat carries on as it is: its
+    /// history, images and tool rounds go to the provider with the next
+    /// message.
+    public func selectRemoteModel(_ id: RemoteModelID) {
+        guard providerStore.resolve(id) != nil, !isRunning, !loadState.isLoading,
+              selectedModelID != id.rawValue else { return }
+        if let conversationID = conversationStore.selectedConversationID { endConversationSession(conversationID) }
+        persistSettings()
+        if usesLocalRuntime { lastLocalModelID = selectedModelID }
+        selectedModelID = id.rawValue
+        if conversationStore.selectedConversationID == nil {
+            conversationStore.startNewConversation(modelID: id.rawValue)
+        }
+        conversationStore.rebindConversation(to: id.rawValue)
+        error = nil
+    }
+
+    static let remoteReasoningKey = "remoteModels.reasoningEffort"
+    /// The reasoning levels offered for remote models. Nil sends nothing,
+    /// so the model does what it does by default.
+    public static let remoteReasoningEfforts = ["low", "medium", "high"]
+    public var remoteReasoningEffort: String? {
+        didSet {
+            guard settingsPersistenceEnabled else { return }
+            UserDefaults.standard.set(remoteReasoningEffort, forKey: Self.remoteReasoningKey)
+        }
     }
 
     // MARK: - Model catalog
@@ -789,14 +860,15 @@ public final class AppModel {
     public func modelShortName(forProfileKey key: String?) -> String {
         guard let key else { return selectedModelName }
         if let kind = AppleModelKind(rawValue: key) { return kind.name }
+        if let remote = RemoteModelID(key) { return providerStore.displayName(remote) }
         return installs.first {
             $0.descriptor.settingsProfileKey == key
         }?.descriptor.shortName ?? key
     }
 
     private func applySelectedConversationModelBinding() {
-        if let key = conversationStore.selectedConversation?.modelID, AppleModelKind(rawValue: key) != nil {
-            if !isAppleSelected { lastLocalModelID = selectedModelID }
+        if let key = conversationStore.selectedConversation?.modelID, Self.isExternalModelKey(key) {
+            if usesLocalRuntime { lastLocalModelID = selectedModelID }
             selectedModelID = key
             return
         }
@@ -974,8 +1046,8 @@ public final class AppModel {
         guard canSelectConversation(record) else { return }
         if !isRunning { releaseTranscriptImages() }
         conversationStore.selectConversation(id: record.id)
-        if AppleModelKind(rawValue: record.modelID) != nil {
-            if !isAppleSelected { lastLocalModelID = selectedModelID }
+        if Self.isExternalModelKey(record.modelID) {
+            if usesLocalRuntime { lastLocalModelID = selectedModelID }
             selectedModelID = record.modelID
         }
         if let coordinator = installs.first(where: {
@@ -1109,15 +1181,19 @@ public final class AppModel {
         conversationStore.selectedConversationID.map { activeAnswerRuns[$0] != nil } ?? false
     }
 
-    public var isModelAvailable: Bool { isAppleSelected ? selectedAppleAvailability.canGenerate : loadState.isReady }
+    public var isModelAvailable: Bool {
+        if isAppleSelected { return selectedAppleAvailability.canGenerate }
+        if isRemoteSelected { return selectedRemoteProvider != nil }
+        return loadState.isReady
+    }
 
     public var hasStaleLoadedRuntime: Bool {
-        guard !isAppleSelected, loadState.isReady, let loadedRuntimeKey else { return false }
+        guard usesLocalRuntime, loadState.isReady, let loadedRuntimeKey else { return false }
         return loadedRuntimeKey != currentRuntimeKey
     }
 
     public var canLoadModel: Bool {
-        !isAppleSelected && isModelInstalled && hardwareRequirementsSatisfied(for: selectedInstall)
+        usesLocalRuntime && isModelInstalled && hardwareRequirementsSatisfied(for: selectedInstall)
             && memoryRequirementsSatisfied
             && !runsBlockModelLifecycle
             && !isVisionCompanionOperationInProgress
@@ -1130,7 +1206,7 @@ public final class AppModel {
     }
 
     public var canReloadModel: Bool {
-        !isAppleSelected && isModelInstalled && hardwareRequirementsSatisfied(for: selectedInstall)
+        usesLocalRuntime && isModelInstalled && hardwareRequirementsSatisfied(for: selectedInstall)
             && memoryRequirementsSatisfied
             && !runsBlockModelLifecycle
             && !isVisionCompanionOperationInProgress
@@ -1138,7 +1214,7 @@ public final class AppModel {
     }
 
     public var canUnloadModel: Bool {
-        !isAppleSelected && isModelInstalled && !runsBlockModelLifecycle
+        usesLocalRuntime && isModelInstalled && !runsBlockModelLifecycle
             && !isVisionCompanionOperationInProgress
             && loadState.isReady
     }
@@ -1161,7 +1237,7 @@ public final class AppModel {
 
     public var isModelInstalled: Bool { selectedInstall.isInstalled }
 
-    public var requiresModelInstallation: Bool { !isAppleSelected && !isModelInstalled }
+    public var requiresModelInstallation: Bool { usesLocalRuntime && !isModelInstalled }
 
     public var installDescriptor: AppModelInstallDescriptor { selectedDescriptor }
 
@@ -1510,6 +1586,10 @@ public final class AppModel {
                 && imageAttachments.isEmpty && conversation.allSatisfy { $0.images.isEmpty && $0.toolRounds.isEmpty }
                 && hasComposedInput
         }
+        if isRemoteSelected {
+            return selectedRemoteProvider != nil && !isRunning && !loadState.isLoading && !isAddingImages
+                && hasComposedInput
+        }
         // Staging copies the files a request will carry. Starting a run while
         // it is in flight sent a request without those images and then landed
         // them on the next message instead.
@@ -1582,7 +1662,7 @@ public final class AppModel {
         // already written is carried here. Without it the finished turn would
         // replace a long truncated answer with its own tail.
         let liveTranscript = activeRunConversationID == conversationStore.selectedConversationID
-            && !isAppleSelected
+            && usesLocalRuntime
             && !(client is any AppSessionInferenceClient)
             ? generationTranscriptMailbox?.completeText : nil
         return conversationStore.outputAssistantPrefix + (liveTranscript ?? outputText)
@@ -1632,7 +1712,8 @@ public final class AppModel {
             requiresInstallation: requiresModelInstallation,
             installState: installState,
             installReadiness: installReadiness,
-            loadState: isAppleSelected ? (selectedAppleAvailability.canGenerate ? .ready(modelDirectory: URL(fileURLWithPath: "/"), loadSeconds: 0) : .notLoaded) : loadState,
+            loadState: usesLocalRuntime ? loadState
+                : (isModelAvailable ? .ready(modelDirectory: URL(fileURLWithPath: "/"), loadSeconds: 0) : .notLoaded),
             hasStaleRuntime: hasStaleLoadedRuntime,
             isRunning: isSelectedConversationRunning,
             isGenerationCancellationPending: isCancellationPending,
@@ -1955,13 +2036,16 @@ public final class AppModel {
     /// offered an Add-images button with no tower behind it, and the failure
     /// only surfaced when the user pressed Generate.
     public var isImageInputAvailable: Bool {
-        !isAppleSelected && selectedDescriptor.supportsImageInput
+        // A remote model reads images if the provider takes them; one that
+        // does not refuses the request, so an image is never ignored.
+        if isRemoteSelected { return true }
+        return !isAppleSelected && selectedDescriptor.supportsImageInput
             && isVisionRuntimeSupported && isVisionPackInstalled
     }
 
     /// Image support is part of this build. Hardware support and companion-pack
     /// availability are separate so the inspector can explain either absence.
-    public var visionRuntimeEnabled: Bool { !isAppleSelected && selectedDescriptor.supportsImageInput }
+    public var visionRuntimeEnabled: Bool { usesLocalRuntime && selectedDescriptor.supportsImageInput }
 
     /// Room left for the prompt when working out how many images fit. The
     /// runtime still rejects a combination that does not fit, so this only has
@@ -1973,7 +2057,8 @@ public final class AppModel {
     /// which meant the same set of images was accepted over the API and refused
     /// in the app.
     public var maximumImageAttachments: Int {
-        guard selectedDescriptor.supportsImageInput else { return 0 }
+        if isRemoteSelected { return 8 }
+        guard usesLocalRuntime, selectedDescriptor.supportsImageInput else { return 0 }
         // The context a run will actually use, which is the loaded session's
         // until it is reloaded. Capping on the pending setting instead let the
         // composer accept images the request then refused.
@@ -2154,12 +2239,12 @@ public final class AppModel {
     }
 
     public var canTuneAutomaticMemory: Bool {
-        !isAppleSelected && automaticMemory && isModelInstalled && loadState.isReady && !isRunning
+        usesLocalRuntime && automaticMemory && isModelInstalled && loadState.isReady && !isRunning
             && !isVisionCompanionOperationInProgress && hardwareRequirementsSatisfied(for: selectedInstall)
     }
 
     private func beginLoad(calibrate: Bool = false) {
-        guard !isAppleSelected else { return }
+        guard usesLocalRuntime else { return }
         guard let lifecycle = client as? AppModelLifecycleClient else {
             loadState = .failed(.modelLoadFailed("This client has no model load lifecycle."))
             return
@@ -3036,7 +3121,7 @@ public final class AppModel {
 
     private func persistSettings() {
         // Keep the profile cache current even when persistence is disabled.
-        if !isAppleSelected { captureSelectedSettingsProfile() }
+        if usesLocalRuntime { captureSelectedSettingsProfile() }
         guard settingsPersistenceEnabled else {
             unsavedProfileKeys.removeAll()
             return
@@ -3261,7 +3346,7 @@ public final class AppModel {
     public func run() {
         if isAppleSelected { refreshAppleAvailability() }
         guard canRun else { return }
-        if !isAppleSelected {
+        if usesLocalRuntime {
             if automaticMemory, let summary = AppAutomaticMemoryPlanner.layoutSummary(at: URL(fileURLWithPath: modelPathText)) {
                 // Leave room for the answer and tool results before selecting a
                 // larger window. The helper checks the actual tokenizer count.
@@ -3444,6 +3529,10 @@ public final class AppModel {
         let scopedClient: any AppInferenceClient
         if isAppleSelected {
             scopedClient = AppleInferenceClient(kind: selectedAppleModel ?? .onDevice)
+        } else if let remote = selectedRemoteModel, let provider = selectedRemoteProvider {
+            scopedClient = RemoteInferenceClient(
+                client: providerStore.client(for: provider), model: remote.modelID,
+                maxTokens: nil, reasoning: remoteReasoningEffort.map(RemoteReasoning.effort) ?? .providerDefault)
         } else if let sessionClient = client as? any AppSessionInferenceClient {
             scopedClient = sessionClient.scopedSession(conversationStore.sessionID(for: conversationID))
         } else {
@@ -3631,7 +3720,7 @@ public final class AppModel {
     /// prompt would not land in the reply. Gemma and ChatML both end their
     /// prompt exactly where the assistant's text starts.
     private var supportsAssistantContinuation: Bool {
-        !isAppleSelected && selectedDescriptor.family != .gptOss
+        usesLocalRuntime && selectedDescriptor.family != .gptOss
     }
 
     private var lastRunWasCutOff: Bool {
@@ -3663,10 +3752,15 @@ public final class AppModel {
     /// Set in Settings and stored with the rest of that model's profile, so
     /// each model carries its own.
     public var modelSystemPrompt: String {
-        get { isAppleSelected ? (appleSystemPrompts[selectedModelID] ?? "") : settingsStore.systemPrompt }
+        get {
+            guard !usesLocalRuntime else { return settingsStore.systemPrompt }
+            if let prompt = externalSystemPrompts[selectedModelID] { return prompt }
+            return settingsPersistenceEnabled
+                ? UserDefaults.standard.string(forKey: selectedModelID + ".systemPrompt") ?? "" : ""
+        }
         set {
-            if isAppleSelected {
-                appleSystemPrompts[selectedModelID] = newValue
+            if !usesLocalRuntime {
+                externalSystemPrompts[selectedModelID] = newValue
                 if settingsPersistenceEnabled { UserDefaults.standard.set(newValue, forKey: selectedModelID + ".systemPrompt") }
                 return
             }
@@ -3787,6 +3881,28 @@ public final class AppModel {
         }
         let systemPrompt = ([effectiveSystemPrompt ?? "", instructions] + workspaceInstructions)
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
+        if isRemoteSelected {
+            guard selectedRemoteProvider != nil else {
+                throw AppInferenceError.invalidRequest(
+                    "This model's provider is no longer set up in TUFF. Pick another model.")
+            }
+            guard !composedPromptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !imageAttachments.isEmpty else {
+                throw AppInferenceError.invalidRequest("Prompt or image cannot be empty.")
+            }
+            // The provider's own limits apply; these only size tool results.
+            return AppGenerationRequest(
+                modelDirectory: URL(fileURLWithPath: "/"),
+                prompt: composedPromptText,
+                systemPrompt: systemPrompt,
+                history: requestHistory(imageBudget: max(0, Self.remoteImageBudget - imageAttachments.count)),
+                imageAttachments: imageAttachments,
+                maxNewTokens: AnthropicWire.defaultMaxTokens,
+                maxContextTokens: Self.remoteContextTokens,
+                temperature: 1, topK: nil, topP: nil,
+                tools: AppToolCatalog.definitions(for: capabilities),
+                conversationKey: conversationStore.selectedConversationID?.uuidString)
+        }
         let request = AppGenerationRequest(
             modelDirectory: URL(fileURLWithPath: modelPathText),
             // Attached files become prompt text here, at the one point where
@@ -3820,6 +3936,12 @@ public final class AppModel {
         try request.validate(requireModelDirectory: true)
         return request
     }
+
+    /// Images a request to a remote model carries from earlier turns.
+    static let remoteImageBudget = 20
+    /// The context assumed for a remote model when fitting tool results.
+    /// Most current models have more; this keeps results within any of them.
+    static let remoteContextTokens = 128_000
 
     /// The day, as tool instructions state it. Kept to the day so the system
     /// prompt, and the cached state built on it, is stable within a day.
@@ -3894,7 +4016,7 @@ public final class AppModel {
     private func recordAutoPerformance(_ diagnostics: AppDiagnostics, completed: Bool = true) {
         // The run's own model, not whatever is selected now: the selection may
         // have moved to another model while this chat kept generating.
-        guard AppleModelKind(rawValue: handlingAnswerRun?.modelProfileKey ?? "") == nil, automaticMemory, settingsPersistenceEnabled, diagnostics.toolRounds == 0,
+        guard !Self.isExternalModelKey(handlingAnswerRun?.modelProfileKey), automaticMemory, settingsPersistenceEnabled, diagnostics.toolRounds == 0,
               let runKey = handlingAnswerRun?.runtimeKey,
               handlingAnswerRun?.modelProfileKey == selectedProviderKey,
               let summary = AppAutomaticMemoryPlanner.layoutSummary(at: runKey.modelDirectory) else { return }
@@ -3963,7 +4085,7 @@ public final class AppModel {
     }
 
     private func materializeServiceTranscript() {
-        guard AppleModelKind(rawValue: handlingAnswerRun?.modelProfileKey ?? "") == nil, !(client is any AppSessionInferenceClient), activeAnswerRuns.count <= 1 else { return }
+        guard !Self.isExternalModelKey(handlingAnswerRun?.modelProfileKey), !(client is any AppSessionInferenceClient), activeAnswerRuns.count <= 1 else { return }
         guard let reporter = client as? any AppInferenceTranscriptReporting else { return }
         outputText = reporter.generationTranscriptMailbox.completeText
     }
@@ -3999,7 +4121,7 @@ public final class AppModel {
         // memory, so after an ordinary answer the composer asked for a reload
         // nobody had caused (#54). `run` still reloads with a larger window
         // when the conversation outgrows the loaded one.
-        if !isAppleSelected, activeAnswerRuns.isEmpty, automaticMemory, settingsPersistenceEnabled, !loadState.isReady {
+        if usesLocalRuntime, activeAnswerRuns.isEmpty, automaticMemory, settingsPersistenceEnabled, !loadState.isReady {
             applySettingsProfile(storedSettingsProfile(for: selectedInstall))
         }
     }
@@ -4027,6 +4149,9 @@ public final class AppModel {
 
     public var toolSupport: AppToolSupport {
         if isAppleSelected { return .unavailable("Apple supports text chat only; tools are unavailable.") }
+        // Tools go through the provider's tool-calling API. Whether a given
+        // model calls them well is up to the model.
+        if isRemoteSelected { return .untested }
         guard let id = selectedDescriptor.catalogID else { return .untested }
         return AppToolSupport.forModel(id)
     }

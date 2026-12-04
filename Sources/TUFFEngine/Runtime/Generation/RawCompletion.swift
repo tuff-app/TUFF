@@ -136,6 +136,24 @@ extension GenerationConfig {
         temperature == 0 && repetitionPenalty == 1
     }
 
+    /// The app and server turn on Auto speculation for greedy requests.
+    /// It never changes the output, and the controller pauses it when it
+    /// does not pay. Benchmark requests (`ignoreEOS`) keep plain decode so
+    /// their numbers stay comparable; `TUFF_SPECULATIVE=off` disables it.
+    public func withAutomaticSpeculation(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> GenerationConfig {
+        guard speculative.mode == .off, isPureGreedy, ignoreEOS != true,
+              environment["TUFF_SPECULATIVE"] != "off" else { return self }
+        var config = self
+        config.speculative = SpeculativeDecodeConfig(mode: .auto, draftTokens: 4)
+        return config
+    }
+
+    /// A fresh drafter for a request whose config speculates.
+    public var automaticDraftProducer: (any DraftTokenProducer)? {
+        speculative.isEnabled ? PromptLookupDraftTokenProducer() : nil
+    }
 }
 
 protocol GreedyHeadReporting: Sendable {
@@ -388,6 +406,8 @@ public func runRawCompletion(producer: any LogitProducer,
         && multimodalInput == nil
         && draftProducer != nil
         && speculativeVerifier?.supportsSpeculativeVerification == true
+        && (config.speculative.mode != .auto
+            || speculativeVerifier?.automaticSpeculationCanPay == true)
     let speculativeUnavailableForAuto = config.speculative.mode == .auto
         && !speculativeEnabled
     var speculativeController = SpeculativeDecodeController(
@@ -626,7 +646,7 @@ public func runRawCompletion(producer: any LogitProducer,
                 } catch {
                     // A cancellation or malformed verifier result must not
                     // strand a speculative tail in the target cache.
-                    try? speculativeVerifier.commitSpeculativePrefix(0)
+                    try? await speculativeVerifier.commitSpeculativePrefix(0)
                     throw error
                 }
                 speculativeVerificationBlocks += 1
@@ -658,15 +678,20 @@ public func runRawCompletion(producer: any LogitProducer,
                         } else {
                             // The boundary token was visible but not target-KV
                             // committed, exactly like scalar max/stop handling.
-                            try speculativeVerifier.commitSpeculativePrefix(
+                            try await speculativeVerifier.commitSpeculativePrefix(
                                 committedCandidateCount)
                             position = roundStartPosition + committedCandidateCount
                             break generationLoop
                         }
                     }
 
-                    try speculativeVerifier.commitSpeculativePrefix(
+                    // A hybrid target replays the accepted prefix here; that
+                    // is part of what the block cost.
+                    let commitStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                    try await speculativeVerifier.commitSpeculativePrefix(
                         committedCandidateCount)
+                    let commitWallNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - commitStart
+                    speculativeVerificationWallNanos &+= commitWallNanos
                     position = roundStartPosition + committedCandidateCount
 
                     // On mismatch this is the target correction. When every draft
@@ -684,7 +709,8 @@ public func runRawCompletion(producer: any LogitProducer,
                     speculativeController.record(
                         proposedTokens: proposal.count,
                         acceptedTokens: plan.decision.acceptedDraftCount,
-                        verificationWallNanos: plan.verification.metrics.wallNanos,
+                        verificationWallNanos: plan.verification.metrics.wallNanos
+                            &+ commitWallNanos,
                         draftWallNanos: draftWallNanos,
                         boundaryAdvanceNanos: boundaryAdvance.wallNanos,
                         verificationExpertBytes:
@@ -695,7 +721,7 @@ public func runRawCompletion(producer: any LogitProducer,
                     // Tokens already emitted from the accepted prefix must stay
                     // backed by target KV even when cancellation arrives from a
                     // progress callback during the block.
-                    try? speculativeVerifier.commitSpeculativePrefix(
+                    try? await speculativeVerifier.commitSpeculativePrefix(
                         committedCandidateCount)
                     position = roundStartPosition + committedCandidateCount
                     throw error
@@ -707,6 +733,7 @@ public func runRawCompletion(producer: any LogitProducer,
         let tokenID = try nextScalarToken()
         guard try emitToken(tokenID) else { break }
         _ = try await advanceAfterCommittedToken(tokenID)
+        speculativeController.recordScalarToken()
     }
 
     var result = RawDecodeResult(prefillTokens: promptIds.count,
@@ -752,7 +779,7 @@ public func runRawCompletion(producer: any LogitProducer,
                                draftWallNanos: speculativeDraftWallNanos,
                                normalFallbackDecodes: speculativeFallbackDecodes,
                                adaptiveDisabled: speculativeUnavailableForAuto
-                                   || speculativeController.disabled))
+                                   || speculativeController.pauses > 0))
     result.prefixCheckpoints = prefixCheckpoints
     result.prefillPhases = prefillPhases
     result.stateSnapshot = stateSnapshot

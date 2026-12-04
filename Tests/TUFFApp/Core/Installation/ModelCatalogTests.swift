@@ -64,6 +64,9 @@ import TUFFRepackCore
             // Measured by the installer's own planner against this pin:
             // "planned: 1009.1 MiB to download, 859.6 MiB to write".
             .qwen38FlashNext: 1_058_209_792,
+            // "planned: 1009.7 MiB to download", the coalesced ranges over
+            // the tower's 893,142,496 bytes in shards 6 and 7.
+            .qwen4_35B_A3B: 1_058_708_448,
             // From the installer's resume checkpoint (`totalSourceBytes`)
             // against this pin.
             .qwen38_27B: 1_929_719_232,
@@ -169,6 +172,7 @@ import TUFFRepackCore
             "gpt-oss-120b",
             "minimax-m2.7",
             "qwen3.8-flash-next",
+            "qwen4-35b-a3b",
             "ornith-1.5-9b",
             "ornith-1.5-35b-a3b",
             "ornith-1.5-122b",
@@ -191,6 +195,7 @@ import TUFFRepackCore
             "gpt-oss-120b.gturbo",
             "minimax-m2.7.gturbo",
             "qwen38-flash-next.gturbo",
+            "qwen4-35b.gturbo",
             "ornith-9b.gturbo",
             "ornith-35b.gturbo",
             "ornith-122b.gturbo",

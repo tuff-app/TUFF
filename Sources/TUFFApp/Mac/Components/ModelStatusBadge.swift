@@ -7,13 +7,17 @@ struct ModelStatusBadge: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if !model.isAppleSelected { statusDot }
+            if model.usesLocalRuntime { statusDot }
             Text(model.selectedModelName)
                 .appFont(.callout.weight(.semibold))
                 .lineLimit(1)
-                .help(model.isAppleSelected ? model.selectedModelName : model.installDescriptor.repoID)
+                .help(model.usesLocalRuntime ? model.installDescriptor.repoID : model.selectedModelName)
                 .accessibilityLabel("Model")
-                .accessibilityValue(model.isAppleSelected ? model.selectedModelName : model.installDescriptor.repoID)
+                .accessibilityValue(model.usesLocalRuntime ? model.installDescriptor.repoID
+                    : [model.selectedModelName, model.selectedRemoteLabel].compactMap { $0 }.joined(separator: ", "))
+            if let label = model.selectedRemoteLabel {
+                RemoteModelTag(text: label)
+            }
         }
     }
 
@@ -36,5 +40,23 @@ struct ModelStatusBadge: View {
         case .success: .green
         case .error: TUFFMacTheme.accentTextColor
         }
+    }
+}
+
+/// The small label beside a remote model's name, so it is always clear that
+/// messages to it leave this Mac (or go to another app on it).
+struct RemoteModelTag: View {
+    let text: String
+
+    var body: some View {
+        Label(text, systemImage: "network")
+            .appFont(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(.quaternary, in: Capsule())
+            .help("Messages to this model are sent to the provider, not run by TUFF.")
+            .accessibilityHidden(true)
     }
 }

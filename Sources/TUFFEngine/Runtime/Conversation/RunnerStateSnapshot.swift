@@ -132,14 +132,23 @@ struct RunnerStateSnapshotBuilder {
     /// 16 keeps every segment aligned for any element type it holds.
     static func aligned(_ length: Int) -> Int { (length + 15) & ~15 }
 
+    /// `reusing` lends its storage when it is exactly the size this capture
+    /// needs, so a caller that checkpoints every few tokens allocates once.
+    /// That snapshot must not be used afterwards.
     func capture(owner: AnyObject, queue: MTLCommandQueue,
-                 host: RunnerStateSnapshot.HostState) throws -> RunnerStateSnapshot {
+                 host: RunnerStateSnapshot.HostState,
+                 reusing previous: RunnerStateSnapshot? = nil) throws -> RunnerStateSnapshot {
         let total = byteCount
         guard total > 0 else {
             return RunnerStateSnapshot(owner: ObjectIdentifier(owner), storage: nil,
                                        segments: [], host: host)
         }
-        guard let storage = queue.device.makeBuffer(length: total, options: .storageModeShared) else {
+        let storage: MTLBuffer
+        if let reused = previous?.storage, reused.length == total {
+            storage = reused
+        } else if let fresh = queue.device.makeBuffer(length: total, options: .storageModeShared) {
+            storage = fresh
+        } else {
             throw RunnerStateSnapshotError.allocationFailed(total)
         }
         storage.label = "conversation.snapshot"

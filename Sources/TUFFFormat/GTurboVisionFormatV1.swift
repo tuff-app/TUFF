@@ -182,6 +182,18 @@ package struct GTurboVisionManifestV1: Codable, Equatable, Sendable {
     /// pack: Qwen 3.6 and Ornith 35B (2,048), Ornith 122B (3,072), Ornith 9B
     /// and 397B (4,096) and Qwen 3.8 27B (5,120).
     package static let qwen36TextHiddenSizes: Set<Int> = [2_048, 3_072, 4_096, 5_120]
+    package static let qwen4ExpTextHiddenSizes: Set<Int> = [2_048, 2_560]
+
+    /// The width a new pack records: nil when it is the family's original
+    /// width, so packs written before the field existed still match.
+    package static func declaredTextHiddenSize(family: GTurboVisionFamilyV1,
+                                               textHiddenSize: Int) -> Int? {
+        switch family {
+        case .qwen36: textHiddenSize == 2_048 ? nil : textHiddenSize
+        case .qwen4Exp: textHiddenSize == 2_560 ? nil : textHiddenSize
+        case .gemma4: nil
+        }
+    }
 }
 
 package enum GTurboVisionManifestCodec {
@@ -328,11 +340,12 @@ package enum GTurboVisionStructuralValidator {
             }
             previousEnd = end
         }
-        // Only Qwen 3.6-family packs vary in width; anywhere else the field
+        // Only Qwen-family packs vary in width; anywhere else the field
         // would be a claim nothing checks.
-        guard manifest.textHiddenSize == nil || manifest.resolvedFamily == .qwen36 else {
+        guard manifest.textHiddenSize == nil || manifest.resolvedFamily == .qwen36
+                || manifest.resolvedFamily == .qwen4Exp else {
             throw GTurboFormatError.invalid(field: "vision.textHiddenSize",
-                                             reason: "only Qwen 3.6-family packs set a text width")
+                                             reason: "only Qwen-family packs set a text width")
         }
         switch manifest.resolvedFamily {
         case .qwen36:
@@ -344,8 +357,14 @@ package enum GTurboVisionStructuralValidator {
             try validateQwenTowerArchitecture(manifest.tensors,
                                               mergerOutputWidth: UInt64(width))
         case .qwen4Exp:
+            // Flash Next's 2,560 stays implicit; Qwen 4 35B-A3B declares 2,048.
+            let width = manifest.textHiddenSize ?? 2_560
+            guard GTurboVisionManifestV1.qwen4ExpTextHiddenSizes.contains(width) else {
+                throw GTurboFormatError.invalid(field: "vision.textHiddenSize",
+                                                 reason: "unsupported text width \(width)")
+            }
             try validateQwenTowerArchitecture(manifest.tensors,
-                                              mergerOutputWidth: 2_560)
+                                              mergerOutputWidth: UInt64(width))
         case .gemma4:
             break
         }

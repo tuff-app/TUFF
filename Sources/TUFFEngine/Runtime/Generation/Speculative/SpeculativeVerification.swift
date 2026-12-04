@@ -83,12 +83,17 @@ public protocol SpeculativeVerificationRunner: LogitProducer {
     /// state is the first example.
     var supportsSpeculativeVerification: Bool { get }
 
+    /// Whether Auto should try speculation at all. A mixture-of-experts
+    /// target verifies each row through its own routed experts, so a block
+    /// costs about as much as decoding its tokens one at a time.
+    var automaticSpeculationCanPay: Bool { get }
+
     func verifySpeculativeBlock(tokens: [Int32],
                                 startPosition: Int,
                                 into logits: MTLBuffer) async throws
         -> SpeculativeVerificationResult
 
-    func commitSpeculativePrefix(_ count: Int) throws
+    func commitSpeculativePrefix(_ count: Int) async throws
 
     /// Return the target's already-available greedy prediction at the current
     /// KV boundary when the backend can do so cheaply. A nil result leaves the
@@ -98,6 +103,8 @@ public protocol SpeculativeVerificationRunner: LogitProducer {
 
 public extension SpeculativeVerificationRunner {
     var supportsSpeculativeVerification: Bool { true }
+
+    var automaticSpeculationCanPay: Bool { true }
 
     func speculativeBoundaryToken() async throws -> Int32? { nil }
 }

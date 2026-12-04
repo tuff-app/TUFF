@@ -40,9 +40,10 @@ import TUFFValidationSupport
         defer { try? FileManager.default.removeItem(at: dir) }
         #expect(runner.maxContext == 64)
         #expect(runner.usesFusedGreedyHead)
-        #expect(!runner.supportsSpeculativeVerification)
-        // Checkpoints copy the Gated DeltaNet state along with the position.
+        // Checkpoints copy the Gated DeltaNet state along with the position,
+        // which is also how a rejected speculative block is undone.
         #expect(runner.supportsPrefixCheckpoints)
+        #expect(runner.supportsSpeculativeVerification)
     }
 
     @Test func runnerRejectsCacheSmallerThanRoutedTopK() throws {

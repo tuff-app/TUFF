@@ -45,7 +45,8 @@ func makeAppModel(
     toolStore: AppToolStore? = nil,
     // Never the real cleanup: it would ask a running Background API to unload
     // and remove engines from this Mac's real store.
-    deletionCleanup: AppModelDeletionCleanup = .none
+    deletionCleanup: AppModelDeletionCleanup = .none,
+    providerStore: AppRemoteProviderStore? = nil
 ) -> AppModel {
     AppModel(
         modelDirectory: modelDirectory,
@@ -60,5 +61,6 @@ func makeAppModel(
         settingsPersistenceEnabled: settingsPersistenceEnabled,
         deviceCapabilities: deviceCapabilities,
         toolStore: toolStore,
+        providerStore: providerStore,
         deletionCleanup: deletionCleanup)
 }

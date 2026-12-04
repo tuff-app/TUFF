@@ -10,6 +10,16 @@ struct InspectorView: View {
         Form {
             if model.isAppleSelected {
                 Section("Apple / On This Mac") { Text(model.appleAvailability.label); Text("Text chat. Managed by Apple Intelligence.") }
+            } else if model.isRemoteSelected {
+                Section("Model") {
+                    LabeledContent("Model", value: model.selectedModelName)
+                    LabeledContent("Provider", value: model.selectedRemoteProvider?.name ?? "Removed")
+                    Text(model.selectedRemoteProvider?.isOnThisMac == true
+                         ? "Runs in another app on this Mac. TUFF sends it your messages."
+                         : "Runs at the provider. TUFF sends it your messages, attachments and tool results.")
+                        .settingsNote()
+                }
+                RunnerDiagnosticsSection(diagnostics: model.diagnostics)
             } else {
             modelSection
             catalogSection
@@ -84,7 +94,7 @@ struct InspectorView: View {
                 }
             }
             if !model.isVisionRuntimeSupported {
-                Text("Image support requires an M2 or newer Mac. "
+                Text("Image support is not available on this Mac. "
                     + "Text generation remains available on this Mac.")
                     .appFont(.caption)
                     .foregroundStyle(.secondary)
@@ -196,7 +206,7 @@ struct InspectorView: View {
     }
 
     private var visionStatusLabel: String {
-        guard model.isVisionRuntimeSupported else { return "Requires M2 or newer" }
+        guard model.isVisionRuntimeSupported else { return "Not available on this Mac" }
         if model.visionInstallState != .idle {
             return model.visionInstallPhaseLabel
         }

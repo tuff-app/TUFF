@@ -39,7 +39,8 @@ import TUFFValidationSupport
     /// the vectorized `ushort` load depends on and the offset-0 parity tests
     /// never touch (R2).
     private static func runAndCompare(m: Int, n: Int, seed: UInt64,
-                                      weightByteOffset: Int = 0) throws {
+                                      weightByteOffset: Int = 0,
+                                      splitK: Bool = false) throws {
         precondition(n % Quantization.groupSize == 0)
         // Keep the offset-zero fixtures stable when adding non-zero offset cases.
         let baseKey = "int4-gemv-kernel-m\(m)-n\(n)"
@@ -86,7 +87,7 @@ import TUFFValidationSupport
                       weights: wBuf, weightsOffset: weightByteOffset,
                       scales: sBuf, biases: bBuf,
                       x: xBuf, y: yBuf,
-                      m: UInt32(m), n: UInt32(n))
+                      m: UInt32(m), n: UInt32(n), splitK: splitK)
         cmd.commit()
         cmd.waitUntilCompleted()
 
@@ -125,5 +126,14 @@ import TUFFValidationSupport
     func gemv_sweep(m: Int, n: Int) throws {
         let seed: UInt64 = UInt64(m) &* 0x9E37 &+ UInt64(n)
         try Self.runAndCompare(m: m, n: n, seed: seed)
+    }
+
+    /// The split-K layout for Qwen 4's hyper-connection shapes (4 and 256 rows
+    /// over 8,192 values), including the 2-aligned resident weight offset and
+    /// a remainder that is not a whole 256-value block.
+    @Test(arguments: [(4, 8_192), (256, 8_192), (320, 10_240), (8, 4_160)] as [(Int, Int)])
+    func splitKMatchesReference(shape: (Int, Int)) throws {
+        try Self.runAndCompare(m: shape.0, n: shape.1, seed: UInt64(shape.0 * 31 + shape.1),
+                               weightByteOffset: 2, splitK: true)
     }
 }

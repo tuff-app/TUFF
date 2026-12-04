@@ -193,7 +193,7 @@ import Metal
             tokens: candidates, startPosition: 1, into: output)
         #expect(result.targetTokenIDs == scalarTargets)
         #expect(runner.continuationPosition == 5)
-        try runner.commitSpeculativePrefix(candidates.count)
+        try await runner.commitSpeculativePrefix(candidates.count)
         #expect(runner.continuationPosition == 5)
     }
 
@@ -205,7 +205,7 @@ import Metal
         let candidates: [Int32] = [9, 11, 13, 17]
         let result = try await runner.verifySpeculativeBlock(
             tokens: candidates, startPosition: 1, into: output)
-        try runner.commitSpeculativePrefix(2)
+        try await runner.commitSpeculativePrefix(2)
         #expect(runner.continuationPosition == 3)
         try await runner.produce(token: result.targetTokenIDs[2],
                                  position: 3, into: output)
@@ -239,7 +239,7 @@ import Metal
                     tokens: Array(candidates.prefix(blockSize)),
                     startPosition: 1,
                     into: output)
-                try runner.commitSpeculativePrefix(blockSize)
+                try await runner.commitSpeculativePrefix(blockSize)
                 blockNanos.append(DispatchTime.now().uptimeNanoseconds - blockStart)
                 lastMetrics = result.metrics
                 #expect(result.metrics.wallNanos > 0)

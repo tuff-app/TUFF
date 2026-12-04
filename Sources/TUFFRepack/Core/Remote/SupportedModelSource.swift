@@ -64,6 +64,8 @@ public struct SupportedModelSource: Sendable, Equatable {
     public static let gptOss120B = SupportedModelSource(catalog: TUFFModelCatalog.gptOss_120B)
     public static let qwen38FlashNext = SupportedModelSource(
         catalog: TUFFModelCatalog.qwen38FlashNext)
+    public static let qwen4_35B_A3B = SupportedModelSource(
+        catalog: TUFFModelCatalog.qwen4_35B_A3B)
     public static let qwen38_27B = SupportedModelSource(catalog: TUFFModelCatalog.qwen38_27B)
     public static let ornith15_397B = SupportedModelSource(catalog: TUFFModelCatalog.ornith15_397B)
 

@@ -98,7 +98,11 @@ public enum RouterServerRuntime {
             }
         }
         let link = HostServingLink(profile: profile)
-        let provider = HostRoutedModelProvider(installed: installed, settings: source, link: link)
+        // Providers added in TUFF are forwarded to only in the Background API,
+        // where the app keeps their settings and keys beside this server's.
+        let provider = HostRoutedModelProvider(
+            installed: installed, settings: source, link: link,
+            remote: arguments.background ? .standard(applicationSupport: support) : nil)
         let control = ServerControl(
             token: token,
             status: { await ServerControl.status(provider: provider, version: TUFFVersion.current) },

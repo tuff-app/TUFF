@@ -1068,11 +1068,13 @@ actor RealInferenceSession {
             let producer: any LogitProducer = sharedForwardLease.map {
                 LeasedModelRunner(runner: runner, lease: $0)
             } ?? runner
+            let speculativeConfig = config.withAutomaticSpeculation()
             let result = try await runRawCompletion(
                 producer: producer, tokenizer: tokenizer, promptIds: promptIds,
                 multimodalInput: multimodalInput,
-                config: config, context: ctx, scratch: scratch,
+                config: speculativeConfig, context: ctx, scratch: scratch,
                 prefillConfig: prefillConfig, start: completionStart,
+                draftProducer: speculativeConfig.automaticDraftProducer,
                 prefixCheckpointPositions: capturesTurnCheckpoint || chatSavePosition != nil
                     ? [turnPosition].compactMap { $0 }
                     : [],

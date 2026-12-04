@@ -112,6 +112,19 @@ final class PrefillSharedExpert {
                              outputGate: outputGate, outputGateOffset: outputGateOffset) {
             return
         }
+        // A verification block reads each weight once for all its rows, with
+        // the per-row arithmetic of the loop below.
+        if speculativeVerification, outputGate == nil,
+           ProcessInfo.processInfo.environment["TUFF_VERIFY_SHARED_READS"] != "off",
+           try shared.encodeRows(commandBuffer: cb, x: x, xOffset: xOffset,
+                             xStride: xStrideElements, gate: gate, up: up, down: down,
+                             y: y, yOffset: yOffset, yStride: yStrideElements,
+                             scratchGate: scratchGate, scratchGateOffset: scratchGateOffset,
+                             scratchUp: scratchUp, scratchUpOffset: scratchUpOffset,
+                             scratchAct: scratchAct, scratchActOffset: scratchActOffset,
+                             rowCount: queryCount) {
+            return
+        }
         for row in 0..<queryCount {
             try shared.encode(commandBuffer: cb,
                               x: x,

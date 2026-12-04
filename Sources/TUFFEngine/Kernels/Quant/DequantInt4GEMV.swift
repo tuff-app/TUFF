@@ -1,3 +1,4 @@
+import Foundation
 import Metal
 
 /// MLX-affine INT4 matrix-vector multiplication.
@@ -24,6 +25,8 @@ final class DequantInt4GEMV {
 
     private let pipeline: MTLComputePipelineState
     private let gatedPipeline: MTLComputePipelineState
+    private let splitKPipeline: MTLComputePipelineState
+    private let splitKSpecialized: [Shape: MTLComputePipelineState]
     private let specializedPipelines: [Shape: MTLComputePipelineState]
 
     /// Affine group size this instance decodes. Every checkpoint in the
@@ -31,6 +34,14 @@ final class DequantInt4GEMV {
     /// PLE rows require — they are 160 values wide, and 160 is not divisible
     /// by 64.
     let groupSize: Int
+
+    /// `dequant_int4_gemv_rows`, one pipeline per row count, built on first
+    /// use: only speculative verification needs them.
+    private let context: MetalContext
+    private let groupConstants: [MetalFunctionConstant]
+    private var rowsPipelines: [Int: MTLComputePipelineState] = [:]
+    private let rowsLock = NSLock()
+    static let maximumSharedRows = 8
 
     /// `additionalShapes` compiles extra constant-folded variants for a
     /// non-Gemma model's decode shapes. Measured: an unspecialized
@@ -44,12 +55,14 @@ final class DequantInt4GEMV {
         precondition(Quantization.supportedGroupSizes.contains(groupSize),
                      "unsupported affine group size \(groupSize)")
         self.groupSize = groupSize
+        self.context = context
         let groupConstants: [MetalFunctionConstant] =
             groupSize == Quantization.groupSize
                 ? []
                 : [MetalFunctionConstant(index: Quantization.groupSizeFunctionConstantIndex,
                                        value: .uint32(UInt32(groupSize)))]
 
+        self.groupConstants = groupConstants
         self.pipeline = try context.pipeline(
             "dequant_int4_gemv_simd",
             constants: groupConstants,
@@ -71,6 +84,26 @@ final class DequantInt4GEMV {
                 maxTotalThreadsPerThreadgroup: 512)
         }
         self.specializedPipelines = specializedPipelines
+        self.splitKPipeline = try context.pipeline("dequant_int4_gemv_splitk",
+            constants: groupConstants, maxTotalThreadsPerThreadgroup: 256)
+        var splitK: [Shape: MTLComputePipelineState] = [:]
+        for shape in shapes where Self.prefersSplitK(m: shape.m, n: shape.n) {
+            splitK[shape] = try context.pipeline(
+                "dequant_int4_gemv_splitk",
+                constants: groupConstants + [
+                    MetalFunctionConstant(index: 20, value: .uint32(shape.m)),
+                    MetalFunctionConstant(index: 21, value: .uint32(shape.n)),
+                    MetalFunctionConstant(index: 22, value: .bool(true)),
+                ],
+                maxTotalThreadsPerThreadgroup: 256)
+        }
+        self.splitKSpecialized = splitK
+    }
+
+    /// Few rows over a long input: the shape `dequant_int4_gemv_splitk` is
+    /// for. Callers opt in per call; nothing else changes kernel.
+    static func prefersSplitK(m: UInt32, n: UInt32) -> Bool {
+        m <= 512 && n >= 4_096
     }
 
     func encode(commandBuffer: MTLCommandBuffer,
@@ -86,7 +119,7 @@ final class DequantInt4GEMV {
                 yOffset: Int = 0,
                 m: UInt32,
                 n: UInt32, outputGate: MTLBuffer? = nil, outputGateOffset: Int = 0,
-                queryCount: Int = 1) {
+                queryCount: Int = 1, splitK: Bool = false) {
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
         encode(encoder: encoder,
                weights: weights, weightsOffset: weightsOffset,
@@ -94,7 +127,7 @@ final class DequantInt4GEMV {
                biases: biases, biasesOffset: biasesOffset,
                x: x, xOffset: xOffset, y: y, yOffset: yOffset,
                m: m, n: n, outputGate: outputGate, outputGateOffset: outputGateOffset,
-               queryCount: queryCount)
+               queryCount: queryCount, splitK: splitK)
         encoder.endEncoding()
     }
 
@@ -113,7 +146,7 @@ final class DequantInt4GEMV {
                 yOffset: Int = 0,
                 m: UInt32,
                 n: UInt32, outputGate: MTLBuffer? = nil, outputGateOffset: Int = 0,
-                queryCount: Int = 1) {
+                queryCount: Int = 1, splitK: Bool = false) {
         precondition(queryCount > 0 && (queryCount == 1 || outputGate != nil))
         precondition(n % UInt32(groupSize) == 0,
                      "N must be a multiple of \(groupSize)")
@@ -121,8 +154,11 @@ final class DequantInt4GEMV {
         // guarantees two-byte sub-tensor alignment but not four-byte alignment.
         precondition(weightsOffset % 2 == 0,
                      "dequant_int4_gemv_simd needs a 2-aligned weightsOffset, got \(weightsOffset)")
+        let useSplitK = splitK && outputGate == nil && queryCount == 1
+            && Self.prefersSplitK(m: m, n: n) && n % 256 == 0
         encoder.setComputePipelineState(
-            outputGate == nil ? (specializedPipelines[Shape(m: m, n: n)] ?? pipeline) : gatedPipeline)
+            useSplitK ? (splitKSpecialized[Shape(m: m, n: n)] ?? splitKPipeline)
+            : outputGate == nil ? (specializedPipelines[Shape(m: m, n: n)] ?? pipeline) : gatedPipeline)
         if let outputGate { encoder.setBuffer(outputGate, offset: outputGateOffset, index: 7) }
         encoder.setBuffer(weights, offset: weightsOffset, index: 0)
         encoder.setBuffer(scales, offset: scalesOffset, index: 1)
@@ -138,11 +174,72 @@ final class DequantInt4GEMV {
             width: 32 * Self.rowsPerThreadgroup,
             height: 1,
             depth: 1)
+        if useSplitK {
+            encoder.dispatchThreadgroups(MTLSize(width: Int(m), height: 1, depth: 1),
+                                         threadsPerThreadgroup: threadgroupSize)
+            return
+        }
         let threadgroupCount = MTLSize(
             width: (Int(m) + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup,
             height: queryCount,
             depth: 1)
         encoder.dispatchThreadgroups(threadgroupCount,
                                      threadsPerThreadgroup: threadgroupSize)
+    }
+
+    /// `rowCount` token rows through one weight read. Row `r` reads
+    /// `x[xOffset + r * xStride ...]` and writes `y[yOffset + r * yStride ...]`
+    /// (strides in elements). Each output equals what `encode` writes for that
+    /// row alone. Returns false, encoding nothing, when the row count is
+    /// outside 2...8 or the pipeline cannot be built; the caller then falls
+    /// back to one `encode` per row.
+    /// Whether `encodeRows` accepts this shape. A caller that needs several
+    /// projections to all take the shared path checks them first.
+    func canEncodeRows(n: UInt32, weightsOffset: Int, rowCount: Int) -> Bool {
+        (2...Self.maximumSharedRows).contains(rowCount)
+            && n % UInt32(groupSize) == 0 && weightsOffset % 2 == 0
+            && rowsPipeline(rowCount) != nil
+    }
+
+    func encodeRows(commandBuffer: MTLCommandBuffer,
+                    weights: MTLBuffer, weightsOffset: Int,
+                    scales: MTLBuffer, scalesOffset: Int,
+                    biases: MTLBuffer, biasesOffset: Int,
+                    x: MTLBuffer, xOffset: Int = 0, xStride: Int,
+                    y: MTLBuffer, yOffset: Int = 0, yStride: Int,
+                    m: UInt32, n: UInt32, rowCount: Int) -> Bool {
+        guard canEncodeRows(n: n, weightsOffset: weightsOffset, rowCount: rowCount),
+              let pipeline = rowsPipeline(rowCount),
+              let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(weights, offset: weightsOffset, index: 0)
+        encoder.setBuffer(scales, offset: scalesOffset, index: 1)
+        encoder.setBuffer(biases, offset: biasesOffset, index: 2)
+        encoder.setBuffer(x, offset: xOffset, index: 3)
+        encoder.setBuffer(y, offset: yOffset, index: 4)
+        var values = (m, n, UInt32(xStride), UInt32(yStride))
+        encoder.setBytes(&values.0, length: 4, index: 5)
+        encoder.setBytes(&values.1, length: 4, index: 6)
+        encoder.setBytes(&values.2, length: 4, index: 7)
+        encoder.setBytes(&values.3, length: 4, index: 8)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (Int(m) + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup,
+                    height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32 * Self.rowsPerThreadgroup, height: 1, depth: 1))
+        encoder.endEncoding()
+        return true
+    }
+
+    private func rowsPipeline(_ rowCount: Int) -> MTLComputePipelineState? {
+        rowsLock.lock()
+        defer { rowsLock.unlock() }
+        if let pipeline = rowsPipelines[rowCount] { return pipeline }
+        guard let pipeline = try? context.pipeline(
+            "dequant_int4_gemv_rows",
+            constants: groupConstants + [
+                MetalFunctionConstant(index: 28, value: .uint32(UInt32(rowCount)))],
+            maxTotalThreadsPerThreadgroup: 256) else { return nil }
+        rowsPipelines[rowCount] = pipeline
+        return pipeline
     }
 }

@@ -23,6 +23,13 @@ public final class HostRoutedModelProvider: ServerModelProvider {
     let link: HostServingLink
     let appleAvailability: @Sendable () -> AppleModelAvailability
     let gate: ServerCoordinator
+    /// Model providers the user added in TUFF and allowed here. Nil, or no
+    /// provider, means every request is served on this Mac.
+    let remote: RemoteServerProviders?
+    /// Forwarded requests take turns separately from local ones, so a slow
+    /// provider never holds up a local model, and the same queue limit
+    /// bounds how much is sent.
+    let remoteGate: ServerCoordinator
     /// The allocation a load requests. Tests substitute a fixed plan.
     let automaticPlan: @Sendable (TUFFModelDescriptor) -> AppAutomaticMemoryPlan?
 
@@ -57,6 +64,7 @@ public final class HostRoutedModelProvider: ServerModelProvider {
                 link: HostServingLink,
                 automaticPlan: (@Sendable (TUFFModelDescriptor) -> AppAutomaticMemoryPlan?)? = nil,
                 appleAvailability: @escaping @Sendable () -> AppleModelAvailability = { .current() },
+                remote: RemoteServerProviders? = nil,
                 onActivity: @escaping @Sendable (ServerCoordinatorActivity) -> Void = { _ in }) {
         self.installed = installed
         self.settings = settings
@@ -64,6 +72,8 @@ public final class HostRoutedModelProvider: ServerModelProvider {
         self.appleAvailability = appleAvailability
         self.automaticPlan = automaticPlan ?? { installed.automaticPlan(for: $0) }
         gate = ServerCoordinator(queueLimit: settings.current.queueLimit, onActivity: onActivity)
+        self.remote = remote
+        remoteGate = ServerCoordinator(queueLimit: settings.current.queueLimit)
         // Staged images from API processes that died are not swept by anyone
         // else; a live app's directory is left alone.
         AppImageAttachmentStore.sweepAbandoned()
@@ -73,6 +83,7 @@ public final class HostRoutedModelProvider: ServerModelProvider {
 
     public var parserVisionCapability: String {
         installed.available().contains { installed.visionCapability(for: $0) == "ready" }
+            || remote?.served.isEmpty == false
             ? "ready" : "missing"
     }
 
@@ -87,6 +98,12 @@ public final class HostRoutedModelProvider: ServerModelProvider {
         if appleAvailability().canGenerate {
             models.append(.init(id: AppleModelKind.onDevice.rawValue, object: "model", created: 0, ownedBy: "apple", capabilities: ["text"]))
         }
+        for provider in remote?.served ?? [] {
+            for name in provider.models {
+                models.append(.init(id: provider.modelID(name).rawValue, object: "model", created: 0,
+                                    ownedBy: provider.name, capabilities: ["text", "image"]))
+            }
+        }
         return OpenAIModelList(object: "list", data: models)
     }
 
@@ -98,6 +115,12 @@ public final class HostRoutedModelProvider: ServerModelProvider {
             guard availability.canGenerate else { throw ServerRequestError.modelUnavailable(availability.label) }
             return ServerRoutedModel(id: AppleModelKind.onDevice.rawValue, requestedID: requestedModel,
                                      dialect: .chatml, visionCapability: "unsupported")
+        }
+        if let id = RemoteModelID(name) {
+            // Only a provider the user allowed here, offering that model.
+            guard remote?.resolve(id) != nil else { throw ServerRequestError.unknownModel }
+            return ServerRoutedModel(id: id.rawValue, requestedID: requestedModel,
+                                     dialect: .chatml, visionCapability: "ready")
         }
         guard let descriptor = installed.descriptor(named: name) else {
             throw ServerRequestError.unknownModel
@@ -174,6 +197,17 @@ public final class HostRoutedModelProvider: ServerModelProvider {
                 return try await operation(backend, prepared)
             }
         }
+        if let id = RemoteModelID(model.id) {
+            return try await remoteGate.run(onQueued: onQueued) { [remote] in
+                // Settings can change while a request waits.
+                guard let remote, let provider = remote.resolve(id) else {
+                    throw ServerRequestError.unknownModel
+                }
+                let backend = RemoteServerInferenceBackend(client: remote.client(for: provider), model: id.modelID)
+                let prepared = try await prepare(backend)
+                return try await operation(backend, prepared)
+            }
+        }
         guard let descriptor = installed.descriptor(named: model.id) else {
             throw ServerRequestError.unknownModel
         }
@@ -214,6 +248,7 @@ public final class HostRoutedModelProvider: ServerModelProvider {
             current.idleDeadline = nil
         }
         await gate.shutdown()
+        await remoteGate.shutdown()
         _ = await releaseIdleModels()
         link.close()
     }

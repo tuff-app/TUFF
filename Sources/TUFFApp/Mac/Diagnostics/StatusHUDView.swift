@@ -42,7 +42,7 @@ struct StatusHUDView: View {
     private var strip: some View {
         HStack(spacing: 12) {
             ModelStatusBadge(model: model)
-            if !model.isAppleSelected {
+            if model.usesLocalRuntime {
                 Divider().frame(height: 16)
                 PhaseLabel(model: model)
             }
@@ -132,7 +132,7 @@ struct StatusHUDView: View {
     /// Only while a model is loaded: the last reply's numbers would
     /// otherwise linger after an eject.
     private var showsMetrics: Bool {
-        !model.isAppleSelected && (model.loadState.isReady || model.isRunning)
+        model.usesLocalRuntime && (model.loadState.isReady || model.isRunning)
     }
 }
 
@@ -146,7 +146,7 @@ private struct PhaseLabel: View {
                 ProgressView().controlSize(.mini)
                 Text(label)
             case .pulse(let label):
-                if !model.isAppleSelected { PulsingDot() }
+                if model.usesLocalRuntime { PulsingDot() }
                 RollingText(label)
             case .steady(let label):
                 Circle().fill(TUFFMacTheme.accentColor).frame(width: 7, height: 7)

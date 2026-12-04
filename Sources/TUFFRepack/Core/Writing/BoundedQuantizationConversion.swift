@@ -17,11 +17,26 @@ extension WriterCore {
             let bits = value.bitPattern
             return UInt16(truncatingIfNeeded: (bits &+ 0x7fff &+ ((bits >> 16) & 1)) >> 16).littleEndian
         }
-        if [.fp16ToBF16, .fp16SymmetricBias, .bf16NormPlusOne].contains(transform) {
+        if transform == .q4LowNibblesToQ8 || transform == .q4HighNibblesToQ8 {
+            // MLX packs code i of a word at bits 4i, little-endian, so the low
+            // four codes are the first two bytes and the high four the last two.
+            let raw = buffer.assumingMemoryBound(to: UInt8.self)
+            let first = transform == .q4LowNibblesToQ8 ? 0 : 2
+            for word in stride(from: 0, to: byteCount, by: 4) {
+                let a = raw[word + first], b = raw[word + first + 1]
+                raw[word] = a & 0x0f
+                raw[word + 1] = a >> 4
+                raw[word + 2] = b & 0x0f
+                raw[word + 3] = b >> 4
+            }
+            return byteCount
+        }
+        if [.fp16ToBF16, .fp16SymmetricBias, .bf16NormPlusOne, .bf16NormMinusOne].contains(transform) {
             for index in 0..<(byteCount / 2) {
                 let bits = UInt16(littleEndian: input[index])
                 let value: Float
                 if transform == .bf16NormPlusOne { value = Float(bitPattern: UInt32(bits) << 16) + 1 }
+                else if transform == .bf16NormMinusOne { value = Float(bitPattern: UInt32(bits) << 16) - 1 }
                 else { value = Float(Float16(bitPattern: bits)) * (transform == .fp16SymmetricBias ? -8 : 1) }
                 input[index] = try bf16(value)
             }

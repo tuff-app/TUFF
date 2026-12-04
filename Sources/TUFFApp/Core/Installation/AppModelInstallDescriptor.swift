@@ -181,6 +181,8 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
         catalog: TUFFModelCatalog.minimaxM27)
     public static let qwen38FlashNext = AppModelInstallDescriptor(
         catalog: TUFFModelCatalog.qwen38FlashNext)
+    public static let qwen4_35B_A3B = AppModelInstallDescriptor(
+        catalog: TUFFModelCatalog.qwen4_35B_A3B)
 
     /// The shipped descriptor for a model family, if one exists.
     public static func descriptor(for family: ModelFamily) -> AppModelInstallDescriptor? {

@@ -417,9 +417,18 @@ public final class RemoteVisionPackInstaller {
         }
 
         let pinned = remote.pinned(commit: snapshot.resolvedCommit)
-        let processorInfo = try await pinned.resolveFileInfo(
-            filename: GTurboVisionFormatV1.processorFile,
-            audit: audit)
+        // mlx-lm conversions such as Qwen 4's ship only the image
+        // processor's own `preprocessor_config.json`. The pack keeps it under
+        // the usual name; the engine hashes it and takes its geometry from
+        // `VisionConfig`.
+        var processorSource = GTurboVisionFormatV1.processorFile
+        let processorInfo: RemoteFileInfo
+        do {
+            processorInfo = try await pinned.resolveFileInfo(filename: processorSource, audit: audit)
+        } catch RepackError.remoteHTTPStatus(_, 404), RepackError.remoteHTTPResponse(_, 404, _) {
+            processorSource = "preprocessor_config.json"
+            processorInfo = try await pinned.resolveFileInfo(filename: processorSource, audit: audit)
+        }
         guard processorInfo.resolvedCommit == snapshot.resolvedCommit else {
             throw RepackError.remoteProtocolInvalid(
                 detail: "processor config commit differs from model commit")
@@ -427,7 +436,7 @@ public final class RemoteVisionPackInstaller {
         let processorPath = (paths.partialDirectory as NSString)
             .appendingPathComponent(GTurboVisionFormatV1.processorFile)
         try await pinned.fetchSmallFile(
-            filename: GTurboVisionFormatV1.processorFile,
+            filename: processorSource,
             info: processorInfo,
             capBytes: GTurboVisionFormatV1.metadataMaxBytes,
             outputPath: processorPath,
@@ -468,9 +477,27 @@ public final class RemoteVisionPackInstaller {
 
         let weightsPath = (paths.partialDirectory as NSString)
             .appendingPathComponent(GTurboVisionFormatV1.weightsFile)
-        for entry in visionPlan.entries where entry.reordersChannelsLast {
+        let reordered = visionPlan.entries.filter(\.reordersChannelsLast)
+        if !reordered.isEmpty {
+            // The reorder rewrites downloaded bytes in place, so a resume
+            // after it must not find them marked complete and reorder twice.
+            // Their ranges are forgotten first; a resume downloads them again.
+            let stale = Set(rangePlan.coalescedCopies.filter { copy in
+                copy.destinations.contains { destination in
+                    (destination.destinationPath as NSString).lastPathComponent
+                        == GTurboVisionFormatV1.weightsFile
+                        && reordered.contains {
+                            destination.destinationOffset < $0.fileOffset + $0.source.sizeBytes
+                                && $0.fileOffset < destination.destinationOffset + destination.destinationSize
+                        }
+                }
+            }.map(\.id))
+            checkpoint.completedRanges.removeAll { stale.contains($0.id) }
+            try checkpoint.write(to: paths.checkpointFile, parentDirectory: paths.parentDirectory)
+        }
+        for entry in reordered {
             try VisionTensorReorder.channelsLastInPlace(
-                path: weightsPath, offset: entry.fileOffset, sourceShape: entry.source.shape)
+                path: weightsPath, offset: entry.fileOffset, sourceShape: entry.channelsFirstShape)
         }
         progress(.hashingOutput(GTurboVisionFormatV1.weightsFile))
         let weightsSHA = try Sha256Stream.hashFile(
@@ -586,15 +613,17 @@ public final class RemoteVisionPackInstaller {
         let visionFamily: GTurboVisionFamilyV1
         switch options.repoID {
         case SupportedModelSource.qwen36.repoID: visionFamily = .qwen36
-        case SupportedModelSource.qwen38FlashNext.repoID: visionFamily = .qwen4Exp
+        case SupportedModelSource.qwen38FlashNext.repoID,
+             SupportedModelSource.qwen4_35B_A3B.repoID: visionFamily = .qwen4Exp
         case SupportedModelSource.qwen38_27B.repoID, SupportedModelSource.ornith15_397B.repoID,
              "ornith-ai/Ornith-1.5-9B", "ornith-ai/Ornith-1.5-35B-A3B",
              "ornith-ai/Ornith-1.5-122B": visionFamily = .qwen36
         default: visionFamily = .gemma4
         }
-        // Qwen 3.6's own width stays implicit, so its packs are unchanged.
-        let textHiddenSize = visionFamily == .qwen36 && textBinding.hiddenSize != 2_048
-            ? textBinding.hiddenSize : nil
+        // Qwen 3.6's and Flash Next's own widths stay implicit, so their
+        // packs are unchanged.
+        let textHiddenSize = GTurboVisionManifestV1.declaredTextHiddenSize(
+            family: visionFamily, textHiddenSize: textBinding.hiddenSize)
         guard textBinding.family == visionFamily.rawValue else {
             throw RepackError.configurationInvalid(
                 detail: "\(visionFamily.rawValue) vision source cannot bind to \(textBinding.family) text model")

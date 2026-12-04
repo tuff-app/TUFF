@@ -73,4 +73,26 @@ import Testing
         #expect(ranges.allSatisfy { $0.sourceOffset.isMultiple(of: 64) && $0.size.isMultiple(of: 64) })
         #expect(ranges.flatMap(\.destinations).filter { $0.destinationPath == "/out/s" }.map(\.destinationOffset) == [0, 2, 4, 6])
     }
+
+    /// Qwen 4's 4-bit shared-expert gate becomes 8-bit with the same scales
+    /// and biases: each packed word yields its low and its high four codes.
+    @Test func fourBitWordsWidenToEightBitCodes() throws {
+        let codes: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 15]
+        var word: UInt32 = 0
+        for (index, code) in codes.enumerated() { word |= UInt32(code) << (4 * UInt32(index)) }
+        for (transform, expected) in [(RangeCopyTransform.q4LowNibblesToQ8, Array(codes[0..<4])),
+                                      (.q4HighNibblesToQ8, Array(codes[4..<8]))] {
+            var bytes = withUnsafeBytes(of: word.littleEndian) { Array($0) }
+            let count = try bytes.withUnsafeMutableBytes {
+                try WriterCore.convertInPlace($0.baseAddress!, byteCount: 4, transform: transform)
+            }
+            #expect(count == 4)
+            #expect(bytes == expected)
+        }
+    }
+
+    @Test func foldedNormLosesItsOne() throws {
+        let out = try converted([2.5, 1, 0.75], transform: .bf16NormMinusOne)
+        #expect([bf16(out, 0), bf16(out, 2), bf16(out, 4)] == [1.5, 0, -0.25])
+    }
 }

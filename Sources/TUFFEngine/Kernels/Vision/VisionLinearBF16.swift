@@ -48,6 +48,17 @@ public final class VisionLinearBF16 {
     private let registerPipeline: MTLComputePipelineState?
     private let registerGeGLUPipeline: MTLComputePipelineState?
     private let registerMode: PathMode
+    /// The register pipelines are the portable simdgroup-matrix GEMM, which
+    /// runs without tensor ops (M1, or macOS 15). It is chosen automatically
+    /// there, or with `TUFF_VISION_PORTABLE_GEMM=1` for comparison.
+    private let portable: Bool
+
+    /// Whether this Mac has the tensor ops the default vision kernels use:
+    /// an Apple8 (M2) GPU or newer, on macOS 26 or later.
+    public static func supportsTensorOps(_ device: MTLDevice) -> Bool {
+        device.supportsFamily(.apple8)
+            && ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+    }
 
     /// The fused MLP epilogue exists only on the register path.
     public func supportsFusedGeGLU(n: Int, k: Int) -> Bool {
@@ -62,6 +73,17 @@ public final class VisionLinearBF16 {
 
     public init(context: MetalContext,
                 environment: [String: String] = ProcessInfo.processInfo.environment) throws {
+        let portable = environment["TUFF_VISION_PORTABLE_GEMM"] == "1"
+            || !Self.supportsTensorOps(context.device)
+        self.portable = portable
+        if portable {
+            registerMode = .all
+            registerPipeline = try context.pipeline("vision_portable_gemm")
+            registerGeGLUPipeline = try context.pipeline("vision_portable_gemm_geglu")
+            mlxPipelines = [:]
+            pipeline = nil
+            return
+        }
         let registerAttention = environment[
             "TUFF_VISION_REGISTER_ATTENTION"] == "1"
         let registerMLP = environment["TUFF_VISION_REGISTER_MLP"] == "1"
@@ -151,7 +173,8 @@ public final class VisionLinearBF16 {
                 m: m, n: n, k: k,
                 paddedHeadStore: paddedHeadStore,
                 pipeline: selected)
-            return Metadata(tileM: 64, tileN: 128, tileK: 16)
+            return portable ? Metadata(tileM: 32, tileN: 64, tileK: 16)
+                : Metadata(tileM: 64, tileN: 128, tileK: 16)
         }
         precondition(!fusesGeGLU, "fused GeGLU requires the register GEMM path")
         precondition(paddedHeadStore == nil,
@@ -212,9 +235,15 @@ public final class VisionLinearBF16 {
                          length: MemoryLayout<VisionGEMMPaddedStore>.stride,
                          index: 6)
         encoder.setComputePipelineState(pipeline)
-        encoder.dispatchThreadgroups(
-            MTLSize(width: (n + 127) / 128, height: (m + 63) / 64, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        if portable {
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (n + 63) / 64, height: (m + 31) / 32, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        } else {
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (n + 127) / 128, height: (m + 63) / 64, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
         encoder.endEncoding()
     }
 

@@ -15,6 +15,7 @@ public enum TUFFModelID: String, Codable, CaseIterable, Sendable {
     case gptOss_120B = "gpt-oss-120b"
     case minimaxM27 = "minimax-m2.7"
     case qwen38FlashNext = "qwen3.8-flash-next"
+    case qwen4_35B_A3B = "qwen4-35b-a3b"
     case ornith15_9B = "ornith-1.5-9b"
     case ornith15_35B_A3B = "ornith-1.5-35b-a3b"
     case ornith15_122B = "ornith-1.5-122b"
@@ -47,6 +48,7 @@ public enum TUFFArchitectureID: String, Codable, Sendable {
     case gptOss_120B = "gpt-oss-120b"
     case minimaxM27 = "minimax-m2.7"
     case qwen38FlashNext = "qwen3.8-flash-next"
+    case qwen4_35B_A3B = "qwen4-35b-a3b"
     case ornith15_9B = "ornith-1.5-9b"
     case ornith15_35B_A3B = "ornith-1.5-35b-a3b"
     case ornith15_122B = "ornith-1.5-122b"
@@ -141,6 +143,12 @@ public extension TUFFArchitectureProfile {
 
     static let qwen38FlashNext = TUFFArchitectureProfile(
         id: .qwen38FlashNext,
+        family: .qwen4Exp,
+        feedForwardKind: .mixtureOfExperts,
+        weightLayout: .affine)
+
+    static let qwen4_35B_A3B = TUFFArchitectureProfile(
+        id: .qwen4_35B_A3B,
         family: .qwen4Exp,
         feedForwardKind: .mixtureOfExperts,
         weightLayout: .affine)
@@ -372,13 +380,25 @@ public struct TUFFDeviceCapabilities: Codable, Equatable, Sendable {
         return bytes.overflow ? nil : bytes.partialValue
     }
 
+    /// The M-series generation of the chip, from `machdep.cpu.brand_string`.
+    /// A-series chips (the MacBook Neo's A18 Pro) map to the M generation
+    /// that shares their GPU: A14 to M1, A15 and A16 to M2, A17 to M3, and
+    /// A18 onward to M4 onward.
     static func appleSiliconGeneration(brandString: String) -> Int? {
         let normalized = brandString.lowercased()
-        guard let marker = normalized.range(of: "apple m") else { return nil }
-        let suffix = normalized[marker.upperBound...]
-        let digits = suffix.prefix { $0.isNumber }
-        guard !digits.isEmpty else { return nil }
-        return Int(digits)
+        func number(after marker: String) -> Int? {
+            guard let range = normalized.range(of: marker) else { return nil }
+            let digits = normalized[range.upperBound...].prefix { $0.isNumber }
+            return digits.isEmpty ? nil : Int(digits)
+        }
+        if let m = number(after: "apple m") { return m }
+        guard let a = number(after: "apple a"), a >= 14 else { return nil }
+        switch a {
+        case 14: return 1
+        case 15, 16: return 2
+        case 17: return 3
+        default: return a - 14
+        }
     }
 
     private static func sysctlUInt64(named name: String) -> UInt64? {
@@ -466,7 +486,7 @@ public struct TUFFModelDescriptor: Codable, Equatable, Sendable, Identifiable {
         case .gemma4_E2B, .gemma4_E4B, .gptOss_20B, .gptOss_120B: 131_072
         case .minimaxM27: 204_800
         case .flint40B, .bonsai2_2B, .bonsai2_27B, .bonsai25_27B, .gemma4_12B_QAT, .gemma4_26B_A4B, .gemma4_26B_Heretic, .qwen36_35B_A3B, .qwen38FlashNext,
-             .ornith15_9B, .ornith15_35B_A3B, .ornith15_122B, .ornith15_397B, .qwen38_27B: 262_144
+             .qwen4_35B_A3B, .ornith15_9B, .ornith15_35B_A3B, .ornith15_122B, .ornith15_397B, .qwen38_27B: 262_144
         // The checkpoint allows 1,048,576. TUFF has not run it past this.
         case .inkling2Mini: 262_144
         }
@@ -542,7 +562,8 @@ public struct TUFFModelDescriptor: Codable, Equatable, Sendable, Identifiable {
         let id = try values.decode(TUFFModelID.self, forKey: .id)
         let defaultMaintenance: TUFFModelMaintenanceStatus
         switch id {
-        case .gptOss_20B, .gptOss_120B, .minimaxM27, .bonsai2_27B: defaultMaintenance = .legacy
+        case .gptOss_20B, .gptOss_120B, .minimaxM27, .bonsai2_27B, .qwen36_35B_A3B, .qwen38FlashNext:
+            defaultMaintenance = .legacy
         default: defaultMaintenance = .maintained
         }
         self.init(id: id,
@@ -745,6 +766,20 @@ public enum TUFFModelCatalog {
         installedBytes: 110_850_000_000,
         reserveBytes: oneGiB)
 
+    /// Pinned 2026-12-03: `revision` is the commit the Hugging Face API
+    /// reports for `main`, and `sourceIndexSHA256` the SHA-256 of
+    /// `model.safetensors.index.json` at that commit. mlx-lm's conversion,
+    /// with the vision tower kept; a text install skips it.
+    private static let qwen4_35B_A3BSource = TUFFModelSource(
+        repoID: "mlx-community/Qwen4-35B-A3B-4bit",
+        revision: "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+        sourceIndexSHA256:
+            "4bad7e8963ea62c61c6ac3d0d09c8368fbdb61a73e12d995fb76a29ae6b5712d",
+        manifestModelID: "mlx-community/Qwen4-35B-A3B-4bit",
+        approximateDownloadBytes: 31_300_000_000,
+        installedBytes: 31_300_000_000,
+        reserveBytes: oneGiB)
+
     private static let minimaxM27Source = TUFFModelSource(
         repoID: "mlx-community/MiniMax-M2.7-4bit",
         revision: "66d2e5cb7c5cda05251b4625c504af4b034df7ff",
@@ -806,8 +841,7 @@ public enum TUFFModelCatalog {
                 installedBytes: 336_950_725,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: eightGiB,
-                minimumAppleSiliconGeneration: 2))])
+                minimumUnifiedMemoryBytes: eightGiB))])
 
     public static let gemma4_E4B = TUFFModelDescriptor(
         id: .gemma4_E4B,
@@ -857,8 +891,7 @@ public enum TUFFModelCatalog {
                 installedBytes: 337_376_704,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: eightGiB,
-                minimumAppleSiliconGeneration: 2))])
+                minimumUnifiedMemoryBytes: eightGiB))])
 
     public static let gemma4_12B_QAT = TUFFModelDescriptor(
         id: .gemma4_12B_QAT,
@@ -907,8 +940,7 @@ public enum TUFFModelCatalog {
                 installedBytes: 40_581_222,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: 16 * oneGiB,
-                minimumAppleSiliconGeneration: 2))])
+                minimumUnifiedMemoryBytes: 16 * oneGiB))])
 
     public static let gemma4_26B_A4B = TUFFModelDescriptor(
         id: .gemma4_26B_A4B,
@@ -944,8 +976,7 @@ public enum TUFFModelCatalog {
                 installedBytes: 1_148_567_552,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: eightGiB,
-                minimumAppleSiliconGeneration: 2))])
+                minimumUnifiedMemoryBytes: eightGiB))])
 
     public static let qwen36_35B_A3B = TUFFModelDescriptor(
         id: .qwen36_35B_A3B,
@@ -983,8 +1014,8 @@ public enum TUFFModelCatalog {
                 installedBytes: 900_808_704,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: eightGiB,
-                minimumAppleSiliconGeneration: 2))])
+                minimumUnifiedMemoryBytes: eightGiB))],
+        maintenanceStatus: .legacy)
 
     /// Official Harmony checkpoint, qualified at 4K context on a 16 GB M2.
     public static let gptOss_20B = TUFFModelDescriptor(
@@ -1071,8 +1102,7 @@ public enum TUFFModelCatalog {
         installDirectoryName: "minimax-m2.7.gturbo",
         source: minimaxM27Source,
         hardware: TUFFModelHardwareRequirements(
-            minimumUnifiedMemoryBytes: 16 * oneGiB,
-            minimumAppleSiliconGeneration: 2),
+            minimumUnifiedMemoryBytes: 16 * oneGiB),
         memory: TUFFModelMemoryProfile(
             qualifiedDefaultWorkingSetBytes: 11_250_000_000,
             defaultContextTokens: 4_096,
@@ -1123,8 +1153,7 @@ public enum TUFFModelCatalog {
         installDirectoryName: "qwen38-flash-next.gturbo",
         source: qwen38FlashNextSource,
         hardware: TUFFModelHardwareRequirements(
-            minimumUnifiedMemoryBytes: 16 * oneGiB,
-            minimumAppleSiliconGeneration: 2),
+            minimumUnifiedMemoryBytes: 16 * oneGiB),
         // The parts that are counted rather than estimated: 3,123,406,360
         // bytes of resident weights and 119,144,448 bytes of gated-DeltaNet
         // recurrent and convolution state, both summed from the checkpoint's
@@ -1183,9 +1212,60 @@ public enum TUFFModelCatalog {
                 installedBytes: 901_332_992,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: 16 * oneGiB,
-                minimumAppleSiliconGeneration: 2))])
+                minimumUnifiedMemoryBytes: 16 * oneGiB))],
+        maintenanceStatus: .legacy)
 
+
+    /// Qwen4 35B-A3B, the released `qwen4_moe` architecture: Flash Next's
+    /// blocks (gated DeltaNet and sparse attention in a 3:1 hybrid, four
+    /// hyper-connection streams, an n-gram table on layer 1) at Qwen 3.6
+    /// 35B-A3B's widths. Of its 31 GB, 12.8 GB is the n-gram table, read a
+    /// few rows per token, and 18 GB routed experts streamed like Qwen 3.6's.
+    public static let qwen4_35B_A3B = TUFFModelDescriptor(
+        id: .qwen4_35B_A3B,
+        selector: "qwen4-35b",
+        aliases: ["qwen4"],
+        apiModelID: "qwen4-35b-a3b",
+        displayName: "Qwen 4 35B-A3B Q4",
+        shortName: "Qwen 4 35B-A3B",
+        summary: "35B total, 3B active. Hybrid linear and sparse attention "
+            + "with a small KV cache; streams routed experts.",
+        family: .qwen4Exp,
+        architecture: .qwen4_35B_A3B,
+        installDirectoryName: "qwen4-35b.gturbo",
+        source: qwen4_35B_A3BSource,
+        hardware: TUFFModelHardwareRequirements(
+            minimumUnifiedMemoryBytes: eightGiB),
+        // Ten full-attention layers at 2 KV heads and head dim 256, plus the
+        // sparse-attention index keys Flash Next carries per layer.
+        memory: TUFFModelMemoryProfile(
+            qualifiedDefaultWorkingSetBytes: 2_500_000_000,
+            expertCacheBytesPerSlot: 70_778_880,
+            kvCache: TUFFKVCacheProfile(fullAttentionBytesPerToken: 23_800)),
+        qualification: .qualified,
+        runtimeDefaults: TUFFModelRuntimeDefaults(
+            temperature: 1.0,
+            topK: 20,
+            topP: 0.95),
+        capabilities: [.textGeneration, .imageInput, .reasoning],
+        reasoningControl: .toggleWithPreservation,
+        // Qwen 3.6's tower again, at the same 2,048-wide merger.
+        addons: [TUFFModelAddonDescriptor(
+            id: "qwen4-35b-image-input",
+            displayName: "Qwen 4 35B-A3B Image Support",
+            kind: .imageInput,
+            source: TUFFModelSource(
+                repoID: qwen4_35B_A3BSource.repoID,
+                revision: qwen4_35B_A3BSource.revision,
+                sourceIndexSHA256: qwen4_35B_A3BSource.sourceIndexSHA256,
+                manifestModelID: qwen4_35B_A3BSource.manifestModelID,
+                // The coalesced range total against this pin: the tower
+                // sits at the ends of shards 6 and 7, between text tensors.
+                approximateDownloadBytes: 1_058_708_448,
+                installedBytes: 900_808_704,
+                reserveBytes: oneGiB),
+            hardware: TUFFModelHardwareRequirements(
+                minimumUnifiedMemoryBytes: eightGiB))])
 
     public static let ornith15_9B = TUFFModelDescriptor(
         id: .ornith15_9B, selector: "ornith-9b", apiModelID: "ornith-9b",
@@ -1215,8 +1295,7 @@ public enum TUFFModelCatalog {
                 installedBytes: 912_020_960,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: 16 * oneGiB,
-                minimumAppleSiliconGeneration: 2))])
+                minimumUnifiedMemoryBytes: 16 * oneGiB))])
 
     public static let ornith15_35B_A3B = TUFFModelDescriptor(
         id: .ornith15_35B_A3B, selector: "ornith-35b", apiModelID: "ornith-35b",
@@ -1245,8 +1324,7 @@ public enum TUFFModelCatalog {
                 installedBytes: 893_142_496,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: 16 * oneGiB,
-                minimumAppleSiliconGeneration: 2))])
+                minimumUnifiedMemoryBytes: 16 * oneGiB))])
 
     public static let ornith15_122B = TUFFModelDescriptor(
         id: .ornith15_122B, selector: "ornith-122b", apiModelID: "ornith-122b",
@@ -1285,8 +1363,7 @@ public enum TUFFModelCatalog {
                 installedBytes: 902_581_728,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: 16 * oneGiB,
-                minimumAppleSiliconGeneration: 2))])
+                minimumUnifiedMemoryBytes: 16 * oneGiB))])
 
     public static let qwen38_27B = TUFFModelDescriptor(
         id: .qwen38_27B, selector: "qwen38-27b", apiModelID: "qwen38-27b",
@@ -1319,8 +1396,7 @@ public enum TUFFModelCatalog {
                 installedBytes: 925_014_699,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: 16 * oneGiB,
-                minimumAppleSiliconGeneration: 2))])
+                minimumUnifiedMemoryBytes: 16 * oneGiB))])
 
     public static let ornith15_397B = TUFFModelDescriptor(
         id: .ornith15_397B, selector: "ornith-397b", apiModelID: "ornith-397b",
@@ -1352,8 +1428,7 @@ public enum TUFFModelCatalog {
                 installedBytes: 912_020_960,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: 16 * oneGiB,
-                minimumAppleSiliconGeneration: 2))])
+                minimumUnifiedMemoryBytes: 16 * oneGiB))])
 
     /// Community abliterated derivative. It shares Gemma's architecture and
     /// engine, but never shares a checkpoint identity, install or settings.
@@ -1383,8 +1458,7 @@ public enum TUFFModelCatalog {
                 manifestModelID: "mlx-community/gemma-4-26B-A4B-it-heretic-4bit",
                 approximateDownloadBytes: 1_580_286_570, installedBytes: 1_148_567_552,
                 reserveBytes: oneGiB),
-            hardware: TUFFModelHardwareRequirements(minimumUnifiedMemoryBytes: eightGiB,
-                minimumAppleSiliconGeneration: 2))])
+            hardware: TUFFModelHardwareRequirements(minimumUnifiedMemoryBytes: eightGiB))])
 
     /// Whether an image pack read from the checkpoint whose index hashes to
     /// `visionSourceIndexSHA256` may serve the text model built from
@@ -1524,6 +1598,7 @@ public enum TUFFModelCatalog {
         gptOss_120B,
         minimaxM27,
         qwen38FlashNext,
+        qwen4_35B_A3B,
         ornith15_9B,
         ornith15_35B_A3B,
         ornith15_122B,

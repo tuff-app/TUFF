@@ -24,6 +24,7 @@ enum RepackModelVariant: String, Sendable, Equatable {
     case gptOss_120B = "gpt-oss-120b"
     case minimaxM27 = "minimax-m2.7"
     case qwen38FlashNext = "qwen3.8-flash-next"
+    case qwen4_35B_A3B = "qwen4-35b-a3b"
     case ornith15_9B = "ornith-1.5-9b"
     case ornith15_35B_A3B = "ornith-1.5-35b-a3b"
     case ornith15_122B = "ornith-1.5-122b"
@@ -176,7 +177,7 @@ struct ArchInfo: Sendable, Equatable {
         if ["qwen3_5", "qwen3_5_text"].contains(root["model_type"] as? String ?? "") {
             return try loadQwen36(configPath: configPath, tc: tc, dense: true, variant: variant)
         }
-        if (root["model_type"] as? String) == "qwen4_exp" {
+        if ["qwen4_exp", "qwen4_moe"].contains(root["model_type"] as? String ?? "") {
             return try loadQwen4Exp(configPath: configPath, tc: tc)
         }
         return try loadGemma4(configPath: configPath, tc: tc)
@@ -604,7 +605,9 @@ struct ArchInfo: Sendable, Equatable {
         for t in layerTypes {
             switch t {
             case "linear_attention": mask.append(2)
-            case "full_attention":   mask.append(1)
+            // Transformers saves Qwen4's sparse-attention layers under
+            // this name; the MLX conversion keeps "full_attention".
+            case "full_attention", "indexed_attention": mask.append(1)
             default:
                 throw RepackError.configJsonInvalid(
                     path: configPath, detail: "unknown layer_types entry \"\(t)\"")
@@ -780,8 +783,17 @@ struct ArchInfo: Sendable, Equatable {
         // other split.
         let ngramHeads = (ngramSize - 1) * headsPerNgram
 
+        // Qwen4 35B-A3B shares the code with Flash Next at Qwen 3.6's widths.
+        // Its MLX conversion keeps one n-gram table per head, so the table
+        // arrives as `ngramHeads` shards rather than `split_ngram_parts`.
+        let hiddenSize = try i("hidden_size")
+        let layerCount = try i("num_hidden_layers")
+        let variant: RepackModelVariant =
+            (hiddenSize, layerCount) == (2_048, 40) ? .qwen4_35B_A3B : .qwen38FlashNext
+        let storedShardCount = variant == .qwen4_35B_A3B ? ngramHeads : shardCount
+
         let arch = ArchInfo(
-            hiddenSize: try i("hidden_size"),
+            hiddenSize: hiddenSize,
             intermediateSize: try i("shared_expert_intermediate_size"),
             moeIntermediateSize: try i("moe_intermediate_size"),
             numHeads: try i("num_attention_heads"),
@@ -795,7 +807,7 @@ struct ArchInfo: Sendable, Equatable {
             ropeTheta: theta,
             fullRopeTheta: theta,
             partialRotaryFactor: prf,
-            numLayers: try i("num_hidden_layers"),
+            numLayers: layerCount,
             numExperts: try i("num_experts"),
             topKExperts: try i("num_experts_per_tok"),
             tieWordEmbeddings: (tc["tie_word_embeddings"] as? Bool) ?? false,
@@ -803,7 +815,7 @@ struct ArchInfo: Sendable, Equatable {
             fullAttentionLayerMask: mask,
             hiddenActivation: (tc["hidden_act"] as? String) ?? "silu",
             family: .qwen4Exp,
-            variant: .qwen38FlashNext,
+            variant: variant,
             // Not declared in this config the way Qwen3.6 declares
             // `attn_output_gate`, but the checkpoint's q_proj emits
             // `2 * num_attention_heads * head_dim` rows — the per-head
@@ -827,7 +839,7 @@ struct ArchInfo: Sendable, Equatable {
             ngramHeads: ngramHeads,
             ngramHeadsPerNgram: headsPerNgram,
             ngramVocabSizeBase: try i("ngram_vocab_size_base"),
-            ngramShardCount: shardCount,
+            ngramShardCount: storedShardCount,
             ngramEmbedDim: try i("ple_embed_dim"),
             ngramConvKernelSize: try i("ple_conv_kernel_size"),
             ngramEosTokenID: try i("eos_token_id"),
@@ -837,7 +849,55 @@ struct ArchInfo: Sendable, Equatable {
             indexerNumHeads: try i("indexer_n_heads"),
             indexerNumKVHeads: try i("indexer_kv_heads"))
         try crossCheckProductionQwen4Exp(arch, configPath: configPath)
+        try crossCheckProductionQwen4_35B(arch, configPath: configPath)
         return arch
+    }
+
+    /// Production Qwen4 35B-A3B baseline, mirroring the runtime's
+    /// `ArchConfig.qwen4_35B_A3B`.
+    private static func crossCheckProductionQwen4_35B(_ a: ArchInfo,
+                                                      configPath: String) throws {
+        guard a.variant == .qwen4_35B_A3B else { return }
+        var expectedMask = [UInt8](repeating: 2, count: 40)
+        for i in stride(from: 3, to: 40, by: 4) { expectedMask[i] = 1 }
+        guard a.intermediateSize == 512,
+              a.moeIntermediateSize == 512,
+              a.numHeads == 16,
+              a.numKVHeads == 2,
+              a.headDim == 256,
+              a.vocabSize == 248_320,
+              a.ropeTheta == 10_000_000,
+              a.partialRotaryFactor == 0.25,
+              a.numExperts == 256,
+              a.topKExperts == 8,
+              !a.tieWordEmbeddings,
+              a.hiddenActivation == "silu",
+              a.fullAttentionLayerMask == expectedMask,
+              a.linearNumKHeads == 16,
+              a.linearNumVHeads == 32,
+              a.linearKeyHeadDim == 128,
+              a.linearValueHeadDim == 128,
+              a.linearConvKernelSize == 4,
+              a.hyperConnectionStreamCount == 4,
+              a.hyperConnectionLowRank == 256,
+              a.ngramLayer == 1,
+              a.ngramSize == 3,
+              a.ngramHeads == 16,
+              a.ngramHeadsPerNgram == 8,
+              a.ngramVocabSizeBase == 10_000_000,
+              a.ngramShardCount == 16,
+              a.ngramEmbedDim == 2_048,
+              a.ngramConvKernelSize == 4,
+              a.ngramEosTokenID == 248_044,
+              a.indexerBudget == 2_048,
+              a.indexerCompressRatio == 4,
+              a.indexerHeadDim == 128,
+              a.indexerNumHeads == 4,
+              a.indexerNumKVHeads == 1 else {
+            throw RepackError.configJsonInvalid(
+                path: configPath,
+                detail: "config.json does not match the pinned Qwen4 35B-A3B architecture")
+        }
     }
 
     /// Production Qwen3.8 Flash Next baseline, mirroring the runtime's

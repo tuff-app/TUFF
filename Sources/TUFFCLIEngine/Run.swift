@@ -66,7 +66,7 @@ public func run(args: Args,
                 return errored(stderr, "no Metal device", 1)
             }
             try VisionRuntime.requireSupportedDevice(
-                supportsApple8: visionSupport(device))
+                supported: visionSupport(device))
             selectedDevice = device
         }
         let architecture = try ManifestReader.resolveArchitecture(

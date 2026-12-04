@@ -6,19 +6,33 @@ public typealias SpeculativeDecodeConfig = TUFFInferenceTypes.SpeculativeDecodeC
 /// Runtime controller for adaptive greedy speculation.
 ///
 /// The controller uses the scalar target advance following each completed
-/// round as a local cost estimate. A block is considered useful only when its
-/// verification plus drafting work is below the estimated scalar cost of the
-/// tokens it enabled. This is intentionally conservative: a bad first block
-/// can be discarded without making the rest of a completion slower.
+/// round as a local cost estimate. A block is useful when its verification
+/// plus drafting work is below the estimated scalar cost of the tokens it
+/// enabled. Both sides are smoothed, because one decode step can take twice
+/// as long when something else is using the GPU.
+///
+/// When speculation stops paying, Auto pauses it for a stretch of plain
+/// decode and then tries again with a small block, so a reply that turns
+/// repetitive later (code edits, quoted text) can still use it. Each pause
+/// is twice as long as the last.
 public struct SpeculativeDecodeController: Sendable, Equatable {
     public let mode: SpeculativeDecodeMode
     public let maximumBlockTokens: Int
     public private(set) var nextBlockTokens: Int
+    /// True while Auto has paused speculation, and always for `.off`.
     public private(set) var disabled: Bool
+    /// How many times Auto paused speculation in this completion.
+    public private(set) var pauses = 0
+
+    static let firstPauseTokens = 32
+    static let longestPauseTokens = 512
 
     private var scalarNanosPerToken: Double?
     private var scalarExpertBytesPerToken: Double?
+    private var costRatio: Double?
     private var unprofitableRounds = 0
+    private var pauseTokensRemaining = 0
+    private var nextPauseTokens = SpeculativeDecodeController.firstPauseTokens
 
     public init(config: SpeculativeDecodeConfig) {
         self.mode = config.mode
@@ -31,11 +45,30 @@ public struct SpeculativeDecodeController: Sendable, Equatable {
 
     public var isEnabled: Bool { !disabled && mode != .off }
 
-    /// Returns the current bounded proposal size. Zero means the adaptive
-    /// policy has decided that scalar decode is safer for the rest of the run.
+    /// Returns the current bounded proposal size. Zero means speculation is
+    /// off or paused.
     public func blockSize(remainingTokens: Int) -> Int {
         guard isEnabled, remainingTokens > 0 else { return 0 }
         return min(nextBlockTokens, remainingTokens)
+    }
+
+    /// Counts one plain decode step toward the end of a pause.
+    public mutating func recordScalarToken() {
+        guard mode == .auto, disabled, pauseTokensRemaining > 0 else { return }
+        pauseTokensRemaining -= 1
+        if pauseTokensRemaining == 0 {
+            disabled = false
+            nextBlockTokens = min(2, maximumBlockTokens)
+            unprofitableRounds = 0
+            costRatio = nil
+        }
+    }
+
+    private mutating func pause() {
+        disabled = true
+        pauses += 1
+        pauseTokensRemaining = nextPauseTokens
+        nextPauseTokens = min(nextPauseTokens * 2, Self.longestPauseTokens)
     }
 
     /// Incorporate one completed speculative round. The boundary advance is
@@ -70,11 +103,15 @@ public struct SpeculativeDecodeController: Sendable, Equatable {
             }
         }
 
-        // With no accepted draft token there is no possible amortization from
-        // this drafter. Disable immediately rather than paying another known
-        // speculative block and then falling back anyway.
+        // A first-token miss caught by the boundary check cost only the
+        // draft, so it says nothing about whether verification pays.
+        if acceptedTokens == 0, verificationWallNanos == 0, verificationExpertBytes == 0 {
+            return
+        }
+        // With no accepted draft token there is nothing to amortize. Pause
+        // rather than paying for another block that is likely to miss.
         guard acceptedTokens > 0 else {
-            disabled = true
+            pause()
             return
         }
 
@@ -85,9 +122,11 @@ public struct SpeculativeDecodeController: Sendable, Equatable {
         let scalarBaseline = scalarNanosPerToken.map {
             $0 * Double(acceptedTokens + 1)
         }
-        let unprofitable = scalarBaseline.map {
-            speculativeNanos > $0 * 1.05
-        } ?? false
+        if let scalarBaseline {
+            let ratio = speculativeNanos / max(scalarBaseline, 1)
+            costRatio = costRatio.map { $0 * 0.6 + ratio * 0.4 } ?? ratio
+        }
+        let unprofitable = (costRatio ?? 0) > 1.05
         let unprofitableExpertIO: Bool
         if verificationExpertBytes > 0,
            let scalarExpertBytesPerToken {
@@ -105,14 +144,13 @@ public struct SpeculativeDecodeController: Sendable, Equatable {
             if nextBlockTokens > 2 {
                 nextBlockTokens = max(2, nextBlockTokens / 2)
             } else if unprofitableRounds >= 2 || lowAcceptance {
-                disabled = true
+                pause()
             }
             return
         }
 
         unprofitableRounds = 0
-        if acceptance >= 0.75,
-           scalarBaseline.map({ speculativeNanos < $0 * 0.9 }) == true {
+        if acceptance >= 0.75, (costRatio ?? 1) < 0.9 {
             nextBlockTokens = min(maximumBlockTokens,
                                   max(2, nextBlockTokens * 2))
         }

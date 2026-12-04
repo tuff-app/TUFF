@@ -212,6 +212,90 @@ kernel void dequant_int4_gemv_gated(
                               8u, tg_idx.x, sg_idx, lane, output_gate + tg_idx.y);
 }
 
+/// Few output rows over a long input, such as a hyper-connection's 4 or 256
+/// rows over all streams (8,192 values). One SIMD group per row walks the whole
+/// input alone there and leaves most of the GPU idle; here a threadgroup owns
+/// one row and its eight SIMD groups take interleaved 128-byte blocks, then add
+/// their partial sums. The per-block arithmetic is `dequant_int4_gemv_simd`'s.
+kernel void dequant_int4_gemv_splitk(
+    device const uint8_t* W      [[buffer(0)]],
+    device const bfloat*  scales [[buffer(1)]],
+    device const bfloat*  biases [[buffer(2)]],
+    device const half*    x      [[buffer(3)]],
+    device half*          y      [[buffer(4)]],
+    constant uint&        M      [[buffer(5)]],
+    constant uint&        N      [[buffer(6)]],
+    uint                  tg_idx [[threadgroup_position_in_grid]],
+    uint                  sg_idx [[simdgroup_index_in_threadgroup]],
+    uint                  lane   [[thread_index_in_simdgroup]]
+) {
+    constexpr uint splits = 8;
+    threadgroup float partial[splits];
+    const uint MM = int4_fc_m(M);
+    const uint NN = int4_fc_n(N);
+    const uint row = tg_idx;
+    if (row >= MM) return;
+    const uint G = quant_group_size();
+    const uint n_groups = NN / G;
+    const uint row_bytes = NN / 2;
+    device const uint8_t* W_row = W + uint(row) * row_bytes;
+    device const bfloat*  s_row = scales + uint(row) * n_groups;
+    device const bfloat*  b_row = biases + uint(row) * n_groups;
+    const uint groups_per_block = 256u / G;
+    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint full_blocks = n_groups / groups_per_block;
+
+    float acc = 0.0f;
+    for (uint blk = sg_idx; blk < full_blocks; blk += splits) {
+        const uint byte_base = blk * 128u + lane * 4u;
+        device const ushort* wp = (device const ushort*)(W_row + byte_base);
+        const uint w4 = uint(wp[0]) | (uint(wp[1]) << 16);
+        const uint g  = blk * groups_per_block + (lane >> lane_shift);
+        const float s = float(s_row[g]);
+        const float b = float(b_row[g]);
+        const uint elem = byte_base * 2u;
+        const half4 xa = *((device const half4*)(x + elem));
+        const half4 xb = *((device const half4*)(x + elem + 4u));
+        const uint b0 =  w4        & 0xFFu;
+        const uint b1 = (w4 >> 8)  & 0xFFu;
+        const uint b2 = (w4 >> 16) & 0xFFu;
+        const uint b3 = (w4 >> 24) & 0xFFu;
+        const float e0 = float(xa.x), e1 = float(xa.y), e2 = float(xa.z), e3 = float(xa.w);
+        const float e4 = float(xb.x), e5 = float(xb.y), e6 = float(xb.z), e7 = float(xb.w);
+        float dot = 0.0f;
+        dot = fma(float(b0 & 0x0Fu), e0, dot); dot = fma(float(b0 >> 4), e1, dot);
+        dot = fma(float(b1 & 0x0Fu), e2, dot); dot = fma(float(b1 >> 4), e3, dot);
+        dot = fma(float(b2 & 0x0Fu), e4, dot); dot = fma(float(b2 >> 4), e5, dot);
+        dot = fma(float(b3 & 0x0Fu), e6, dot); dot = fma(float(b3 >> 4), e7, dot);
+        const float sum = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7;
+        acc = fma(s, dot, acc);
+        acc = fma(b, sum, acc);
+    }
+    // Remainder groups, one byte per lane, on the first SIMD group.
+    if (sg_idx == 0) {
+        for (uint g = full_blocks * groups_per_block; g < n_groups; ++g) {
+            if (lane >= G / 2u) continue;
+            const float s = float(s_row[g]);
+            const float b = float(b_row[g]);
+            const uint8_t byte = W_row[g * (G / 2u) + lane];
+            const float x0 = float(x[g * G + lane * 2u]);
+            const float x1 = float(x[g * G + lane * 2u + 1u]);
+            float dot = fma(float(uint(byte & 0x0Fu)), x0, 0.0f);
+            dot = fma(float(uint(byte >> 4)), x1, dot);
+            acc = fma(s, dot, acc);
+            acc = fma(b, x0 + x1, acc);
+        }
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) partial[sg_idx] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_idx == 0 && lane == 0) {
+        float total = 0.0f;
+        for (uint i = 0; i < splits; ++i) total += partial[i];
+        y[row] = half(total);
+    }
+}
+
 kernel void dequant_int4_gemv_simd(
     device const uint8_t* W      [[buffer(0)]],
     device const bfloat*  scales [[buffer(1)]],
@@ -414,5 +498,104 @@ kernel void dequant_int4_small_block(
         if (lane == 0) {
             y[(first + t) * y_stride + row] = half(total);
         }
+    }
+}
+
+// ============================================================================
+// Speculative verification: one weight read for up to eight token rows.
+//
+// Verification used to run `dequant_int4_gemv_simd` once per candidate token,
+// reading every weight once per token, so a block of N tokens cost N decode
+// steps. This kernel keeps that kernel's layout (one SIMD group per output row,
+// 128-byte blocks, the same per-block FMA chain and affine factoring) and adds
+// a loop over token rows inside each block. Each row's accumulation runs in
+// exactly the order the single-row kernel uses, so every output equals what
+// `dequant_int4_gemv_simd` writes for that row; only the weight loads are
+// shared.
+// ============================================================================
+constant uint FC_INT4_ROWS [[function_constant(28)]];
+
+kernel void dequant_int4_gemv_rows(
+    device const uint8_t* W        [[buffer(0)]],
+    device const bfloat*  scales   [[buffer(1)]],
+    device const bfloat*  biases   [[buffer(2)]],
+    device const half*    x        [[buffer(3)]],
+    device half*          y        [[buffer(4)]],
+    constant uint&        M        [[buffer(5)]],
+    constant uint&        N        [[buffer(6)]],
+    constant uint&        xStride  [[buffer(7)]],
+    constant uint&        yStride  [[buffer(8)]],
+    uint                  tg_idx   [[threadgroup_position_in_grid]],
+    uint                  sg_idx   [[simdgroup_index_in_threadgroup]],
+    uint                  lane     [[thread_index_in_simdgroup]]
+) {
+    constexpr uint rows_per_tg = 8;
+    constexpr uint max_rows = 8;
+    const uint R = FC_INT4_ROWS;
+    const uint row = tg_idx * rows_per_tg + sg_idx;
+    if (row >= M) return;
+    const uint G = quant_group_size();
+    const uint n_groups  = N / G;
+    const uint row_bytes = N / 2;
+    device const uint8_t* W_row = W      + uint(row) * row_bytes;
+    device const bfloat*  s_row = scales + uint(row) * n_groups;
+    device const bfloat*  b_row = biases + uint(row) * n_groups;
+    const uint groups_per_block = 256u / G;
+    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint full_blocks = n_groups / groups_per_block;
+
+    float acc[max_rows];
+    for (uint r = 0; r < max_rows; ++r) acc[r] = 0.0f;
+    for (uint blk = 0; blk < full_blocks; ++blk) {
+        const uint byte_base = blk * 128u + lane * 4u;
+        device const ushort* wp = (device const ushort*)(W_row + byte_base);
+        const uint w4 = uint(wp[0]) | (uint(wp[1]) << 16);
+        const uint g  = blk * groups_per_block + (lane >> lane_shift);
+        const float s = float(s_row[g]);
+        const float b = float(b_row[g]);
+        const uint elem = byte_base * 2u;
+        const uint b0 =  w4        & 0xFFu;
+        const uint b1 = (w4 >> 8)  & 0xFFu;
+        const uint b2 = (w4 >> 16) & 0xFFu;
+        const uint b3 = (w4 >> 24) & 0xFFu;
+        const float q0 = float(b0 & 0x0Fu), q1 = float(b0 >> 4);
+        const float q2 = float(b1 & 0x0Fu), q3 = float(b1 >> 4);
+        const float q4 = float(b2 & 0x0Fu), q5 = float(b2 >> 4);
+        const float q6 = float(b3 & 0x0Fu), q7 = float(b3 >> 4);
+        for (uint r = 0; r < R; ++r) {
+            device const half* xr = x + r * xStride;
+            const half4 xa = *((device const half4*)(xr + elem));
+            const half4 xb = *((device const half4*)(xr + elem + 4u));
+            const float e0 = float(xa.x), e1 = float(xa.y), e2 = float(xa.z), e3 = float(xa.w);
+            const float e4 = float(xb.x), e5 = float(xb.y), e6 = float(xb.z), e7 = float(xb.w);
+            float dot = 0.0f;
+            dot = fma(q0, e0, dot); dot = fma(q1, e1, dot);
+            dot = fma(q2, e2, dot); dot = fma(q3, e3, dot);
+            dot = fma(q4, e4, dot); dot = fma(q5, e5, dot);
+            dot = fma(q6, e6, dot); dot = fma(q7, e7, dot);
+            const float sum = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7;
+            acc[r] = fma(s, dot, acc[r]);
+            acc[r] = fma(b, sum, acc[r]);
+        }
+    }
+    for (uint g = full_blocks * groups_per_block; g < n_groups; ++g) {
+        if (lane >= G / 2u) continue;
+        const float s = float(s_row[g]);
+        const float b = float(b_row[g]);
+        const uint8_t byte = W_row[g * (G / 2u) + lane];
+        for (uint r = 0; r < R; ++r) {
+            device const half* xr = x + r * xStride;
+            const float x0 = float(xr[g * G + lane * 2u]);
+            const float x1 = float(xr[g * G + lane * 2u + 1u]);
+            float dot = fma(float(uint(byte & 0x0Fu)), x0, 0.0f);
+            dot = fma(float(uint(byte >> 4)), x1, dot);
+            const float sum = x0 + x1;
+            acc[r] = fma(s, dot, acc[r]);
+            acc[r] = fma(b, sum, acc[r]);
+        }
+    }
+    for (uint r = 0; r < R; ++r) {
+        const float total = simd_sum(acc[r]);
+        if (lane == 0) y[r * yStride + row] = half(total);
     }
 }

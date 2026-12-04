@@ -458,6 +458,16 @@ public struct Model {
         let ngram = config.ngramEmbedding
         guard ngram.isEnabled else { return nil }
         let layer = ngram.layer
+        guard ngram.storesHashConstants else {
+            let derived = ngram.derivedHashConstants(unigramVocabSize: config.vocabSize)
+            return NgramRowIndex(
+                multipliers: derived.multipliers,
+                headOffsets: derived.headOffsets,
+                headVocabSizes: derived.headVocabSizes,
+                ngramSize: ngram.ngramSize,
+                headsPerNgram: ngram.headsPerNgram,
+                eosTokenID: eosTokenID)
+        }
         return NgramRowIndex(
             multipliers: try int64Sidecar(
                 try ngramLayerMultipliers(layer: layer), count: ngram.ngramSize),

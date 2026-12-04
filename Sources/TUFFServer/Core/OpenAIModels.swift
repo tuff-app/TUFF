@@ -611,9 +611,14 @@ public enum ServerRequestError: Error, Codable, Equatable, Sendable {
     /// once with a correction before this reaches the client. The value is the
     /// host's message, kept for the log.
     case malformedToolCall(String)
+    /// A model provider the request was forwarded to failed or refused it.
+    /// The message is TUFF's, with the provider's own reason shortened.
+    case providerFailed(String)
 
     public var envelope: OpenAIErrorEnvelope {
         switch self {
+        case .providerFailed(let message):
+            OpenAIErrorEnvelope(message: message, code: "provider_error", type: "server_error")
         case .modelUnavailable(let message):
             OpenAIErrorEnvelope(message: message, param: "model", code: "model_not_found")
         case .modelMemoryBusy(let message):
@@ -669,11 +674,15 @@ public struct ValidatedChatRequest: Codable, Sendable {
     fileprivate var attachmentLeases: [ServerAttachmentLease] = []
     /// See `OpenAIChatRequest.promptCacheKey`.
     public var promptCacheKey: String?
+    /// For a model at a provider: the settings exactly as the client sent
+    /// them. Defaults that suit TUFF's engines are not invented for it.
+    public var forwarded: ForwardedChatSettings?
 
     private enum CodingKeys: String, CodingKey {
         case messages, multimodalMessages, imageFiles, imageIdentities, tools
         case stream, includeUsage, generationConfig, maximumCompletionTokens
         case reasoning, preserveThinking, reasoningEffort, harmonyCurrentDate, promptCacheKey
+        case forwarded
     }
 
     public init(
@@ -740,6 +749,28 @@ public struct ValidatedChatRequest: Codable, Sendable {
     }
 }
 
+/// What a client asked for, kept unchanged for a request forwarded to a
+/// model provider. Nil fields were not sent and are not forwarded.
+public struct ForwardedChatSettings: Codable, Equatable, Sendable {
+    public var temperature: Float?
+    public var topP: Float?
+    public var topK: Int?
+    public var maxTokens: Int?
+    /// `none`, `low`, `medium` or `high`.
+    public var reasoningEffort: String?
+    public var enableThinking: Bool?
+
+    public init(temperature: Float? = nil, topP: Float? = nil, topK: Int? = nil, maxTokens: Int? = nil,
+                reasoningEffort: String? = nil, enableThinking: Bool? = nil) {
+        self.temperature = temperature
+        self.topP = topP
+        self.topK = topK
+        self.maxTokens = maxTokens
+        self.reasoningEffort = reasoningEffort
+        self.enableThinking = enableThinking
+    }
+}
+
 private enum OpenAIToolName {
     static let maximumLength = 64
 
@@ -779,7 +810,8 @@ public enum OpenAIRequestValidator {
                          dialect: ChatDialect = .gemma,
                          preStagedImages: [String: ServerStagedImage],
                          attachmentLease: ServerAttachmentLease?,
-                         appleModel: Bool = false) throws -> ValidatedChatRequest {
+                         appleModel: Bool = false,
+                         remoteModel: Bool = false) throws -> ValidatedChatRequest {
         guard request.model == modelID else { throw ServerRequestError.unknownModel }
         guard request.n == nil || request.n == 1 else {
             throw request.n.map { $0 < 1 } == true
@@ -930,6 +962,12 @@ public enum OpenAIRequestValidator {
                                     harmonyCurrentDate: harmonyCurrentDate,
                                     attachmentLeases: validatedMessages.leases)
         validated.promptCacheKey = request.promptCacheKey
+        if remoteModel {
+            validated.forwarded = ForwardedChatSettings(
+                temperature: request.temperature, topP: request.topP, topK: request.topK,
+                maxTokens: requestedMaximum == -1 ? nil : requestedMaximum,
+                reasoningEffort: request.reasoningEffort?.rawValue, enableThinking: request.enableThinking)
+        }
         return validated
     }
 

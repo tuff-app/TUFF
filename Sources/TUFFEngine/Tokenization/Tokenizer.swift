@@ -128,6 +128,9 @@ public struct GFTokenizer: @unchecked Sendable {
     private let bosPrefixID: Int32?
     private let gemmaSchemaTemplate: String?
     private let memoizesToolTemplate: Bool
+    /// Qwen 4 is ChatML with its own system turn and thinking markers; see
+    /// `Qwen4Prompt`. Detected from the installed chat template.
+    public let rendersQwen4Prompt: Bool
     private let encodingCache = TokenizerEncodingCache()
 
     var encodingCacheStatistics: TokenizerEncodingCache.Statistics { encodingCache.statistics }
@@ -271,6 +274,7 @@ public struct GFTokenizer: @unchecked Sendable {
         self.tokenizer = tokenizer
         gemmaSchemaTemplate = chatTemplate.flatMap(GemmaSchemaTemplate.extending)
         memoizesToolTemplate = TokenizerEncodingCache.permitsTemplateMemoization(chatTemplate)
+        rendersQwen4Prompt = chatTemplate?.contains(Qwen4Prompt.templateMarker) ?? false
         self.decoding = try Self.verifyDecoderConfiguration(tokenizerData)
 
         // The same `added_tokens[special == true]` ID set the library's
@@ -640,6 +644,11 @@ public struct GFTokenizer: @unchecked Sendable {
     private static let chatMLThinkingOnSuffix =
         "<|im_start|>assistant\n<think>\n"
 
+    private func chatMLGenerationPrompt(_ reasoning: ChatReasoning) -> String {
+        if rendersQwen4Prompt { return Qwen4Prompt.generationPrompt(reasoning) }
+        return reasoning == .on ? Self.chatMLThinkingOnSuffix : Self.chatMLThinkingOffSuffix
+    }
+
     public func applyChatTemplate(
         _ messages: [Message],
         modelVariant: ModelVariant? = nil,
@@ -664,6 +673,10 @@ public struct GFTokenizer: @unchecked Sendable {
         case .gemma:
             return try gemmaChatTemplate(
                 messages, modelVariant: modelVariant, reasoning: reasoning)
+        case .chatml where rendersQwen4Prompt:
+            return try Qwen4Prompt.render(messages: messages, tools: [], reasoning: reasoning,
+                                          preserveThinking: preserveThinking,
+                                          reasoningEffort: reasoningEffort)
         case .chatml:
             return try chatMLChatTemplate(
                 messages,
@@ -815,9 +828,7 @@ public struct GFTokenizer: @unchecked Sendable {
             }
             s += Self.imStartMark + message.role.rawValue + "\n" + content + Self.imEndMark + "\n"
         }
-        s += reasoning == .on
-            ? Self.chatMLThinkingOnSuffix
-            : Self.chatMLThinkingOffSuffix
+        s += chatMLGenerationPrompt(reasoning)
         return s
     }
 
@@ -890,6 +901,12 @@ public struct GFTokenizer: @unchecked Sendable {
             // The template has no generation prompt to add or leave out.
             return encode(try InklingPrompt.render(messages: messages, tools: tools, reasoning: reasoning,
                                                    reasoningEffort: reasoningEffort), addBOS: false)
+        }
+        if dialect == .chatml, rendersQwen4Prompt {
+            return encode(try Qwen4Prompt.render(
+                messages: messages, tools: tools, reasoning: reasoning,
+                preserveThinking: preserveThinking, reasoningEffort: reasoningEffort,
+                addGenerationPrompt: addGenerationPrompt), addBOS: false)
         }
         guard dialect != .harmony else {
             throw GFTokenizerError.unsupportedForDialect(
@@ -976,9 +993,7 @@ public struct GFTokenizer: @unchecked Sendable {
         case .chatml:
             return [endOfTurnID] + encode(
                 "\n\(Self.imStartMark)user\n\(content)\(Self.imEndMark)\n"
-                    + (reasoning == .on
-                        ? Self.chatMLThinkingOnSuffix
-                        : Self.chatMLThinkingOffSuffix),
+                    + chatMLGenerationPrompt(reasoning),
                 addBOS: false)
         case .flint:
             return [endOfTurnID] + encode(FlintPrompt.safe(content) + "<|assistant|>", addBOS: false)
@@ -1062,9 +1077,7 @@ public struct GFTokenizer: @unchecked Sendable {
         } else {
             template = [endOfTurnID] + encode(
                 "\n\(Self.imStartMark)user\n\(content)\(Self.imEndMark)\n"
-                    + (reasoning == .on
-                        ? Self.chatMLThinkingOnSuffix
-                        : Self.chatMLThinkingOffSuffix),
+                    + chatMLGenerationPrompt(reasoning),
                 addBOS: false)
         }
         // Count the placeholders the tokenizer actually produced before indexing

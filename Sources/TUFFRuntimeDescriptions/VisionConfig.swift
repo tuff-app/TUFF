@@ -172,7 +172,10 @@ public struct VisionConfig: Sendable, Equatable {
             patchDimension = 1_536
             maximumPatches = 65_536
             poolingKernel = 2
-            textHiddenSize = 2_560
+            // Qwen 4 35B-A3B is the same family into a 2,048-wide residual.
+            textHiddenSize = modelVariant
+                .flatMap { ArchConfig.registeredArchitectures[$0] }
+                .map(\.hiddenSize) ?? 2_560
             positionEmbeddingSize = 2_304
             positionGridSide = 48
             ropeTheta = 10_000

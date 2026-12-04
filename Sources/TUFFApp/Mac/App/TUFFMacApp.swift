@@ -74,7 +74,8 @@ struct TUFFMacApp: App {
             conversationStore: .persistentDefault(),
             visionRuntimeSupported: AppModel.currentDeviceSupportsVisionRuntime,
             settingsPersistenceEnabled: true,
-            toolStore: .standard())
+            toolStore: .standard(),
+            providerStore: .standard())
         let updateController = AppUpdateController()
         self.inferenceClient = inferenceClient
         self.loadModelRequested = CommandLine.arguments.contains("--load-model")
@@ -91,6 +92,12 @@ struct TUFFMacApp: App {
                 updateController: updateController)
                 .sheet(isPresented: $isReportingBug) { BugReportSheet(model: model) }
                 .task { backgroundAPI.refreshRegistrationAfterUpdate() }
+                // The Background API can use a provider's key only while it
+                // is on; turning it off deletes the copy it reads.
+                .onChange(of: backgroundAPI.settings.enabled, initial: true) { _, enabled in
+                    model.providerStore.backgroundAPIEnabled = enabled
+                    model.providerStore.syncServerKeys()
+                }
                 .tuffConfirm("Recovery Update", isPresented: Binding(
                     get: { updateController.recoveryMessage != nil },
                     set: { if !$0 { updateController.recoveryMessage = nil } }),

@@ -119,50 +119,24 @@ public enum AppSearchKeyStoreError: Error, Equatable, CustomStringConvertible {
 /// included in diagnostics and logs.
 public struct KeychainSearchKeyStore: AppSearchKeyStore {
     public static let service = "com.rexmhall09.TUFF.search-provider-key"
-    private let service: String
+    private let items: AppKeychainPasswords
 
     public init(service: String = KeychainSearchKeyStore.service) {
-        self.service = service
-    }
-
-    private func query(_ provider: AppSearchProviderKind) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
-         kSecAttrAccount as String: provider.rawValue]
+        items = AppKeychainPasswords(service: service)
     }
 
     public func key(for provider: AppSearchProviderKind) -> String? {
-        var request = query(provider)
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(request as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let key = String(data: data, encoding: .utf8), !key.isEmpty else { return nil }
-        return key
+        items.read(provider.rawValue)
     }
 
     public func setKey(_ key: String, for provider: AppSearchProviderKind) throws {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return try removeKey(for: provider) }
-        let data = Data(trimmed.utf8)
-        let update = SecItemUpdate(query(provider) as CFDictionary,
-                                   [kSecValueData as String: data] as CFDictionary)
-        if update == errSecSuccess { return }
-        guard update == errSecItemNotFound else { throw AppSearchKeyStoreError.keychain(update) }
-        var item = query(provider)
-        item[kSecValueData as String] = data
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        item[kSecAttrLabel as String] = "TUFF \(provider.displayName) API key"
-        let status = SecItemAdd(item as CFDictionary, nil)
-        guard status == errSecSuccess else { throw AppSearchKeyStoreError.keychain(status) }
+        do {
+            try items.write(key, account: provider.rawValue, label: "TUFF \(provider.displayName) API key")
+        } catch { throw AppSearchKeyStoreError.keychain(error.status) }
     }
 
     public func removeKey(for provider: AppSearchProviderKind) throws {
-        let status = SecItemDelete(query(provider) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw AppSearchKeyStoreError.keychain(status)
-        }
+        do { try items.remove(provider.rawValue) } catch { throw AppSearchKeyStoreError.keychain(error.status) }
     }
 }
 

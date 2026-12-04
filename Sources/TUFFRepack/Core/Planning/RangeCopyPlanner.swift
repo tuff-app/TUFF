@@ -13,12 +13,23 @@ public enum RangeCopyTransform: UInt8, Sendable, Equatable {
     case bf16Q8Weights = 8
     case bf16Q8Scales = 9
     case bf16Q8Biases = 10
+    /// A norm weight an MLX conversion stored as `1 + w`, back to the `w`
+    /// the runtime scales by `1 + w`. Exact: both values are BF16 and the
+    /// difference is representable.
+    case bf16NormMinusOne = 11
+    /// The low and high four codes of one packed 4-bit word, written as four
+    /// 8-bit codes each. Two copies of the same word, to destinations eight
+    /// bytes apart, widen a 4-bit tensor to 8-bit without changing a value:
+    /// the scales and biases stay as they were.
+    case q4LowNibblesToQ8 = 12
+    case q4HighNibblesToQ8 = 13
 
     public var sourceAlignment: UInt64 {
         switch self {
         case .identity: 1
         case .fp32ToBF16: 4
-        case .fp16ToBF16, .fp16SymmetricBias, .bf16NormPlusOne: 2
+        case .fp16ToBF16, .fp16SymmetricBias, .bf16NormPlusOne, .bf16NormMinusOne: 2
+        case .q4LowNibblesToQ8, .q4HighNibblesToQ8: 4
         case .bf16Q4Weights, .bf16Q4Scales, .bf16Q4Biases: 64
         case .bf16Q8Weights, .bf16Q8Scales, .bf16Q8Biases: 128
         }
@@ -26,7 +37,8 @@ public enum RangeCopyTransform: UInt8, Sendable, Equatable {
     private var outputUnit: UInt64 {
         switch self {
         case .identity: 1
-        case .fp32ToBF16, .fp16ToBF16, .fp16SymmetricBias, .bf16NormPlusOne: 2
+        case .fp32ToBF16, .fp16ToBF16, .fp16SymmetricBias, .bf16NormPlusOne, .bf16NormMinusOne: 2
+        case .q4LowNibblesToQ8, .q4HighNibblesToQ8: 4
         case .bf16Q4Weights: 16
         case .bf16Q8Weights: 64
         case .bf16Q4Scales, .bf16Q4Biases, .bf16Q8Scales, .bf16Q8Biases: 2
@@ -147,11 +159,28 @@ public enum RangeCopyPlanner {
 
         if let sourceCopies = repackPlan.sourceCopies { copies = sourceCopies } else {
         for entry in repackPlan.resident.entries {
+            if entry.widensQ4ToQ8 {
+                // One pair of copies per packed word: eight 4-bit codes become
+                // eight bytes, the low four first.
+                let words = entry.sourceWeight.sizeBytes / 4
+                for word in 0..<words {
+                    for (half, transform) in [(UInt64(0), RangeCopyTransform.q4LowNibblesToQ8),
+                                              (UInt64(4), .q4HighNibblesToQ8)] {
+                        copies.append(RangeCopy(shardID: entry.sourceWeight.shardPath,
+                                                sourceOffset: entry.sourceWeight.absoluteOffset + word * 4,
+                                                size: 4,
+                                                destinationPath: repackPlan.resident.path,
+                                                destinationOffset: entry.fileOffset + word * 8 + half,
+                                                transform: transform))
+                    }
+                }
+            } else {
             copies.append(RangeCopy(shardID: entry.sourceWeight.shardPath,
                                     sourceOffset: entry.sourceWeight.absoluteOffset,
                                     size: entry.sourceWeight.sizeBytes,
                                     destinationPath: entry.fileOffsetPath(in: repackPlan.resident),
                                     destinationOffset: entry.fileOffset, transform: entry.weightTransform))
+            }
             if let scales = entry.sourceScales {
                 copies.append(RangeCopy(shardID: scales.shardPath,
                                         sourceOffset: scales.absoluteOffset,

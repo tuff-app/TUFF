@@ -127,7 +127,7 @@ import Foundation
     /// dense attention, which is what the manifest's absent fields mean.
     @Test func onlyQwen4ExpCarriesTheNewMechanisms() {
         for (variant, config) in ArchConfig.registeredArchitectures
-        where variant != .qwen38FlashNext {
+        where config.family != .qwen4Exp {
             #expect(config.hyperConnection == .none, "\(variant)")
             #expect(config.ngramEmbedding == .none, "\(variant)")
             #expect(config.attentionIndexer == .none, "\(variant)")

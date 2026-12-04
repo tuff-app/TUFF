@@ -5,6 +5,7 @@ public enum SharedExpertError: Error, CustomStringConvertible {
     case unsupportedWeightBits(Int)
     case dimensionMismatch(String)
     case scratchTooSmall(String)
+    case encoderUnavailable
 
     public var description: String {
         switch self {
@@ -14,6 +15,8 @@ public enum SharedExpertError: Error, CustomStringConvertible {
             return "SharedExpert dimension mismatch: \(detail)"
         case .scratchTooSmall(let detail):
             return "SharedExpert scratch too small: \(detail)"
+        case .encoderUnavailable:
+            return "SharedExpert could not create a Metal encoder"
         }
     }
 }
@@ -103,6 +106,76 @@ public final class SharedExpertInt4 {
                     m: down.rows, n: down.cols,
                     outputGate: outputGate, outputGateOffset: outputGateOffset)
     }
+
+    /// `rowCount` tokens (2...8) through one weight read per projection, for
+    /// speculative verification. Row `r` reads `x` at `r * xStride` and writes
+    /// `y` at `r * yStride`; the scratch buffers hold `[rowCount, intermediate]`.
+    /// Each row's result equals `encode` for that row alone. Returns false,
+    /// encoding nothing, when the rows or scratch do not fit; throws when
+    /// Metal fails partway.
+    func encodeRows(commandBuffer cb: MTLCommandBuffer,
+                    x: MTLBuffer, xOffset: Int, xStride: Int,
+                    gate: SharedExpertProjection,
+                    up: SharedExpertProjection,
+                    down: SharedExpertProjection,
+                    y: MTLBuffer, yOffset: Int, yStride: Int,
+                    scratchGate: MTLBuffer, scratchGateOffset: Int,
+                    scratchUp: MTLBuffer, scratchUpOffset: Int,
+                    scratchAct: MTLBuffer, scratchActOffset: Int,
+                    rowCount: Int) throws -> Bool {
+        guard (2...DequantInt4GEMV.maximumSharedRows).contains(rowCount),
+              gate.rows == up.rows, gate.cols == up.cols,
+              down.rows == gate.cols, down.cols == gate.rows else { return false }
+        let intermediate = Int(gate.rows)
+        let half = MemoryLayout<Float16>.stride
+        let scratchBytes = rowCount * intermediate * half
+        guard scratchGateOffset + scratchBytes <= scratchGate.length,
+              scratchUpOffset + scratchBytes <= scratchUp.length,
+              scratchActOffset + scratchBytes <= scratchAct.length,
+              xOffset + ((rowCount - 1) * xStride + Int(gate.cols)) * half <= x.length,
+              yOffset + ((rowCount - 1) * yStride + Int(down.rows)) * half <= y.length
+        else { return false }
+        // Every step must be encodable before any is encoded: returning false
+        // after a partial encode would leave the caller's fallback reading a
+        // half-written result.
+        guard [gate, up, down].allSatisfy({
+                  int4.canEncodeRows(n: $0.cols, weightsOffset: $0.weightsOffset, rowCount: rowCount)
+              }) else { return false }
+        func project(_ p: SharedExpertProjection, x: MTLBuffer, xOffset: Int, xStride: Int,
+                     y: MTLBuffer, yOffset: Int, yStride: Int) -> Bool {
+            int4.encodeRows(commandBuffer: cb,
+                            weights: p.weights, weightsOffset: p.weightsOffset,
+                            scales: p.scales, scalesOffset: p.scalesOffset,
+                            biases: p.biases, biasesOffset: p.biasesOffset,
+                            x: x, xOffset: xOffset, xStride: xStride,
+                            y: y, yOffset: yOffset, yStride: yStride,
+                            m: p.rows, n: p.cols, rowCount: rowCount)
+        }
+        // After the checks above, a failure here means Metal could not make
+        // an encoder, and part of the block may already be encoded.
+        guard project(gate, x: x, xOffset: xOffset, xStride: xStride,
+                      y: scratchGate, yOffset: scratchGateOffset, yStride: intermediate),
+              project(up, x: x, xOffset: xOffset, xStride: xStride,
+                      y: scratchUp, yOffset: scratchUpOffset, yStride: intermediate),
+              let encoder = cb.makeComputeCommandEncoder() else {
+            throw SharedExpertError.encoderUnavailable
+        }
+        encoder.setComputePipelineState(geluMulPSO)
+        encoder.setBuffer(scratchGate, offset: scratchGateOffset, index: 0)
+        encoder.setBuffer(scratchUp, offset: scratchUpOffset, index: 1)
+        encoder.setBuffer(scratchAct, offset: scratchActOffset, index: 2)
+        var count = UInt32(rowCount * intermediate)
+        encoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 3)
+        let width = min(geluMulPSO.maxTotalThreadsPerThreadgroup, 256)
+        encoder.dispatchThreads(MTLSize(width: rowCount * intermediate, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+        encoder.endEncoding()
+        guard project(down, x: scratchAct, xOffset: scratchActOffset, xStride: intermediate,
+                      y: y, yOffset: yOffset, yStride: yStride) else {
+            throw SharedExpertError.encoderUnavailable
+        }
+        return true
+    }
 }
 
 public final class SharedExpertRuntime {
@@ -129,6 +202,27 @@ public final class SharedExpertRuntime {
             context: context, siluActivation: siluActivation, wide: wideInt8))
         default: throw SharedExpertError.unsupportedWeightBits(weightBits)
         }
+    }
+
+    /// Shared weight reads for a verification block; INT4 only. See
+    /// `SharedExpertInt4.encodeRows`.
+    func encodeRows(commandBuffer: MTLCommandBuffer,
+                    x: MTLBuffer, xOffset: Int, xStride: Int,
+                    gate: SharedExpertProjection, up: SharedExpertProjection,
+                    down: SharedExpertProjection,
+                    y: MTLBuffer, yOffset: Int, yStride: Int,
+                    scratchGate: MTLBuffer, scratchGateOffset: Int,
+                    scratchUp: MTLBuffer, scratchUpOffset: Int,
+                    scratchAct: MTLBuffer, scratchActOffset: Int,
+                    rowCount: Int) throws -> Bool {
+        guard case .int4(let runtime) = implementation else { return false }
+        return try runtime.encodeRows(commandBuffer: commandBuffer, x: x, xOffset: xOffset,
+                                  xStride: xStride, gate: gate, up: up, down: down,
+                                  y: y, yOffset: yOffset, yStride: yStride,
+                                  scratchGate: scratchGate, scratchGateOffset: scratchGateOffset,
+                                  scratchUp: scratchUp, scratchUpOffset: scratchUpOffset,
+                                  scratchAct: scratchAct, scratchActOffset: scratchActOffset,
+                                  rowCount: rowCount)
     }
 
     public func encode(commandBuffer: MTLCommandBuffer,

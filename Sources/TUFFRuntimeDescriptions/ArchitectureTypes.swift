@@ -56,6 +56,7 @@ public enum ModelVariant: String, Sendable, Equatable {
     case gptOss_120B = "gpt-oss-120b"
     case minimaxM27 = "minimax-m2.7"
     case qwen38FlashNext = "qwen3.8-flash-next"
+    case qwen4_35B_A3B = "qwen4-35b-a3b"
     case ornith15_9B = "ornith-1.5-9b"
     case ornith15_35B_A3B = "ornith-1.5-35b-a3b"
     case ornith15_122B = "ornith-1.5-122b"
@@ -201,10 +202,17 @@ public struct NgramEmbeddingConfig: Sendable, Equatable {
     /// hash never reaches across it, so n-grams from one turn cannot mix with
     /// the previous one's.
     public let eosTokenID: Int32
+    /// Whether the installed model stores the hash constants (multipliers,
+    /// head offsets and head vocabulary sizes) as tensors. The MLX
+    /// conversion of Qwen4 35B-A3B drops them, so the engine derives them
+    /// with `derivedHashConstants(unigramVocabSize:)`, which reproduces the
+    /// values Flash Next stores exactly.
+    public let storesHashConstants: Bool
 
     public init(layer: Int, ngramSize: Int, heads: Int, headsPerNgram: Int,
                 vocabSizeBase: Int, shardCount: Int, embedDim: Int,
-                convKernelSize: Int, eosTokenID: Int32) {
+                convKernelSize: Int, eosTokenID: Int32,
+                storesHashConstants: Bool = true) {
         self.layer = layer
         self.ngramSize = ngramSize
         self.heads = heads
@@ -214,6 +222,58 @@ public struct NgramEmbeddingConfig: Sendable, Equatable {
         self.embedDim = embedDim
         self.convKernelSize = convKernelSize
         self.eosTokenID = eosTokenID
+        self.storesHashConstants = storesHashConstants
+    }
+
+    /// The hash constants as the reference builds them: SplitMix64
+    /// multipliers from seed 1234, and one prime vocabulary per head, the
+    /// consecutive primes at or above `vocabSizeBase`. TUFF models carry a
+    /// single n-gram module, so its PLE index is 0.
+    public func derivedHashConstants(unigramVocabSize: Int,
+                                     seed: UInt64 = 1234,
+                                     pleLayerIndex: UInt64 = 0)
+        -> (multipliers: [Int64], headOffsets: [Int64], headVocabSizes: [Int64])
+    {
+        func splitMix(_ input: UInt64) -> UInt64 {
+            var value = input &+ 0x9E37_79B9_7F4A_7C15
+            value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
+            return value ^ (value >> 31)
+        }
+        func isPrime(_ value: Int) -> Bool {
+            if value < 2 { return false }
+            if value % 2 == 0 { return value == 2 }
+            var divisor = 3
+            while divisor * divisor <= value {
+                if value % divisor == 0 { return false }
+                divisor += 2
+            }
+            return true
+        }
+        let multiplierMax = UInt64(Int64.max) / UInt64(max(unigramVocabSize, 1))
+        let halfBound = max(1, multiplierMax / 2)
+        let baseSeed = seed &+ 10_007 &* pleLayerIndex
+        let multipliers = (0..<ngramSize).map { index -> Int64 in
+            let value = baseSeed &+ 0x9E37_79B9_7F4A_7C15 &* UInt64(index + 1)
+            return Int64(2 * (splitMix(value) % halfBound) + 1)
+        }
+        var sizes: [Int64] = []
+        var offsets: [Int64] = []
+        var prime = vocabSizeBase - 1
+        var total: Int64 = 0
+        // Heads of earlier PLE modules come first in the prime sequence.
+        for _ in 0..<(Int(pleLayerIndex) * heads) {
+            prime += 1
+            while !isPrime(prime) { prime += 1 }
+        }
+        for _ in 0..<heads {
+            prime += 1
+            while !isPrime(prime) { prime += 1 }
+            offsets.append(total)
+            sizes.append(Int64(prime))
+            total += Int64(prime)
+        }
+        return (multipliers, offsets, sizes)
     }
 
     public static let none = NgramEmbeddingConfig(
@@ -867,6 +927,69 @@ public struct ArchConfig: Sendable, Equatable {
             numKVHeads: 1),
         int4GroupSize: 32)
 
+    /// Qwen4 35B-A3B, the released `qwen4_moe` architecture, from the pinned
+    /// MLX 4-bit checkpoint. The same blocks as Qwen3.8 Flash Next (Qwen's
+    /// own Transformers code is that model's code with new defaults) at Qwen
+    /// 3.6 35B-A3B's widths: 40 layers, hidden 2,048, 256 experts with 8
+    /// active, and a 10M-row-per-head n-gram table. The MLX conversion keeps
+    /// one table per n-gram head, so the table arrives as 16 shards, and it
+    /// groups every 4-bit tensor, the n-gram rows included, at 64.
+    public static let qwen4_35B_A3B = ArchConfig(
+        hiddenSize: 2_048,
+        intermediateSize: 512,
+        moeIntermediateSize: 512,
+        numHeads: 16,
+        numKVHeads: 2,
+        numFullKVHeads: 2,
+        headDim: 256,
+        fullHeadDim: 256,
+        vocabSize: 248_320,
+        slidingWindow: 0,
+        finalLogitSoftcap: 0.0,
+        ropeTheta: 10_000_000.0,
+        fullRopeTheta: 10_000_000.0,
+        partialRotaryFactor: 0.25,
+        numLayers: 40,
+        numExperts: 256,
+        topKExperts: 8,
+        tieWordEmbeddings: false,
+        attentionKEqV: false,
+        fullAttentionLayerMask: Self.qwen4ExpLayerMask(count: 40, interval: 4),
+        hiddenActivation: "silu",
+        family: .qwen4Exp,
+        variant: .qwen4_35B_A3B,
+        attnOutputGate: true,
+        attentionScale: 0.0625,   // 256^-0.5
+        embeddingScaledBySqrtHidden: false,
+        routerScaled: false,
+        ffnSandwichNorms: false,
+        sharedExpertGated: true,
+        ropeNeoxSubdim: true,
+        linearAttention: LinearAttentionConfig(
+            numKHeads: 16, numVHeads: 32,
+            keyHeadDim: 128, valueHeadDim: 128,
+            convKernelSize: 4,
+            outputGate: .sigmoid),
+        hyperConnection: HyperConnectionConfig(streamCount: 4, lowRank: 256),
+        ngramEmbedding: NgramEmbeddingConfig(
+            layer: 1,
+            ngramSize: 3,
+            heads: 16,
+            headsPerNgram: 8,
+            vocabSizeBase: 10_000_000,
+            shardCount: 16,
+            embedDim: 2_048,
+            convKernelSize: 4,
+            eosTokenID: 248_044,
+            storesHashConstants: false),
+        attentionIndexer: AttentionIndexerConfig(
+            budget: 2_048,
+            compressRatio: 4,
+            headDim: 128,
+            numHeads: 4,
+            numKVHeads: 1),
+        int4GroupSize: 64)
+
     /// Linear-attention layers with full attention every `interval`-th layer,
     /// counting from the end of the first group.
     private static func qwen4ExpLayerMask(count: Int, interval: Int) -> [UInt8] {
@@ -1035,6 +1158,7 @@ public struct ArchConfig: Sendable, Equatable {
         .gptOss_120B: .gptOss_120B,
         .minimaxM27: .minimaxM27,
         .qwen38FlashNext: .qwen38FlashNext,
+        .qwen4_35B_A3B: .qwen4_35B_A3B,
         .inkling2Mini: .inkling2Mini,
     ]
 #if TUFF_ENGINE_GEMMA

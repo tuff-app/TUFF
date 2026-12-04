@@ -171,6 +171,18 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         }
     }
 
+    public var automaticSpeculationCanPay: Bool {
+        switch backend {
+        #if !TUFF_ENGINE_GPT_OSS
+        case .affine(let runner): return runner.automaticSpeculationCanPay
+        #endif
+        #if !TUFF_ENGINE_AFFINE_ONLY
+        case .gptOss: return false
+        #endif
+        case .inkling: return false
+        }
+    }
+
     public func verifySpeculativeBlock(tokens: [Int32],
                                        startPosition: Int,
                                        into logits: MTLBuffer) async throws
@@ -191,10 +203,10 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         }
     }
 
-    public func commitSpeculativePrefix(_ count: Int) throws {
+    public func commitSpeculativePrefix(_ count: Int) async throws {
         switch backend {
         #if !TUFF_ENGINE_GPT_OSS
-        case .affine(let runner): try runner.commitSpeculativePrefix(count)
+        case .affine(let runner): try await runner.commitSpeculativePrefix(count)
         #endif
         #if !TUFF_ENGINE_AFFINE_ONLY
         case .gptOss(let runner): try runner.commitSpeculativePrefix(count)

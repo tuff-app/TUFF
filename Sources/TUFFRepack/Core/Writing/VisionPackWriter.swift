@@ -44,7 +44,7 @@ public enum VisionPackWriter {
         let visionFamily: GTurboVisionFamilyV1
         switch source {
         case .qwen36: visionFamily = .qwen36
-        case .qwen38FlashNext: visionFamily = .qwen4Exp
+        case .qwen38FlashNext, .qwen4_35B_A3B: visionFamily = .qwen4Exp
         case .qwen38_27B, .ornith15_397B: visionFamily = .qwen36
         default: visionFamily = .gemma4
         }
@@ -73,8 +73,13 @@ public enum VisionPackWriter {
         }
         let textManifestSHA = Sha256Stream.hash(data: textManifestData)
 
-        let processorSource = (options.inputDirectory as NSString)
+        // mlx-lm conversions ship only `preprocessor_config.json`.
+        var processorSource = (options.inputDirectory as NSString)
             .appendingPathComponent(GTurboVisionFormatV1.processorFile)
+        if !FileManager.default.fileExists(atPath: processorSource) {
+            processorSource = (options.inputDirectory as NSString)
+                .appendingPathComponent("preprocessor_config.json")
+        }
         let processorData = try Posix.readBoundedData(
             processorSource,
             maximumBytes: GTurboVisionFormatV1.metadataMaxBytes,
@@ -130,7 +135,7 @@ public enum VisionPackWriter {
             mappings.removeAll()
             for entry in plan.entries where entry.reordersChannelsLast {
                 try VisionTensorReorder.channelsLastInPlace(
-                    path: weightsPath, offset: entry.fileOffset, sourceShape: entry.source.shape)
+                    path: weightsPath, offset: entry.fileOffset, sourceShape: entry.channelsFirstShape)
             }
 
             let processorPath = (partial as NSString)
@@ -169,8 +174,8 @@ public enum VisionPackWriter {
                 processorConfigSha256: processorSHA,
                 compatibleTextSourceSnapshotHash: textSnapshot,
                 compatibleTextManifestSha256: textManifestSHA,
-                textHiddenSize: visionFamily == .qwen36 && textManifest.arch.hiddenSize != 2_048
-                    ? textManifest.arch.hiddenSize : nil,
+                textHiddenSize: GTurboVisionManifestV1.declaredTextHiddenSize(
+                    family: visionFamily, textHiddenSize: textManifest.arch.hiddenSize),
                 files: files,
                 tensors: tensors)
             let manifestData = try GTurboVisionManifestCodec.encode(manifest)

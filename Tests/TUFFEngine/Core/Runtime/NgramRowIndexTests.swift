@@ -118,3 +118,39 @@ import Foundation
         }
     }
 }
+
+/// Qwen 4 35B-A3B's MLX conversion drops the hash constants, so the engine
+/// derives them. The derivation is checked against the constants Flash Next
+/// stores, which the reference computed with the same algorithm.
+@Suite struct NgramDerivedConstantsTests {
+    private struct Stored: Decodable {
+        let multipliers: [Int64]
+        let headOffsets: [Int64]
+        let headVocabSizes: [Int64]
+    }
+
+    @Test func derivationReproducesFlashNextStoredConstants() throws {
+        guard let url = Bundle.module.url(forResource: "ngram-rows", withExtension: "json",
+                                          subdirectory: "qwen4exp") else {
+            Issue.record("n-gram row fixture is missing from the bundle")
+            return
+        }
+        let stored = try JSONDecoder().decode(Stored.self, from: Data(contentsOf: url))
+        let config = ArchConfig.qwen38FlashNext
+        let derived = config.ngramEmbedding.derivedHashConstants(unigramVocabSize: config.vocabSize)
+        #expect(derived.multipliers == stored.multipliers)
+        #expect(derived.headOffsets == stored.headOffsets)
+        #expect(derived.headVocabSizes == stored.headVocabSizes)
+    }
+
+    @Test func qwen4DerivesItsPrimeTableSizes() {
+        let config = ArchConfig.qwen4_35B_A3B
+        #expect(!config.ngramEmbedding.storesHashConstants)
+        let derived = config.ngramEmbedding.derivedHashConstants(unigramVocabSize: config.vocabSize)
+        #expect(derived.headVocabSizes == [
+            10_000_019, 10_000_079, 10_000_103, 10_000_121, 10_000_139, 10_000_141,
+            10_000_169, 10_000_189, 10_000_223, 10_000_229, 10_000_247, 10_000_253,
+            10_000_261, 10_000_271, 10_000_303, 10_000_339])
+        #expect(derived.multipliers == [23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071])
+    }
+}

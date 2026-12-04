@@ -732,11 +732,14 @@ public enum ModelRuntimeSchemaValidator {
                 try requireBF16Shaped("\(ple).conv1d.weight",
                                       [UInt32(stacked),
                                        UInt32(ngram.convKernelSize), 1])
-                // The hash constants are stored, not derived.
-                let embedding = "\(ple).ple_embedding"
-                try requireInt64("\(embedding).layer_multipliers", ngram.ngramSize)
-                try requireInt64("\(embedding).ngram_heads_offsets", ngram.heads)
-                try requireInt64("\(embedding).ngram_heads_vocab_sizes", ngram.heads)
+                // The hash constants are stored, unless the architecture
+                // derives them (see `storesHashConstants`).
+                if ngram.storesHashConstants {
+                    let embedding = "\(ple).ple_embedding"
+                    try requireInt64("\(embedding).layer_multipliers", ngram.ngramSize)
+                    try requireInt64("\(embedding).ngram_heads_offsets", ngram.heads)
+                    try requireInt64("\(embedding).ngram_heads_vocab_sizes", ngram.heads)
+                }
             }
 
             if config.feedForwardKind == .dense {

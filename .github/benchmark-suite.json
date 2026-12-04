@@ -24,6 +24,7 @@
     "ternary-bonsai-2-2b": {"name": "Ternary Bonsai 2 2B", "max_decode_tokens_per_second": 150},
     "ternary-bonsai-2.5-27b": {"name": "Ternary Bonsai 2.5 27B", "max_decode_tokens_per_second": 30},
     "ternary-bonsai-2-27b": {"name": "Ternary Bonsai 2 27B", "max_decode_tokens_per_second": 30},
-    "inkling-2-mini": {"name": "Inkling 2 Mini Q4", "max_decode_tokens_per_second": 60}
+    "inkling-2-mini": {"name": "Inkling 2 Mini Q4", "max_decode_tokens_per_second": 60},
+    "qwen4-35b-a3b": {"name": "Qwen 4 35B-A3B Q4", "max_decode_tokens_per_second": 250}
   }
 }
