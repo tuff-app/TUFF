@@ -100,6 +100,123 @@ func servingTestRoot(_ name: String) throws -> URL {
         #expect(mode == 0o755)
     }
 
+    // Issue #69: the whole TUFF folder moved to an external drive, with a
+    // symlink left in Application Support.
+    @Test func aTUFFFolderMovedBehindASymlinkIsFollowed() throws {
+        let root = try servingTestRoot("moved")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        let drive = root.appendingPathComponent("drive/TUFF", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: drive, withIntermediateDirectories: true)
+        let unmoved = try ServingHostProfile(applicationSupportURL: support, bundleIdentifier: "test.moved")
+        try FileManager.default.createSymbolicLink(at: support.appendingPathComponent("TUFF"),
+                                                   withDestinationURL: drive)
+        let profile = try ServingHostProfile(applicationSupportURL: support, bundleIdentifier: "test.moved")
+        let token = try profile.token()
+        #expect(profile.profileIdentity == unmoved.profileIdentity)
+        #expect(!profile.serverDirectoryURL.path.contains("/support/"))
+        #expect(profile.serverDirectoryURL.resolvingSymlinksInPath().path
+                == drive.resolvingSymlinksInPath().appendingPathComponent("Server").path)
+        let mode = try FileManager.default.attributesOfItem(
+            atPath: drive.appendingPathComponent("Server").path)[.posixPermissions] as? Int
+        #expect(mode == 0o700)
+        #expect(try profile.token() == token)
+    }
+
+    // A folder above the link's target that others can change could be used to
+    // swap the path after the checks, so it is refused unless sticky.
+    @Test func aTUFFLinkThroughAFolderOthersCanChangeIsRefused() throws {
+        let root = try servingTestRoot("shared")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        let shared = root.appendingPathComponent("shared", isDirectory: true)
+        let drive = shared.appendingPathComponent("TUFF", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: drive, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: support.appendingPathComponent("TUFF"),
+                                                   withDestinationURL: drive)
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: shared.path)
+        let profile = try ServingHostProfile(applicationSupportURL: support, bundleIdentifier: "test.shared")
+        let sharedPath = try #require(realpath(shared.path, nil))
+        defer { free(sharedPath) }
+        #expect(throws: ServingHostProfileError.untrustedFolder(String(cString: sharedPath))) {
+            try profile.prepare()
+        }
+        #expect(!FileManager.default.fileExists(atPath: drive.appendingPathComponent("Server").path))
+        // Sticky, as on /tmp: others cannot rename what they don't own.
+        try FileManager.default.setAttributes([.posixPermissions: 0o1777], ofItemAtPath: shared.path)
+        _ = try profile.token()
+    }
+
+    // Others who can write to the TUFF folder itself could rename Server and
+    // put a symlink in its place.
+    @Test func aLinkedTUFFFolderOthersCanWriteToIsRefusedBeforeAnythingIsCreated() throws {
+        let root = try servingTestRoot("writable")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        let drive = root.appendingPathComponent("drive/TUFF", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: drive, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: support.appendingPathComponent("TUFF"),
+                                                   withDestinationURL: drive)
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: drive.path)
+        let profile = try ServingHostProfile(applicationSupportURL: support, bundleIdentifier: "test.writable")
+        let drivePath = try #require(realpath(drive.path, nil))
+        defer { free(drivePath) }
+        #expect(throws: ServingHostProfileError.untrustedFolder(String(cString: drivePath))) {
+            try profile.prepare()
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: drive.path).isEmpty)
+    }
+
+    // An access control list can hand out what the mode bits withhold.
+    @Test func aLinkedTUFFFolderWithGrantingACLsIsRefused() throws {
+        let root = try servingTestRoot("acl")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        let parent = root.appendingPathComponent("drive", isDirectory: true)
+        let drive = parent.appendingPathComponent("TUFF", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: drive, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: support.appendingPathComponent("TUFF"),
+                                                   withDestinationURL: drive)
+        func chmod(_ arguments: String...) throws {
+            let process = try Process.run(URL(fileURLWithPath: "/bin/chmod"), arguments: arguments)
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+        }
+        func real(_ url: URL) throws -> String {
+            let path = try #require(realpath(url.path, nil))
+            defer { free(path) }
+            return String(cString: path)
+        }
+        let profile = try ServingHostProfile(applicationSupportURL: support, bundleIdentifier: "test.acl")
+        // A deny entry above it, like the one on home folders, is fine.
+        try chmod("+a", "everyone deny delete", parent.path)
+        try chmod("+a", "everyone allow read,file_inherit", drive.path)
+        #expect(throws: ServingHostProfileError.untrustedFolder(try real(drive))) { try profile.prepare() }
+        try chmod("-N", drive.path)
+        try chmod("+a", "everyone allow add_subdirectory,delete_child", parent.path)
+        #expect(throws: ServingHostProfileError.untrustedFolder(try real(parent))) { try profile.prepare() }
+        try chmod("-N", parent.path)
+        try chmod("+a", "everyone deny delete", parent.path)
+        _ = try profile.token()
+    }
+
+    @Test func aTUFFLinkToAMissingDriveSaysSoAndCreatesNothing() throws {
+        let root = try servingTestRoot("unplugged")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        let drive = root.appendingPathComponent("drive/TUFF", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: support.appendingPathComponent("TUFF"),
+                                                   withDestinationURL: drive)
+        let profile = try ServingHostProfile(applicationSupportURL: support, bundleIdentifier: "test.unplugged")
+        #expect(throws: ServingHostProfileError.linkedFolderUnavailable(drive.path)) { try profile.prepare() }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("drive").path))
+    }
+
     @Test func privateSocketTokenIsSeparateFromHTTPControlToken() throws {
         let root = try servingTestRoot("tokens")
         defer { try? FileManager.default.removeItem(at: root) }

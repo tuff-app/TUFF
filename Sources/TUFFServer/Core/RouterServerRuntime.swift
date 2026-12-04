@@ -71,6 +71,9 @@ public enum RouterServerRuntime {
         let profile: ServingHostProfile
         do {
             profile = try ServingHostProfile.forCurrentProcess()
+            // Before anything else writes under TUFF/Server, so a folder moved to a
+            // drive that is not connected is reported as that.
+            try profile.prepare()
         } catch {
             write("error: could not open the serving host profile: \(error)")
             return 1

@@ -27,6 +27,21 @@ second bundle identifier pointed at the same root fails closed
 production host or process. Local builds may set
 `TUFF_SERVING_HELPER_EXECUTABLE` (with `TUFF_LOCAL_BUILD=1`) to launch a
 decode helper directly.
+`Application Support/TUFF` may be a symlink this user owns, for example to a
+larger external drive. The link is followed and the folder it names gets the
+same checks as an ordinary one: a directory this user owns, with a real
+`TUFF/Server` (a symlinked `Server` is still refused). That folder and every
+folder above it must belong to root or this user and be writable by no one
+else unless sticky (`untrustedFolder`), the rule SSH's StrictModes uses.
+Access control lists count too: the folder and `Server` may carry no allow
+entry, and the folders above it no allow entry that lets anyone change their
+contents (deny entries are fine). The folder is checked before `Server` is
+created in it. The profile identity stays bound to the Application Support
+path, so moving the folder keeps it. A
+link to a drive that is not connected fails with `linkedFolderUnavailable`, and
+a volume that ignores ownership (exFAT, or "Ignore ownership on this volume")
+fails with `volumeIgnoresOwnership`, because owner and mode checks mean nothing
+there.
 The private socket uses `serving-host-token`, separate from the HTTP
 `control-token`. Each API adapter instance has its own client identity, and
 concurrent operations on an adapter share its in-flight connection attempt.
