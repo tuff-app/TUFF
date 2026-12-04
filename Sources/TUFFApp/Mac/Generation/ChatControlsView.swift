@@ -28,18 +28,10 @@ struct ChatControlsView: View {
     private var modelMenu: some View {
         Menu {
             ForEach(model.availableAppleModels) { kind in
-                Button(kind.name) { model.selectAppleModel(kind) }
+                modelItem(kind.name, id: kind.rawValue) { model.selectAppleModel(kind) }
             }
             ForEach(model.installedInstalls) { install in
-                Button {
-                    model.selectModel(install)
-                } label: {
-                    if install.id == model.selectedModelID {
-                        Label(install.descriptor.shortName, systemImage: "checkmark")
-                    } else {
-                        Text(install.descriptor.shortName)
-                    }
-                }
+                modelItem(install.descriptor.shortName, id: install.id) { model.selectModel(install) }
             }
             // Providers the user added, each under a heading that says the
             // model does not run in TUFF.
@@ -48,15 +40,7 @@ struct ChatControlsView: View {
                     Section("\(provider.name) (\(provider.isOnThisMac ? "another app on this Mac" : "remote"))") {
                         ForEach(provider.models, id: \.self) { name in
                             let id = provider.modelID(name)
-                            Button {
-                                model.selectRemoteModel(id)
-                            } label: {
-                                if id.rawValue == model.selectedModelID {
-                                    Label(name, systemImage: "checkmark")
-                                } else {
-                                    Text(name)
-                                }
-                            }
+                            modelItem(name, id: id.rawValue) { model.selectRemoteModel(id) }
                         }
                     }
                 }
@@ -71,6 +55,15 @@ struct ChatControlsView: View {
         .help("Model: \(model.selectedModelName)")
         .accessibilityLabel("Chat model")
         .accessibilityValue(model.selectedModelName)
+    }
+
+    /// One menu row. A toggle is what macOS draws with a checkmark (menus
+    /// leave out a label's icon). Choosing the checked row does nothing:
+    /// for an Apple model, selecting it again would restart the chat session.
+    private func modelItem(_ title: String, id: String, select: @escaping () -> Void) -> some View {
+        Toggle(title, isOn: Binding(
+            get: { model.selectedModelID == id },
+            set: { _ in if model.selectedModelID != id { select() } }))
     }
 
     /// Remote models: send nothing (the model's own default) or ask for a
