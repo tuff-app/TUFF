@@ -16,7 +16,7 @@
   <a href="https://github.com/tuff-app/TUFF/discussions">Discussions</a>
 </p>
 
-![TUFF chatting with Ternary Bonsai 2 2B](docs/assets/tuff-chat.png)
+![TUFF 12 chatting with Qwen 4 35B-A3B](docs/assets/tuff-chat.png)
 
 TUFF runs language models on Apple Silicon Macs. The app is SwiftUI and the
 engine is my own, written in Swift and Metal. It's open source, and nothing you
