@@ -105,8 +105,9 @@ public enum DownloadETAFormatter {
         if seconds < 60 {
             return "Less than a minute remaining"
         }
-        if seconds < 60 * 60 {
-            return "About \(Int((seconds / 60).rounded())) min remaining"
+        let minutes = (seconds / 60).rounded()
+        if minutes < 60 {
+            return "About \(Int(minutes)) min remaining"
         }
         let hours = Int((seconds / 3600).rounded())
         return "About \(hours) hr remaining"

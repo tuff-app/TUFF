@@ -139,12 +139,15 @@ struct ToolActivityView: View {
             .animation(TUFFMotion.standard, value: headline)
             .animation(TUFFMotion.standard, value: isRunning)
             .animation(TUFFMotion.standard, value: sources.count)
+            // On the label, not the group, so the calls, results and sources
+            // inside keep their own text (see ThinkingDisclosure).
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Tool activity")
+            .accessibilityValue(headline)
+            .accessibilityHint("Shows tool calls, results, and any sources")
         }
         .padding(10)
         .tuffPanel()
-        .accessibilityLabel("Tool activity")
-        .accessibilityValue(headline)
-        .accessibilityHint("Shows tool calls, results, and any sources")
     }
 
     /// The newest running call, or a summary of what ran.

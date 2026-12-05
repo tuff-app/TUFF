@@ -338,10 +338,14 @@ struct ThinkingDisclosure: View {
                 .foregroundStyle(.secondary)
                 .contentTransition(.opacity)
                 .animation(TUFFMotion.standard, value: isRunning)
+                // On the label, not the group: a label on the whole group also
+                // lands on the selectable reasoning text, which replaced what
+                // VoiceOver read with "Model thinking" and crashed TUFF when
+                // a client asked that text for its description.
+                .accessibilityLabel("Model thinking")
+                .accessibilityHint("Shows or hides the reasoning for this message")
         }
         .padding(10)
         .tuffPanel()
-        .accessibilityLabel("Model thinking")
-        .accessibilityHint("Shows or hides the reasoning for this message")
     }
 }

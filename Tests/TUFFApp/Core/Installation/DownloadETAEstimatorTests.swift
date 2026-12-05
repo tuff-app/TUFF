@@ -118,4 +118,10 @@ struct DownloadETAEstimatorTests {
         #expect(DownloadETAFormatter.remainingString(390) == "About 7 min remaining")
         #expect(DownloadETAFormatter.remainingString(410) == "About 7 min remaining")
     }
+
+    @Test func formatterSpellsSixtyMinutesAsOneHour() {
+        #expect(DownloadETAFormatter.remainingString(3569) == "About 59 min remaining")
+        #expect(DownloadETAFormatter.remainingString(3570) == "About 1 hr remaining")
+        #expect(DownloadETAFormatter.remainingString(3599) == "About 1 hr remaining")
+    }
 }
