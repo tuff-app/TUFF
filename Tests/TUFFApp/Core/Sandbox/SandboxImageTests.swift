@@ -79,7 +79,7 @@ private final class ProgressLog: @unchecked Sendable {
 
     @Test func theReleasePinIsThePublishedImage() {
         #expect(!SandboxImagePin.release.isPlaceholder)
-        #expect(SandboxImagePin.release.digest == "sha256:34e950fac80834e569c3781b233b3f0ea21e2cd0be646fcdd04225db48b99528")
+        #expect(SandboxImagePin.release.digest == "sha256:9487cccfbefe2c7e30878fce9fbb00f2c82e318bc92100fb98083e85e1ce45c9")
         #expect(SandboxImagePin.release.source == .registry)
         #expect(SandboxImagePin.release.reference == "ghcr.io/tuff-app/tuff-sandbox")
     }
