@@ -27,8 +27,10 @@ public final class SharedExpertInt4 {
 
     public init(context: MetalContext,
                 siluActivation: Bool = false,
-                groupSize: Int = Quantization.groupSize) throws {
-        self.int4 = try DequantInt4GEMV(context: context, groupSize: groupSize)
+                groupSize: Int = Quantization.groupSize,
+                additionalShapes: [(m: Int, n: Int)] = []) throws {
+        self.int4 = try DequantInt4GEMV(context: context, additionalShapes: additionalShapes,
+                                        groupSize: groupSize)
         self.geluMulPSO = try context.pipeline(
             siluActivation ? "silu_mul_fp16" : "gelu_mul_fp16")
     }
@@ -70,20 +72,32 @@ public final class SharedExpertInt4 {
             throw SharedExpertError.scratchTooSmall("output range exceeds y buffer")
         }
 
-        int4.encode(commandBuffer: cb,
-                    weights: gate.weights, weightsOffset: gate.weightsOffset,
-                    scales: gate.scales, scalesOffset: gate.scalesOffset,
-                    biases: gate.biases, biasesOffset: gate.biasesOffset,
-                    x: x, xOffset: xOffset,
-                    y: scratchGate, yOffset: scratchGateOffset,
-                    m: gate.rows, n: gate.cols)
-        int4.encode(commandBuffer: cb,
-                    weights: up.weights, weightsOffset: up.weightsOffset,
-                    scales: up.scales, scalesOffset: up.scalesOffset,
-                    biases: up.biases, biasesOffset: up.biasesOffset,
-                    x: x, xOffset: xOffset,
-                    y: scratchUp, yOffset: scratchUpOffset,
-                    m: up.rows, n: up.cols)
+        let paired = int4.encodePair(
+            commandBuffer: cb,
+            a: (gate.weights, gate.weightsOffset, gate.scales, gate.scalesOffset,
+                gate.biases, gate.biasesOffset),
+            b: (up.weights, up.weightsOffset, up.scales, up.scalesOffset,
+                up.biases, up.biasesOffset),
+            x: x, xOffset: xOffset,
+            yA: scratchGate, yAOffset: scratchGateOffset,
+            yB: scratchUp, yBOffset: scratchUpOffset,
+            m: gate.rows, n: gate.cols)
+        if !paired {
+            int4.encode(commandBuffer: cb,
+                        weights: gate.weights, weightsOffset: gate.weightsOffset,
+                        scales: gate.scales, scalesOffset: gate.scalesOffset,
+                        biases: gate.biases, biasesOffset: gate.biasesOffset,
+                        x: x, xOffset: xOffset,
+                        y: scratchGate, yOffset: scratchGateOffset,
+                        m: gate.rows, n: gate.cols)
+            int4.encode(commandBuffer: cb,
+                        weights: up.weights, weightsOffset: up.weightsOffset,
+                        scales: up.scales, scalesOffset: up.scalesOffset,
+                        biases: up.biases, biasesOffset: up.biasesOffset,
+                        x: x, xOffset: xOffset,
+                        y: scratchUp, yOffset: scratchUpOffset,
+                        m: up.rows, n: up.cols)
+        }
 
         guard let encoder = cb.makeComputeCommandEncoder() else { return }
         encoder.setComputePipelineState(geluMulPSO)
@@ -192,12 +206,13 @@ public final class SharedExpertRuntime {
     public init(context: MetalContext, weightBits: Int,
                 siluActivation: Bool = false,
                 groupSize: Int = Quantization.groupSize,
-                wideInt8: Bool = false) throws {
+                wideInt8: Bool = false,
+                int4Shapes: [(m: Int, n: Int)] = []) throws {
         self.weightBits = weightBits
         switch weightBits {
         case 4: self.implementation = .int4(try SharedExpertInt4(
             context: context, siluActivation: siluActivation,
-            groupSize: groupSize))
+            groupSize: groupSize, additionalShapes: int4Shapes))
         case 8: self.implementation = .int8(try SharedExpertInt8(
             context: context, siluActivation: siluActivation, wide: wideInt8))
         default: throw SharedExpertError.unsupportedWeightBits(weightBits)

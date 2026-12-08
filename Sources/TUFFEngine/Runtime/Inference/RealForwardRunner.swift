@@ -415,7 +415,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                   weightBits: isPrism ? 4 : model.sharedExpertWeightBits,
                                                   siluActivation: silu,
                                                   groupSize: int4Groups,
-                                                  wideInt8: cfg.family == .flint)
+                                                  wideInt8: cfg.family == .flint,
+                                                  int4Shapes: [
+                                                    (m: cfg.intermediateSize, n: cfg.hiddenSize),
+                                                    (m: cfg.hiddenSize, n: cfg.intermediateSize)])
         self.moe       = cfg.feedForwardKind == .mixtureOfExperts
             ? try MoE(context: context,
                       siluActivation: silu,

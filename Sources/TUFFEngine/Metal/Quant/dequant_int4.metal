@@ -316,6 +316,36 @@ kernel void dequant_int4_gemv_simd(
 }
 
 
+kernel void dequant_int4_gemv_pair_simd(
+    device const uint8_t* aW      [[buffer(0)]],
+    device const bfloat*  aScales [[buffer(1)]],
+    device const bfloat*  aBiases [[buffer(2)]],
+    device const uint8_t* bW      [[buffer(3)]],
+    device const bfloat*  bScales [[buffer(4)]],
+    device const bfloat*  bBiases [[buffer(5)]],
+    device const half*    x       [[buffer(6)]],
+    device half*          aY      [[buffer(7)]],
+    device half*          bY      [[buffer(8)]],
+    constant uint&        M       [[buffer(9)]],
+    constant uint&        N       [[buffer(10)]],
+    uint                  tg_idx  [[threadgroup_position_in_grid]],
+    uint                  sg_idx  [[simdgroup_index_in_threadgroup]],
+    uint                  lane    [[thread_index_in_simdgroup]]
+) {
+    constexpr uint rows_per_tg = 8;
+    const uint MM = int4_fc_m(M);
+    const uint NN = int4_fc_n(N);
+    const uint global_row = tg_idx * rows_per_tg + sg_idx;
+    if (global_row >= 2u * MM) { return; }
+    if (global_row < MM) {
+        dequant_int4_gemv_simd_body(aW, aScales, aBiases, x, aY, MM, NN,
+                                    1u, global_row, 0u, lane);
+    } else {
+        dequant_int4_gemv_simd_body(bW, bScales, bBiases, x, bY, MM, NN,
+                                    1u, global_row - MM, 0u, lane);
+    }
+}
+
 kernel void dequant_int4_qkv_gemv_simd(
     device const uint8_t* qW      [[buffer(0)]],
     device const bfloat*  qScales [[buffer(1)]],
