@@ -40,6 +40,7 @@ final class DequantInt4GEMV {
     private let context: MetalContext
     private let groupConstants: [MetalFunctionConstant]
     private var rowsPipelines: [Int: MTLComputePipelineState] = [:]
+    private var pairPipelines: [Shape: MTLComputePipelineState] = [:]
     private let rowsLock = NSLock()
     static let maximumSharedRows = 8
 
@@ -185,6 +186,57 @@ final class DequantInt4GEMV {
             depth: 1)
         encoder.dispatchThreadgroups(threadgroupCount,
                                      threadsPerThreadgroup: threadgroupSize)
+    }
+
+    typealias Matrix = (weights: MTLBuffer, weightsOffset: Int,
+                        scales: MTLBuffer, scalesOffset: Int,
+                        biases: MTLBuffer, biasesOffset: Int)
+
+    func encodePair(commandBuffer: MTLCommandBuffer, a: Matrix, b: Matrix,
+                    x: MTLBuffer, xOffset: Int,
+                    yA: MTLBuffer, yAOffset: Int, yB: MTLBuffer, yBOffset: Int,
+                    m: UInt32, n: UInt32) -> Bool {
+        guard n % UInt32(groupSize) == 0, a.weightsOffset % 2 == 0, b.weightsOffset % 2 == 0,
+              let pipeline = pairPipeline(Shape(m: m, n: n)),
+              let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(a.weights, offset: a.weightsOffset, index: 0)
+        encoder.setBuffer(a.scales, offset: a.scalesOffset, index: 1)
+        encoder.setBuffer(a.biases, offset: a.biasesOffset, index: 2)
+        encoder.setBuffer(b.weights, offset: b.weightsOffset, index: 3)
+        encoder.setBuffer(b.scales, offset: b.scalesOffset, index: 4)
+        encoder.setBuffer(b.biases, offset: b.biasesOffset, index: 5)
+        encoder.setBuffer(x, offset: xOffset, index: 6)
+        encoder.setBuffer(yA, offset: yAOffset, index: 7)
+        encoder.setBuffer(yB, offset: yBOffset, index: 8)
+        var values = (m, n)
+        encoder.setBytes(&values.0, length: 4, index: 9)
+        encoder.setBytes(&values.1, length: 4, index: 10)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (2 * Int(m) + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup,
+                    height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32 * Self.rowsPerThreadgroup, height: 1, depth: 1))
+        encoder.endEncoding()
+        return true
+    }
+
+    private func pairPipeline(_ shape: Shape) -> MTLComputePipelineState? {
+        let specialized = specializedPipelines[shape] != nil
+        let key = specialized ? shape : Shape(m: 0, n: 0)
+        rowsLock.lock()
+        defer { rowsLock.unlock() }
+        if let pipeline = pairPipelines[key] { return pipeline }
+        let shapeConstants: [MetalFunctionConstant] = specialized ? [
+            MetalFunctionConstant(index: 20, value: .uint32(shape.m)),
+            MetalFunctionConstant(index: 21, value: .uint32(shape.n)),
+            MetalFunctionConstant(index: 22, value: .bool(true)),
+        ] : []
+        guard let pipeline = try? context.pipeline(
+            "dequant_int4_gemv_pair_simd",
+            constants: groupConstants + shapeConstants,
+            maxTotalThreadsPerThreadgroup: 512) else { return nil }
+        pairPipelines[key] = pipeline
+        return pipeline
     }
 
     /// `rowCount` token rows through one weight read. Row `r` reads
