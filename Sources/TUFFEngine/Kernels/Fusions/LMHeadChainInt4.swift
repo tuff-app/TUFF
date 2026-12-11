@@ -32,6 +32,13 @@ final class LMHeadChainInt4 {
     /// grouped at 32; every other checkpoint's at 64.
     let groupSize: Int
 
+    /// `lm_head_greedy_int4_block_rows_shared`, one pipeline per row count,
+    /// built on first use: only speculative verification needs them.
+    private let context: MetalContext
+    private let groupConstants: [MetalFunctionConstant]
+    private var sharedBlockPipelines: [Int: MTLComputePipelineState] = [:]
+    private let sharedBlockLock = NSLock()
+
     init(context: MetalContext,
          maxD: Int = 2816,
          maxVocab: Int = 262144,
@@ -47,6 +54,8 @@ final class LMHeadChainInt4 {
                 : [MetalFunctionConstant(
                     index: Quantization.groupSizeFunctionConstantIndex,
                     value: .uint32(UInt32(groupSize)))]
+        self.context = context
+        self.groupConstants = groupConstants
         self.rms = try RMSNorm(context: context)
         self.rowGreedy = try context.pipeline("lm_head_greedy_int4_rows_chunk_raw", constants: groupConstants)
         self.specializedD = UInt32(maxD)
@@ -112,6 +121,7 @@ final class LMHeadChainInt4 {
                             biases: MTLBuffer,
                             biasesOffset: Int = 0,
                             outToken: MTLBuffer,
+                            outTokenOffset: Int = 0,
                             d: UInt32,
                             vocab: UInt32,
                             rmsEps: Float = 1e-6) {
@@ -165,7 +175,7 @@ final class LMHeadChainInt4 {
         if let encoder = commandBuffer.makeComputeCommandEncoder() {
             encoder.setComputePipelineState(rowReducer)
             encoder.setBuffer(rowSummariesBuffer, offset: 0, index: 0)
-            encoder.setBuffer(outToken, offset: 0, index: 1)
+            encoder.setBuffer(outToken, offset: outTokenOffset, index: 1)
             var rowGroupCount = UInt32(rowGroups)
             encoder.setBytes(&rowGroupCount, length: MemoryLayout<UInt32>.size, index: 2)
 
@@ -179,6 +189,31 @@ final class LMHeadChainInt4 {
     /// ordered in one command buffer and the only shared result is one token ID
     /// per row. This is the affine-target verifier's bounded N+1 prediction
     /// representation; it does not materialize block-sized vocab logits.
+    private func sharedBlockPipeline(rows: Int, specialized: Bool) -> MTLComputePipelineState? {
+        guard (2...8).contains(rows) else { return nil }
+        let key = rows * 2 + (specialized ? 1 : 0)
+        sharedBlockLock.lock()
+        defer { sharedBlockLock.unlock() }
+        if let pipeline = sharedBlockPipelines[key] { return pipeline }
+        var constants = groupConstants + [
+            MetalFunctionConstant(index: 14, value: .uint32(UInt32(rows)))]
+        if specialized {
+            constants += [
+                MetalFunctionConstant(index: 10, value: .uint32(specializedD)),
+                MetalFunctionConstant(index: 11, value: .uint32(specializedVocab)),
+                MetalFunctionConstant(index: 13, value: .bool(true)),
+            ]
+        }
+        guard let pipeline = try? context.pipeline("lm_head_greedy_int4_block_rows_shared",
+                                                   constants: constants,
+                                                   maxTotalThreadsPerThreadgroup: 256),
+              pipeline.maxTotalThreadsPerThreadgroup >= 32 * Self.rowsPerThreadgroup else {
+            return nil
+        }
+        sharedBlockPipelines[key] = pipeline
+        return pipeline
+    }
+
     func encodeGreedyDecodeRows(commandBuffer: MTLCommandBuffer,
                                 hidden: MTLBuffer,
                                 hiddenOffset: Int = 0,
@@ -219,8 +254,26 @@ final class LMHeadChainInt4 {
 
         let rowGroups = (Int(vocab) + Self.rowsPerThreadgroup - 1)
             / Self.rowsPerThreadgroup
-        if let encoder = commandBuffer.makeComputeCommandEncoder() {
-            let specialized = d == specializedD && vocab == specializedVocab
+        let specialized = d == specializedD && vocab == specializedVocab
+        if rowCount > 1, let shared = sharedBlockPipeline(rows: rowCount, specialized: specialized),
+           let encoder = commandBuffer.makeComputeCommandEncoder() {
+            // Every row's argmax summaries from one read of the head.
+            encoder.setComputePipelineState(shared)
+            encoder.setBuffer(blockXNormedBuffer, offset: 0, index: 0)
+            encoder.setBuffer(weights, offset: weightsOffset, index: 1)
+            encoder.setBuffer(scales, offset: scalesOffset, index: 2)
+            encoder.setBuffer(biases, offset: biasesOffset, index: 3)
+            encoder.setBuffer(blockRowSummariesBuffer, offset: 0, index: 4)
+            var values = (d, vocab, UInt32(rowCount))
+            encoder.setBytes(&values.0, length: MemoryLayout<UInt32>.size, index: 5)
+            encoder.setBytes(&values.1, length: MemoryLayout<UInt32>.size, index: 6)
+            encoder.setBytes(&values.2, length: MemoryLayout<UInt32>.size, index: 7)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: rowGroups, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(
+                    width: 32 * Self.rowsPerThreadgroup, height: 1, depth: 1))
+            encoder.endEncoding()
+        } else if let encoder = commandBuffer.makeComputeCommandEncoder() {
             encoder.setComputePipelineState(
                 specialized ? blockRowGreedySpecialized : blockRowGreedy)
             encoder.setBuffer(blockXNormedBuffer, offset: 0, index: 0)

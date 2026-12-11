@@ -37,9 +37,18 @@ struct ExpertLookahead {
     /// Reads for layers further ahead than the next, by layer.
     private var ahead: [Int: Pending] = [:]
 
+    /// `TUFF_EXPERT_LOOKAHEAD=staged`: RealForwardRunner's single-token
+    /// decode reads only the best predicted miss, into a staging buffer
+    /// outside the slot pool, and the next layer adopts it only if it misses
+    /// that expert. See `StagedExpertRead`. Other runners treat it as on.
+    let staged: Bool
+
     // Read once when the runner is created, never while GPU work is in flight.
+    // Unset or any other value: on. `off`: off. `staged`: staged reads.
     init(environment: [String: String] = ProcessInfo.processInfo.environment) {
-        enabled = environment["TUFF_EXPERT_LOOKAHEAD"] != "off"
+        let value = environment["TUFF_EXPERT_LOOKAHEAD"]
+        enabled = value != "off"
+        staged = value == "staged"
         depth = environment["TUFF_EXPERT_LOOKAHEAD_DEPTH"] == "1" ? 1 : 2
     }
 

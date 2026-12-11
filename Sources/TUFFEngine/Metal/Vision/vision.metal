@@ -7,41 +7,6 @@ constant constexpr uint kVisionMaxQueryTile = 16;
 constant constexpr uint kVisionKeyTile = 32;
 constant constexpr uint kVisionThreads = 128;
 
-kernel void vision_pad_heads_72_to_80(
-    device const bfloat* q [[buffer(0)]],
-    device const bfloat* k [[buffer(1)]],
-    device const bfloat* v [[buffer(2)]],
-    device bfloat* paddedQ [[buffer(3)]],
-    device bfloat* paddedK [[buffer(4)]],
-    device bfloat* paddedV [[buffer(5)]],
-    constant uint& rows [[buffer(6)]],
-    constant uint& heads [[buffer(7)]],
-    uint index [[thread_position_in_grid]]) {
-    if (index >= rows * heads * 80u) return;
-    const uint dimension = index % 80u;
-    const uint vector = index / 80u;
-    const uint row = vector % rows;
-    const uint head = vector / rows;
-    const uint source = (row * heads + head) * 72u + dimension;
-    paddedQ[index] = dimension < 72u ? q[source] : bfloat(0.0f);
-    paddedK[index] = dimension < 72u ? k[source] : bfloat(0.0f);
-    paddedV[index] = dimension < 72u ? v[source] : bfloat(0.0f);
-}
-
-kernel void vision_unpad_heads_80_to_72(
-    device const bfloat* input [[buffer(0)]],
-    device bfloat* output [[buffer(1)]],
-    constant uint& rows [[buffer(2)]],
-    constant uint& heads [[buffer(3)]],
-    uint index [[thread_position_in_grid]]) {
-    if (index >= rows * heads * 72u) return;
-    const uint dimension = index % 72u;
-    const uint vector = index / 72u;
-    const uint row = vector / heads;
-    const uint head = vector % heads;
-    output[index] = input[(head * rows + row) * 80u + dimension];
-}
-
 template <uint LogicalDim, uint ComputeDim, uint QueryTile>
 inline void vision_attention_online_impl(
     device const bfloat* q,
@@ -172,31 +137,6 @@ inline void vision_attention_online_impl(
     }
 }
 
-kernel void vision_attention_online_72(
-    device const bfloat* q [[buffer(0)]],
-    device const bfloat* k [[buffer(1)]],
-    device const bfloat* v [[buffer(2)]],
-    device bfloat* output [[buffer(3)]],
-    constant uint& sequenceLength [[buffer(4)]],
-    constant uint& numHeads [[buffer(5)]],
-    constant float& scoreScale [[buffer(6)]],
-    uint3 group [[threadgroup_position_in_grid]],
-    uint3 threadPosition [[thread_position_in_threadgroup]]) {
-    threadgroup bfloat qTile[kVisionMaxQueryTile * kVisionHeadDim];
-    threadgroup bfloat kTile[kVisionKeyTile * kVisionHeadDim];
-    threadgroup bfloat vTile[kVisionKeyTile * kVisionHeadDim];
-    threadgroup float probabilities[kVisionMaxQueryTile * kVisionKeyTile];
-    threadgroup float accumulator[kVisionMaxQueryTile * kVisionPaddedHeadDim];
-    threadgroup float oldScale[kVisionMaxQueryTile];
-    threadgroup float rowSum[kVisionMaxQueryTile];
-    threadgroup float rowMax[kVisionMaxQueryTile];
-    vision_attention_online_impl<kVisionHeadDim, kVisionHeadDim, 8>(
-        q, k, v, output, sequenceLength, numHeads, scoreScale,
-        group.xy, threadPosition.x,
-        qTile, kTile, vTile, probabilities, accumulator,
-        oldScale, rowSum, rowMax);
-}
-
 kernel void vision_attention_online_64(
     device const bfloat* q [[buffer(0)]],
     device const bfloat* k [[buffer(1)]],
@@ -216,31 +156,6 @@ kernel void vision_attention_online_64(
     threadgroup float rowSum[kVisionMaxQueryTile];
     threadgroup float rowMax[kVisionMaxQueryTile];
     vision_attention_online_impl<64, 64, 8>(
-        q, k, v, output, sequenceLength, numHeads, scoreScale,
-        group.xy, threadPosition.x,
-        qTile, kTile, vTile, probabilities, accumulator,
-        oldScale, rowSum, rowMax);
-}
-
-kernel void vision_attention_online_80(
-    device const bfloat* q [[buffer(0)]],
-    device const bfloat* k [[buffer(1)]],
-    device const bfloat* v [[buffer(2)]],
-    device bfloat* output [[buffer(3)]],
-    constant uint& sequenceLength [[buffer(4)]],
-    constant uint& numHeads [[buffer(5)]],
-    constant float& scoreScale [[buffer(6)]],
-    uint3 group [[threadgroup_position_in_grid]],
-    uint3 threadPosition [[thread_position_in_threadgroup]]) {
-    threadgroup bfloat qTile[kVisionMaxQueryTile * kVisionHeadDim];
-    threadgroup bfloat kTile[kVisionKeyTile * kVisionHeadDim];
-    threadgroup bfloat vTile[kVisionKeyTile * kVisionHeadDim];
-    threadgroup float probabilities[kVisionMaxQueryTile * kVisionKeyTile];
-    threadgroup float accumulator[kVisionMaxQueryTile * kVisionPaddedHeadDim];
-    threadgroup float oldScale[kVisionMaxQueryTile];
-    threadgroup float rowSum[kVisionMaxQueryTile];
-    threadgroup float rowMax[kVisionMaxQueryTile];
-    vision_attention_online_impl<kVisionHeadDim, kVisionPaddedHeadDim, 8>(
         q, k, v, output, sequenceLength, numHeads, scoreScale,
         group.xy, threadPosition.x,
         qTile, kTile, vTile, probabilities, accumulator,
@@ -581,19 +496,6 @@ kernel void vision_qkv_norm_rope_padded(
     for (uint dimension = 0; dimension < kVisionHeadDim; ++dimension) {
         v[base + dimension] = bfloat(float(v[base + dimension]) * vInverse);
     }
-}
-
-kernel void vision_geglu(
-    device bfloat* gate [[buffer(0)]],
-    device const bfloat* up [[buffer(1)]],
-    constant uint& count [[buffer(2)]],
-    uint index [[thread_position_in_grid]]) {
-    if (index >= count) return;
-    const float x = float(gate[index]);
-    const float inner = clamp(
-        0.7978845608f * (x + 0.044715f * x * x * x), -20.0f, 20.0f);
-    const float gelu = 0.5f * x * (1.0f + tanh(inner));
-    gate[index] = bfloat(gelu * float(up[index]));
 }
 
 kernel void vision_pool_standardize_norm(
@@ -1055,8 +957,8 @@ inline void vision_portable_gemm_impl(
         }
         const float sum = tileC[index];
         if (FuseGeGLU) {
-            // vision_geglu's expression; `up` rounds to bfloat first, as the
-            // split path stored it.
+            // tanh-approximated GELU(gate) * up; `up` rounds to bfloat first,
+            // matching vision_register_gemm's epilogue.
             const float x = float(output[offset]);
             const float tanhInput = clamp(
                 0.7978845608f * (x + 0.044715f * x * x * x), -20.0f, 20.0f);

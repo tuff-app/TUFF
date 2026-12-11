@@ -73,6 +73,7 @@ public final class AppConversationStore {
         var text = ""
         var thinking = ""
         var toolActivities: [AppToolActivity] = []
+        var finishedToolActivityCount = 0
         var toolRounds: [AppToolRound] = []
         var sources: [AppSource] = []
         var capabilities: AppChatCapabilities = .none
@@ -143,6 +144,16 @@ public final class AppConversationStore {
         get { outputState.toolActivities }
         set { var state = outputState; state.toolActivities = newValue; outputState = state }
     }
+    /// How many of `outputToolActivities` belong to finished rounds; the
+    /// rest are the round in progress.
+    public var outputFinishedToolActivityCount: Int {
+        get { outputState.finishedToolActivityCount }
+        set { var state = outputState; state.finishedToolActivityCount = newValue; outputState = state }
+    }
+    /// The round in progress: running calls, and retries of a malformed call.
+    public var outputCurrentToolActivities: [AppToolActivity] {
+        Array(outputToolActivities.dropFirst(outputFinishedToolActivityCount))
+    }
     public var outputToolRounds: [AppToolRound] {
         get { outputState.toolRounds }
         set { var state = outputState; state.toolRounds = newValue; outputState = state }
@@ -193,10 +204,6 @@ public final class AppConversationStore {
         return conversations.first { $0.id == selectedConversationID }
     }
 
-    public var hasCompletedMessages: Bool {
-        !conversation.isEmpty
-    }
-
     public func startNewConversation(modelID: String, now: Date = Date()) {
         let record = AppConversationRecord(modelID: modelID, createdAt: now, updatedAt: now)
         if selectedConversationID == nil, !unscopedDraft.isEmpty {
@@ -226,16 +233,6 @@ public final class AppConversationStore {
         guard let selectedConversationID,
               let index = conversations.firstIndex(where: { $0.id == selectedConversationID })
         else { return }
-        conversations[index].modelID = modelID
-        conversations[index].updatedAt = Date()
-        moveConversationToFront(at: index)
-        persistArchive()
-    }
-
-    public func bindEmptyConversation(to modelID: String) {
-        guard let selectedConversationID,
-              let index = conversations.firstIndex(where: { $0.id == selectedConversationID }),
-              conversations[index].turns.isEmpty else { return }
         conversations[index].modelID = modelID
         conversations[index].updatedAt = Date()
         moveConversationToFront(at: index)
@@ -429,6 +426,7 @@ public final class AppConversationStore {
     /// behaviour this replaced.
     public func clearOutputTools() {
         outputToolActivities = []
+        outputFinishedToolActivityCount = 0
         outputToolRounds = []
         outputSources = []
         outputCapabilities = .none
@@ -638,6 +636,7 @@ public final class AppSettingsStore {
     public var sentPromptBehavior: AppSentPromptBehavior = .keep
     public var loadModelOnLaunch = false
     public var smoothStreaming = true
+    public var fasterReplies = true
     public var appearanceMode: AppAppearanceMode = .system
     public var windowTransparency = 0.7
     public var accentColorMode: AppAccentColorMode = .appDefault

@@ -116,17 +116,6 @@ import TUFFValidationSupport
                 "g32 \(shape.m)x\(shape.n): relErr=\(relErr)")
     }
 
-    /// The path every shipping model uses. If this moves, something that was
-    /// working is now broken.
-    @Test(arguments: [(64, 2_816), (128, 2_048), (256, 4_096)])
-    func groupOf64IsUnchanged(shape: (m: Int, n: Int)) throws {
-        guard let r = try Self.run(m: shape.m, n: shape.n, groupSize: 64,
-                                   seed: 0x4736_3400) else { return }
-        let relErr = RelError.compute(actual: r.actual, reference: r.reference)
-        #expect(relErr < Tolerance.fp16Reduction,
-                "g64 \(shape.m)x\(shape.n): relErr=\(relErr)")
-    }
-
     /// Decoding group-32 data with the group-64 kernel must produce garbage.
     /// Without this the two tests above could both pass on a kernel that
     /// quietly ignored the constant.

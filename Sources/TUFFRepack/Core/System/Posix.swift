@@ -285,14 +285,6 @@ public enum Posix {
             && descriptorInfo.st_ino == pathInfo.st_ino
             && pathInfo.st_mode & S_IFMT == S_IFREG
     }
-
-    public static func adviseDontNeed(fd: Int32, offset: UInt64, length: Int) {
-        // posix_fadvise isn't available on Darwin. Use fcntl F_RDADVISE / F_NOCACHE
-        // for similar hints; here we use F_NOCACHE on the fd as a coarse hint.
-        // For per-range eviction we rely on madvise(MADV_DONTNEED) when the
-        // range is mapped (handled in MmapHandle).
-        _ = fd; _ = offset; _ = length
-    }
 }
 
 /// Owns one MAP_PRIVATE, PROT_READ mapping of a file. Pages fault in on access
@@ -325,10 +317,6 @@ public final class MmapHandle {
     deinit {
         munmap(UnsafeMutableRawPointer(mutating: base), length)
         close(fd)
-    }
-
-    public func slice(at offset: UInt64, count: Int) -> UnsafeRawBufferPointer {
-        UnsafeRawBufferPointer(start: base.advanced(by: Int(offset)), count: count)
     }
 
     /// madvise(MADV_DONTNEED) on a region. Alignment is rounded outward so we

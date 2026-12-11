@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TUFFRepackCore
+import TUFFTestSupport
 
 @Suite struct PrismHadamardTests {
     @Test func validatesPublisherContractAndRejectsCorruptSigns() throws {
@@ -141,7 +142,9 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: output.path))
     }
 
-    @Test func pinnedLocalSnapshotWritesWhenExplicitlyRequested() throws {
+    @Test(.enabled(if: laneProvides("TUFF_PRISM_2B_SNAPSHOT", "TUFF_PRISM_2B_OUTPUT")))
+
+    func pinnedLocalSnapshotWritesWhenExplicitlyRequested() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let source = environment["TUFF_PRISM_2B_SNAPSHOT"],
               let output = environment["TUFF_PRISM_2B_OUTPUT"] else { return }
@@ -150,7 +153,9 @@ import Testing
         #expect(FileManager.default.fileExists(atPath: (output as NSString).appendingPathComponent("manifest.json")))
     }
 
-    @Test func pinned27BSnapshotWritesWhenExplicitlyRequested() throws {
+    @Test(.enabled(if: laneProvides("TUFF_PRISM_27B_SNAPSHOT", "TUFF_PRISM_27B_OUTPUT")))
+
+    func pinned27BSnapshotWritesWhenExplicitlyRequested() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let source = environment["TUFF_PRISM_27B_SNAPSHOT"],
               let output = environment["TUFF_PRISM_27B_OUTPUT"] else { return }

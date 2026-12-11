@@ -38,8 +38,6 @@ public struct OpenAIContentPart: Codable, Equatable, Sendable {
     }
 }
 
-public typealias OpenAITextPart = OpenAIContentPart
-
 public enum OpenAIMessageContent: Codable, Equatable, Sendable {
     case text(String)
     case parts([OpenAIContentPart])
@@ -1158,8 +1156,8 @@ public enum OpenAIRequestValidator {
                 content = joined
             }
             // The semantic bound on images is the context budget, checked
-            // against the model's actual context in `ServerModelSession.prepare`
-            // where the per-image token cost is known. Staging enforces its own
+            // against the model's actual context by `ServerImageTokenBudget`, where
+            // the per-image token cost is known. Staging enforces its own
             // per-file, per-request, and count resource caps; no further count
             // check belongs here.
 

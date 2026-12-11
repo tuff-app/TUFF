@@ -56,28 +56,6 @@ public struct ConversationTranscript: Sendable, Equatable {
         self.harmonyCurrentDate = harmonyCurrentDate
         self.preserveThinking = preserveThinking
     }
-
-    /// For a request whose images arrived without identity.
-    public static func withoutImageIdentity(
-        messages: [GFTokenizer.Message],
-        tools: [GFTokenizer.FunctionDefinition] = [],
-        reasoning: ChatReasoning = .off,
-        reasoningEffort: ModelReasoningEffort? = nil,
-        harmonyCurrentDate: String? = nil,
-        preserveThinking: Bool = false
-    ) -> ConversationTranscript {
-        var transcript = ConversationTranscript(
-            messages: messages, tools: tools, reasoning: reasoning,
-            reasoningEffort: reasoningEffort, harmonyCurrentDate: harmonyCurrentDate,
-            preserveThinking: preserveThinking)
-        transcript.imageIdentities = nil
-        return transcript
-    }
-
-    var hasImages: Bool {
-        guard let imageIdentities else { return true }
-        return !imageIdentities.allSatisfy(\.isEmpty)
-    }
 }
 
 public struct CachedAssistantTurn: Sendable, Equatable {
@@ -109,9 +87,6 @@ public struct ConversationCacheEntry: Sendable, Equatable {
     /// these token runs resumes there instead of from scratch, even when the
     /// template rewrites what came after it or it is another conversation.
     public var prefixCheckpoints: [ConversationPrefixCheckpoint] = []
-
-    public var inputMessages: [GFTokenizer.Message] { transcript.messages }
-    public var tools: [GFTokenizer.FunctionDefinition] { transcript.tools }
 }
 
 /// A runner checkpoint and the KV tokens before it.
@@ -164,9 +139,9 @@ public enum ConversationCacheMatch: Sendable, Equatable {
     public var isHit: Bool { missReason == nil }
 }
 
-/// Either spelling enables logging, preserving the legacy presence-based switch.
+/// Logging is on when the variable is present.
 func conversationCacheLoggingEnabled(environment: [String: String]) -> Bool {
-    environment["TUFF_LOG_CACHE"] != nil || environment["TFF_LOG_CACHE"] != nil
+    environment["TUFF_LOG_CACHE"] != nil
 }
 
 /// Names the condition behind a miss when `TUFF_LOG_CACHE` is set. A miss

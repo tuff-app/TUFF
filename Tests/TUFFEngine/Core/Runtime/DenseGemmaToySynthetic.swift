@@ -144,19 +144,13 @@ enum DenseGemmaToySynthetic {
             _ = stringTable.withUnsafeBytes {
                 memcpy(base.advanced(by: stringBase), $0.baseAddress!, stringTable.count)
             }
-            for (index, entry) in entries.enumerated() where entry.dtype == 0 {
-                // Different small affine codes per tensor avoid making every
-                // branch algebraically identical while staying deterministic.
-                memset(base.advanced(by: Int(entry.fileOffset)),
-                       Int32(0x11 + (index % 5)), Int(entry.sizeBytes))
-                let scales = base.advanced(by: Int(entry.scaleOffset))
-                    .assumingMemoryBound(to: UInt16.self)
-                let biases = base.advanced(by: Int(entry.biasOffset))
-                    .assumingMemoryBound(to: UInt16.self)
-                for i in 0..<(Int(entry.scaleSize) / u16) {
-                    scales[i] = Quantization.bf16Bits(0.01 + Float(index % 3) * 0.002)
-                    biases[i] = Quantization.bf16Bits(-0.02 + Float(index % 4) * 0.005)
-                }
+            for entry in entries where entry.dtype == 0 {
+                ToyWeightFill.fillAffine(
+                    base: base, name: entry.name,
+                    weightOffset: Int(entry.fileOffset), weightBytes: Int(entry.sizeBytes),
+                    scaleOffset: Int(entry.scaleOffset), scaleBytes: Int(entry.scaleSize),
+                    biasOffset: Int(entry.biasOffset), biasBytes: Int(entry.biasSize),
+                    elements: Int(entry.logicalShape4[0]) * Int(entry.logicalShape4[1]))
             }
             for entry in entries where entry.dtype == 1 {
                 let values = base.advanced(by: Int(entry.fileOffset))

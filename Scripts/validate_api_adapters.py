@@ -186,7 +186,7 @@ def main():
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
     environment = os.environ.copy()
-    environment.update(CFFIXED_USER_HOME=str(home.absolute()), HOME=str(home.absolute()), TUFF_LOG_REQUEST_DIAGNOSTICS='1')
+    environment.update(CFFIXED_USER_HOME=str(home.absolute()), HOME=str(home.absolute()))
     command = [str(server), '--models-root', str(args.models_root.resolve()), '--port', str(port), '--unload-after', '300', '--queue-limit', '1']
     save(args.output / 'identity.json', {'server': str(server), 'resolved_executable': str(server.resolve()), 'server_sha256': hashlib.sha256(server.read_bytes()).hexdigest(),
         'source': source_identity(), 'machine_before': machine_state(), 'command': command, 'models': models, 'model_roots': str(args.models_root.resolve())})

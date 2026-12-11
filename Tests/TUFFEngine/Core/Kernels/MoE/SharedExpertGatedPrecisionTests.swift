@@ -5,7 +5,7 @@ import TUFFValidationSupport
 @testable import TUFFEngine
 
 @Suite struct SharedExpertGatedPrecisionTests {
-    @Test(arguments: [1, 4, 32])
+    @Test(arguments: [1, 32])
     func batchedGatedProjectionUsesEachRowsGate(tokens: Int) throws {
         let context = try MetalContext()
         let d = 64
@@ -40,7 +40,7 @@ import TUFFValidationSupport
 
     /// The unscaled down projection is 262,144, beyond FP16's range, while
     /// every gated result fits. This reproduces the installed 397B failure.
-    @Test(arguments: [1, 4, 32])
+    @Test(arguments: [1, 32])
     func gatePrecedesHalfConversionInDecodeAndPrefill(tokens: Int) throws {
         let context = try MetalContext()
         let d = 64, f = 64, group = 32

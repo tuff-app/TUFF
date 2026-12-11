@@ -23,8 +23,6 @@ public enum ToolCallParserError: Error, Equatable {
     case oversized
 }
 
-public typealias GemmaToolCallParserError = ToolCallParserError
-
 public struct GemmaToolCallParser: Sendable {
     public static let maximumBytes = 256 * 1024
 
@@ -87,7 +85,10 @@ private struct Parser {
         let start = index
         while index < characters.count {
             let character = characters[index]
-            guard character.isLetter || character.isNumber || character == "_" else { break }
+            // Tool names may contain hyphens, as `get-weather` does.
+            guard character.isLetter || character.isNumber || character == "_" || character == "-" else {
+                break
+            }
             index += 1
         }
         guard index > start else { throw ToolCallParserError.malformed }
@@ -121,20 +122,32 @@ private struct Parser {
         return try number()
     }
 
+    /// A bare key, or one quoted the JSON way or Gemma's way, at any depth.
     mutating func objectKey() throws -> String {
         skipWhitespace()
-        let start = index
-        while index < characters.count {
-            let character = characters[index]
-            guard character.isLetter
-                    || character.isNumber
-                    || "_-.$".contains(character) else {
-                break
+        guard !isAtEnd else { throw ToolCallParserError.malformed }
+        let key: String
+        if starts(with: "<|\"|>") {
+            key = try gemmaString()
+        } else if starts(with: "\"") {
+            key = try jsonString()
+        } else {
+            let start = index
+            while index < characters.count {
+                let character = characters[index]
+                guard character.isLetter
+                        || character.isNumber
+                        || "_-.$".contains(character) else {
+                    break
+                }
+                index += 1
             }
-            index += 1
+            key = String(characters[start..<index])
         }
-        guard index > start else { throw ToolCallParserError.malformed }
-        return String(characters[start..<index])
+        guard GemmaToolCallParser.isRepresentableObjectKey(key) else {
+            throw ToolCallParserError.malformed
+        }
+        return key
     }
 
     mutating func array() throws -> JSONValue {
@@ -158,13 +171,10 @@ private struct Parser {
                 try consume("<|\"|>")
                 return result
             }
-            if characters[index] == "\\", index + 1 < characters.count {
-                index += 1
-                result += try escapedFragment()
-            } else {
-                result.append(characters[index])
-                index += 1
-            }
+            // Gemma's own delimiters enclose literal text: a backslash in a
+            // Windows path or a regular expression stays a backslash.
+            result.append(characters[index])
+            index += 1
         }
         throw ToolCallParserError.malformed
     }
@@ -173,12 +183,17 @@ private struct Parser {
         try consume("\"")
         var result = ""
         while !isAtEnd {
-            if take("\"") { return result }
-            if take("\\") {
+            let character = characters[index]
+            index += 1
+            if character == "\"" { return result }
+            if character == "\\" {
                 result += try escapedFragment()
             } else {
-                result.append(characters[index])
-                index += 1
+                // JSON forbids raw control characters inside a string.
+                guard character.unicodeScalars.allSatisfy({ $0.value >= 0x20 }) else {
+                    throw ToolCallParserError.malformed
+                }
+                result.append(character)
             }
         }
         throw ToolCallParserError.malformed

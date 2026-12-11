@@ -84,6 +84,13 @@ struct AppSettingsView: View {
                 Toggle("Smooth text while it streams", isOn: $model.smoothStreaming)
                     .help("Shows an answer at a steady pace instead of in bursts. "
                         + "The answer and its speed are the same either way.")
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("Faster replies (multi-token prediction)", isOn: $model.fasterReplies)
+                    Text("Same output, generated faster when the model supports it. "
+                         + "Download a model's Faster replies add-on in Models for the biggest gain.")
+                        .appFont(.caption)
+                        .foregroundStyle(TUFFDesign.secondaryTextColor)
+                }
             }
             Section("Appearance") {
                 GlassChoiceRow(title: "Appearance", selection: $model.appearanceMode,

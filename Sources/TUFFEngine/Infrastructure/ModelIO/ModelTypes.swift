@@ -5,7 +5,6 @@ import Metal
 
 public typealias ModelFamily = TUFFRuntimeDescriptions.ModelFamily
 public typealias ModelVariant = TUFFRuntimeDescriptions.ModelVariant
-public typealias FeedForwardKind = TUFFRuntimeDescriptions.FeedForwardKind
 public typealias YaRNRopeConfig = TUFFRuntimeDescriptions.YaRNRopeConfig
 public typealias LinearAttentionConfig = TUFFRuntimeDescriptions.LinearAttentionConfig
 public typealias HyperConnectionConfig = TUFFRuntimeDescriptions.HyperConnectionConfig

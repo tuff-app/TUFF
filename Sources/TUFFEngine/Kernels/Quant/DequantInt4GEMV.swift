@@ -41,6 +41,7 @@ final class DequantInt4GEMV {
     private let groupConstants: [MetalFunctionConstant]
     private var rowsPipelines: [Int: MTLComputePipelineState] = [:]
     private var pairPipelines: [Shape: MTLComputePipelineState] = [:]
+    private var wideRowsPipelines: [Int: MTLComputePipelineState] = [:]
     private let rowsLock = NSLock()
     static let maximumSharedRows = 8
 
@@ -263,7 +264,15 @@ final class DequantInt4GEMV {
         guard canEncodeRows(n: n, weightsOffset: weightsOffset, rowCount: rowCount),
               let pipeline = rowsPipeline(rowCount),
               let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
-        encoder.setComputePipelineState(pipeline)
+        // Each SIMD group of the pair kernel computes two output rows.
+        var outputsPerSIMD = Self.outputsPerSIMD(m: Int(m), rowCount: rowCount)
+        if outputsPerSIMD > 1, let wide = wideRowsPipeline(rowCount, outputs: outputsPerSIMD) {
+            encoder.setComputePipelineState(wide)
+        } else {
+            outputsPerSIMD = 1
+            encoder.setComputePipelineState(pipeline)
+        }
+        let outputsPerGroup = Self.rowsPerThreadgroup * outputsPerSIMD
         encoder.setBuffer(weights, offset: weightsOffset, index: 0)
         encoder.setBuffer(scales, offset: scalesOffset, index: 1)
         encoder.setBuffer(biases, offset: biasesOffset, index: 2)
@@ -275,11 +284,40 @@ final class DequantInt4GEMV {
         encoder.setBytes(&values.2, length: 4, index: 7)
         encoder.setBytes(&values.3, length: 4, index: 8)
         encoder.dispatchThreadgroups(
-            MTLSize(width: (Int(m) + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup,
+            MTLSize(width: (Int(m) + outputsPerGroup - 1) / outputsPerGroup,
                     height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32 * Self.rowsPerThreadgroup, height: 1, depth: 1))
         encoder.endEncoding()
         return true
+    }
+
+    static let wideRowsMinimumOutputs = 512
+
+    /// Output rows per SIMD group for a verification block: 1, 2
+    /// (`dequant_int4_gemv_rows_pair`) or 4 (`dequant_int4_gemv_rows_x4`).
+    static func outputsPerSIMD(m: Int, rowCount: Int) -> Int {
+        // Two rows are cheap enough that the one-output kernel's extra
+        // threadgroups win (E2B, 16 GB M2).
+        guard rowCount >= 3 else { return 1 }
+        // Measured on a 16 GB M2: four outputs win up to five token rows; at
+        // six or more the four-output kernel runs out of registers.
+        // A narrow matrix needs its one-output threadgroups to fill the GPU.
+        guard m >= Self.wideRowsMinimumOutputs else { return 1 }
+        return rowCount <= 5 ? 4 : 2
+    }
+
+    private func wideRowsPipeline(_ rowCount: Int, outputs: Int) -> MTLComputePipelineState? {
+        let key = rowCount * 8 + outputs
+        rowsLock.lock()
+        defer { rowsLock.unlock() }
+        if let pipeline = wideRowsPipelines[key] { return pipeline }
+        guard let pipeline = try? context.pipeline(
+            outputs == 4 ? "dequant_int4_gemv_rows_x4" : "dequant_int4_gemv_rows_pair",
+            constants: groupConstants + [
+                MetalFunctionConstant(index: 28, value: .uint32(UInt32(rowCount)))],
+            maxTotalThreadsPerThreadgroup: 256) else { return nil }
+        wideRowsPipelines[key] = pipeline
+        return pipeline
     }
 
     private func rowsPipeline(_ rowCount: Int) -> MTLComputePipelineState? {

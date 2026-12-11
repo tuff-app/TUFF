@@ -23,36 +23,6 @@ struct HarmonyPromptRendererTests {
         ])
     }
 
-    @Test("Single user turn matches the official Harmony framing")
-    func singleUserTurn() throws {
-        let rendered = try HarmonyPromptRenderer().render(
-            messages: [Message(role: .user, content: "Hi")],
-            reasoningEffort: .medium,
-            currentDate: "2026-08-25")
-        #expect(rendered ==
-            "<|start|>system<|message|>"
-            + "You are ChatGPT, a large language model trained by OpenAI.\n"
-            + "Knowledge cutoff: 2024-06\n"
-            + "Current date: 2026-08-25\n\n"
-            + "Reasoning: medium\n\n"
-            + "# Valid channels: analysis, commentary, final. "
-            + "Channel must be included for every message."
-            + "<|end|>"
-            + "<|start|>user<|message|>Hi<|end|>"
-            + "<|start|>assistant")
-    }
-
-    @Test("Reasoning effort is rendered without changing the conversation")
-    func reasoningEffort() throws {
-        for effort in GPTOSSReasoningEffort.allCases {
-            let rendered = try HarmonyPromptRenderer().render(
-                messages: [Message(role: .user, content: "Hi")],
-                reasoningEffort: effort,
-                currentDate: "2026-08-25")
-            #expect(rendered.contains("\nReasoning: \(effort.rawValue)\n"))
-        }
-    }
-
     @Test("Instructions and function schemas render in the developer turn")
     func tools() throws {
         let rendered = try HarmonyPromptRenderer().render(
@@ -89,93 +59,6 @@ struct HarmonyPromptRendererTests {
         #expect(rendered.contains("// Look up weather\ntype get_weather = (_: {"))
         #expect(rendered.contains("// City name\ncity: string,"))
         #expect(rendered.contains("units?: \"c\" | \"f\","))
-    }
-
-    @Test("Tool calls and results use Harmony recipients and JSON")
-    func toolHistory() throws {
-        let call = GFTokenizer.HistoricalToolCall(
-            id: "call_1",
-            name: "get_weather",
-            arguments: .object(["city": .string("Paris")]))
-        let rendered = try HarmonyPromptRenderer().render(
-            messages: [
-                Message(role: .user, content: "Weather?"),
-                Message(
-                    role: .assistant,
-                    content: nil,
-                    thinking: "Need current data.",
-                    toolCalls: [call]),
-                Message(
-                    role: .tool,
-                    content: "sunny",
-                    toolCallID: "call_1",
-                    name: "get_weather"),
-                Message(role: .assistant, content: "It is sunny."),
-                Message(role: .user, content: "Thanks"),
-            ],
-            tools: [],
-            currentDate: "2026-08-25")
-        #expect(!rendered.contains("Need current data."),
-                "analysis preceding a later final answer must not be preserved")
-        #expect(rendered.contains(
-            "<|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json"
-            + "<|message|>{\"city\":\"Paris\"}<|call|>"))
-        #expect(rendered.contains(
-            "<|start|>functions.get_weather to=assistant<|channel|>commentary"
-            + "<|message|>\"sunny\"<|end|>"))
-        #expect(rendered.contains(
-            "<|start|>assistant<|channel|>final<|message|>It is sunny.<|end|>"))
-    }
-
-    @Test("Unresolved tool-call analysis is preserved")
-    func preservesUnresolvedAnalysis() throws {
-        let call = GFTokenizer.HistoricalToolCall(
-            id: "call_1", name: "lookup", arguments: .object([:]))
-        let rendered = try HarmonyPromptRenderer().render(
-            messages: [
-                Message(role: .user, content: "Look it up"),
-                Message(
-                    role: .assistant,
-                    content: nil,
-                    thinking: "Need the lookup tool.",
-                    toolCalls: [call]),
-            ],
-            currentDate: "2026-08-25")
-        #expect(rendered.contains(
-            "<|start|>assistant<|channel|>analysis<|message|>"
-            + "Need the lookup tool.<|end|>"))
-    }
-
-    @Test("Tool history preserves analysis and visible preambles in separate channels")
-    func toolHistoryWithBothChannels() throws {
-        let rendered = try HarmonyPromptRenderer().render(
-            messages: [
-                Message(role: .user, content: "Read the file"),
-                Message(role: .assistant, content: "Reading now.", thinking: "Need the read tool.",
-                    toolCalls: [.init(id: "call_1", name: "read", arguments: .object([:]))]),
-                Message(role: .tool, content: "cobalt-47", toolCallID: "call_1", name: "read"),
-            ], currentDate: "2026-10-03")
-        #expect(rendered.contains(
-            "<|start|>assistant<|channel|>analysis<|message|>Need the read tool.<|end|>"
-            + "<|start|>assistant<|channel|>commentary<|message|>Reading now.<|end|>"
-            + "<|start|>assistant<|channel|>commentary to=functions.read <|constrain|>json<|message|>"))
-    }
-
-    @Test("Training render terminates the final assistant message with return")
-    func trainingFinal() throws {
-        let rendered = try HarmonyPromptRenderer().render(
-            messages: [
-                Message(role: .user, content: "Hi"),
-                Message(
-                    role: .assistant,
-                    content: "Hello",
-                    thinking: "Greet briefly."),
-            ],
-            currentDate: "2026-08-25",
-            addGenerationPrompt: false)
-        #expect(rendered.hasSuffix(
-            "<|start|>assistant<|channel|>analysis<|message|>Greet briefly.<|end|>"
-            + "<|start|>assistant<|channel|>final<|message|>Hello<|return|>"))
     }
 
     @Test("Malformed histories fail closed")

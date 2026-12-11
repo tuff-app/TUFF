@@ -240,7 +240,7 @@ import Testing
     }
     @Test func longMarkdownFlushAndRestartPreserveExactBytes() {
         var pacer = StreamingTextPacer()
-        let answer = String(repeating: "Reasoning: Cafe\u{301} 👩‍💻\n```swift\nlet value = 42\n```\n", count: 400)
+        let answer = String(repeating: "Reasoning: Cafe\u{301} 👩‍💻\n```swift\nlet value = 42\n```\n", count: 40)
         var arrived = ""
         var time = 0.0
         for character in answer {

@@ -17,6 +17,9 @@ final class PrismProjection {
     /// weight once, so 16 rows (as before 10.4) read the model about 64 times
     /// for a 1,000-token prompt; 256 rows is a few MB of scratch.
     static let workspaceRows = 256
+    /// Set for a speculative verification block: every row then gets the
+    /// exact arithmetic of a decode step, at some cost to prompt speed.
+    var decodeExactRows = false
 
     init(context: MetalContext, block: Int, maximumWidth: Int) throws {
         precondition([512, 1024, 2048, 4096].contains(block))
@@ -87,22 +90,25 @@ final class PrismProjection {
                                    columns: columns, outputs: outputs)
     }
 
-    /// `encodeFloat` for a chunk of token rows in one dispatch.
+    /// `encodeFloatDual` for token rows, with its per-row arithmetic.
+    func encodeFloatDualRows(commandBuffer: MTLCommandBuffer, weightA: TensorView, weightB: TensorView,
+                             input: MTLBuffer, outputA: MTLBuffer, outputB: MTLBuffer,
+                             columns: Int, outputs: Int, rows: Int, inputStride: Int) {
+        floatProjection.encodeDualRows(commandBuffer: commandBuffer, input: input,
+                                       weightA: weightA, outputA: outputA,
+                                       weightB: weightB, outputB: outputB,
+                                       columns: columns, outputs: outputs,
+                                       rows: rows, inputStride: inputStride)
+    }
+
+    /// GDN alpha and beta projections (unrotated F32 matrices) for a chunk of
+    /// token rows in one dispatch.
     func encodeFloatRows(commandBuffer: MTLCommandBuffer, weight: TensorView,
                          input: MTLBuffer, output: MTLBuffer, columns: Int, outputs: Int,
                          rows: Int, inputStride: Int) {
         floatProjection.encodeRows(commandBuffer: commandBuffer, input: input, weight: weight,
                                    output: output, columns: columns, outputs: outputs,
                                    rows: rows, inputStride: inputStride)
-    }
-
-    /// GDN alpha and beta projections are unrotated F32 matrices.
-    func encodeFloat(commandBuffer: MTLCommandBuffer, weight: TensorView,
-                     input: MTLBuffer, output: MTLBuffer, columns: Int, outputs: Int,
-                     inputOffset: Int = 0, outputOffset: Int = 0) {
-        floatProjection.encode(commandBuffer: commandBuffer, input: input, weight: weight,
-                               output: output, columns: columns, outputs: outputs,
-                               inputOffset: inputOffset, outputOffset: outputOffset)
     }
 
     func encodeNorm(commandBuffer: MTLCommandBuffer, weight: TensorView,
@@ -173,7 +179,8 @@ final class PrismProjection {
                           weightsOffset: Int(weight.offset), scalesOffset: Int(weight.scaleOffset),
                           biasesOffset: Int(weight.biasOffset), outputOffset: outputOffset + row * outputStride * 2,
                           columns: columns, outputs: outputs, rows: batch,
-                          outputStride: batch == 1 ? outputs : outputStride)
+                          outputStride: batch == 1 ? outputs : outputStride,
+                          decodeExactRows: decodeExactRows)
             row += batch
         }
     }

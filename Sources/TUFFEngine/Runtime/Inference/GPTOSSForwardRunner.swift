@@ -71,8 +71,6 @@ final class GPTOSSForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     var lookaheadPrecision: Double { lookahead.precision }
     var lookaheadReadsIssued: Int { lookahead.readsIssued }
     var exposedPrefetchWaitNanos: UInt64 { lookahead.exposedWaitNanos }
-    /// Decoded layers whose cached experts started before the misses were read.
-    private(set) var splitExpertLayers: UInt64 = 0
     var expertReadMetrics: ExpertReadMetrics { model.expertReadMetrics }
     var lookaheadEnabled: Bool { lookahead.enabled }
     /// Prefill K and V rows before they are copied into KV slots.
@@ -285,8 +283,6 @@ final class GPTOSSForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
 
     /// GPT-OSS's full-attention rows are only appended to, so returning to an
     /// earlier position needs just the sliding-window rings.
-    var supportsPrefixCheckpoints: Bool { true }
-
     var prefixCheckpointByteEstimate: Int {
         kv.snapshotBytes(position: kv.position, skipLayer: { [kv] in !kv.isRingLayer($0) })
     }
@@ -1247,7 +1243,6 @@ final class GPTOSSForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             }
             cb.commit()
             cachedCB = cb
-            splitExpertLayers &+= 1
         }
 
         let ioStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)

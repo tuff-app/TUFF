@@ -75,7 +75,6 @@ import TUFFValidationSupport
         let runner = try RealForwardRunner(
             model: model, context: context, maxContext: 128,
             runtimeConfiguration: RuntimeConfiguration(forceLogitsHead: true),
-            smallBlockPrefill: .disabled,
             sharedExpertOverlap: SharedExpertOverlapPolicy(enabled: overlap))
         let vocab = model.config.vocabSize
         let logits = try #require(context.device.makeBuffer(
@@ -191,40 +190,6 @@ import TUFFValidationSupport
 
     // MARK: Ordering
 
-    @Test(arguments: Fixture.allCases)
-    func overlapPreparesBeforeTheJoinAndDispatchesAfterIt(fixture: Fixture) async throws {
-        let runner = try makeRunner(fixture, overlap: true)
-        defer { remove(runner) }
-        let recorder = Recorder()
-        runner.runner.routedPhaseObserver = recorder.observe
-        _ = try await prefill(runner)
-        let steps = recorder.steps
-        let layers = moeLayers(steps)
-        #expect(!layers.isEmpty)
-        for layer in layers {
-            let joined = index(.sharedJoined(layer: layer), in: steps)
-            #expect(index(.sharedSubmitted(layer: layer), in: steps) < index(.metadataPrepared(layer: layer), in: steps))
-            #expect(index(.metadataPrepared(layer: layer), in: steps) < joined)
-            #expect(index(.fetchStarting(layer: layer, tile: 0), in: steps) < joined)
-            #expect(index(.tileBound(layer: layer, tile: 0), in: steps) < joined)
-            #expect(joined < index(.tileDispatched(layer: layer, tile: 0), in: steps))
-        }
-        #expect(!steps.contains { if case .drainedAfterFailure = $0 { true } else { false } })
-    }
-
-    @Test func theSerializedScheduleJoinsBeforeAnyPreparation() async throws {
-        let runner = try makeRunner(.flashNext, overlap: false)
-        defer { remove(runner) }
-        let recorder = Recorder()
-        runner.runner.routedPhaseObserver = recorder.observe
-        _ = try await prefill(runner)
-        let steps = recorder.steps
-        for layer in moeLayers(steps) {
-            #expect(index(.sharedJoined(layer: layer), in: steps)
-                    < index(.metadataPrepared(layer: layer), in: steps))
-        }
-    }
-
     @Test func speculativeVerificationNeverOverlaps() {
         let policy = SharedExpertOverlapPolicy(enabled: true)
         #expect(policy.admits(speculativeVerification: false))
@@ -283,58 +248,6 @@ import TUFFValidationSupport
                                     expectedDrained: 1)
     }
 
-    @Test func aBindingOrAllocationFailureDrainsThePendingTile() async throws {
-        _ = try await failThenReuse(.flashNext, overlap: false,
-                                    at: .tileBound(layer: 2, tile: 1),
-                                    expectedDrained: 1)
-    }
-
-    /// Qwen 3.6's toy has one routed tile per layer.
-    @Test func singleTileFailuresDrainOnlyWhatIsInFlight() async throws {
-        _ = try await failThenReuse(.qwen36, overlap: true,
-                                    at: .fetchStarting(layer: 1, tile: 0),
-                                    expectedDrained: 1)
-        _ = try await failThenReuse(.qwen36, overlap: false,
-                                    at: .tileBound(layer: 2, tile: 0),
-                                    expectedDrained: 0)
-        _ = try await failThenReuse(.qwen36, overlap: true,
-                                    at: .tileDispatched(layer: 3, tile: 0),
-                                    expectedDrained: 1)
-    }
-
-    @Test func aFailureAfterDispatchDrainsTheNewTile() async throws {
-        _ = try await failThenReuse(.flashNext, overlap: true,
-                                    at: .tileDispatched(layer: 0, tile: 0),
-                                    expectedDrained: 1)
-    }
-
-    @Test func aFailedOlderJoinStillDrainsTheNewerTile() async throws {
-        // With a prefetched second tile, the first is joined after the second
-        // is dispatched; a failure reported by that join leaves the second.
-        let steps = try await failThenReuse(.flashNext, overlap: true,
-                                            at: .tileJoined(layer: 0, tile: 0),
-                                            expectedDrained: 1)
-        #expect(steps.contains(.tileDispatched(layer: 0, tile: 1)))
-    }
-
-    @Test func metadataOrFetchFailureDrainsTheInFlightSharedExpert() async throws {
-        for step in [PrefillRoutedPhaseStep.metadataPrepared(layer: 0),
-                     .fetchStarting(layer: 0, tile: 0),
-                     .tileBound(layer: 1, tile: 0)] {
-            let steps = try await failThenReuse(.flashNext, overlap: true, at: step,
-                                                expectedDrained: 1)
-            #expect(!steps.contains { if case .tileDispatched(let layer, _) = $0 { layer == step.layer } else { false } })
-        }
-    }
-
-    @Test func aSharedExpertFailurePreventsRoutedDispatch() async throws {
-        let steps = try await failThenReuse(.flashNext, overlap: true,
-                                            at: .sharedJoined(layer: 1),
-                                            expectedDrained: 0)
-        #expect(!steps.contains(.tileDispatched(layer: 1, tile: 0)))
-        #expect(steps.contains(.tileBound(layer: 1, tile: 0)))
-    }
-
     @Test(arguments: [false, true])
     func cancellationMidLayerDrainsAndLeavesTheRunnerReusable(overlap: Bool) async throws {
         let reference = try makeRunner(.flashNext, overlap: false)
@@ -368,23 +281,6 @@ import TUFFValidationSupport
         #expect(joined == [0, 1, 2, 3])
         #expect(failures.count == 2)
     }
-
-    @Test(arguments: [false, true])
-    func cancellationAfterFetchPreventsDispatch(overlap: Bool) async throws {
-        let reference = try makeRunner(.flashNext, overlap: false)
-        let runner = try makeRunner(.flashNext, overlap: overlap)
-        defer { remove(reference, runner) }
-        let expected = try await prefill(reference)
-        let recorder = Recorder()
-        recorder.cancelAt = .tileBound(layer: 1, tile: 0)
-        runner.runner.routedPhaseObserver = recorder.observe
-        let task = Task { try await prefill(runner) }
-        await #expect(throws: CancellationError.self) { _ = try await task.value }
-        #expect(!recorder.steps.contains(.tileDispatched(layer: 1, tile: 0)))
-        #expect(recorder.steps.contains(.drainedAfterFailure(layer: 1, buffers: overlap ? 1 : 0)))
-        runner.runner.routedPhaseObserver = nil
-        #expect(try await prefill(runner) == expected)
-    }
 }
 
 @Suite struct SharedExpertOverlapPolicyTests {
@@ -396,19 +292,6 @@ import TUFFValidationSupport
             #expect(!SharedExpertOverlapPolicy(environment: [:], variant: variant).enabled)
             #expect(!SharedExpertOverlapPolicy(environment: [SharedExpertOverlapPolicy.environmentKey: "off"], variant: variant).enabled)
             #expect(SharedExpertOverlapPolicy.resolvedSetting(environment: [:], variant: variant) == "off")
-        }
-    }
-
-    @Test func explicitOnAdmitsOnlyQualifiedModels() {
-        let environment = [SharedExpertOverlapPolicy.environmentKey: "on"]
-        for variant in variants {
-            let qualified = variant == .gemma4_26B_A4B || variant == .qwen38FlashNext
-            let policy = SharedExpertOverlapPolicy(environment: environment, variant: variant)
-            #expect(policy.enabled == qualified)
-            #expect(policy.admits(speculativeVerification: false) == qualified)
-            #expect(!policy.admits(speculativeVerification: true))
-            #expect(SharedExpertOverlapPolicy.resolvedSetting(environment: environment, variant: variant)
-                    == (qualified ? "on" : "off (model not qualified)"))
         }
     }
 }

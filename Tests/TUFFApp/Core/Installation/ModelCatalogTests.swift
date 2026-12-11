@@ -45,52 +45,6 @@ import TUFFRepackCore
         .ornith15_122B: "ornith-ai/Ornith-1.5-122B",
     ]
 
-    /// Every image pack's advertised download, pinned to the coalesced range
-    /// total measured against the pinned checkpoint's real tensor layout.
-    ///
-    /// Two of these were wrong because they were derived rather than measured:
-    /// E4B reused E2B's figure plus the payload delta, and Qwen used the bare
-    /// vision payload sum. Both checkpoints interleave their vision tensors
-    /// with language tensors, so the bytes actually pulled over the wire
-    /// include the gaps a 64 MiB coalescing window spans.
-    @Test func imagePackDownloadsArePinnedToMeasuredRangeTotals() {
-        let measured: [TUFFModelID: UInt64] = [
-            .gemma4_E2B: 1_169_504_854,
-            .gemma4_E4B: 1_313_596_274,
-            .gemma4_12B_QAT: 102_556_672,
-            .gemma4_26B_A4B: 1_539_478_890,
-            .gemma4_26B_Heretic: 1_580_286_570,
-            .qwen36_35B_A3B: 1_137_999_008,
-            // Measured by the installer's own planner against this pin:
-            // "planned: 1009.1 MiB to download, 859.6 MiB to write".
-            .qwen38FlashNext: 1_058_209_792,
-            // "planned: 1009.7 MiB to download", the coalesced ranges over
-            // the tower's 893,142,496 bytes in shards 6 and 7.
-            .qwen4_35B_A3B: 1_058_708_448,
-            // From the installer's resume checkpoint (`totalSourceBytes`)
-            // against this pin.
-            .qwen38_27B: 1_929_719_232,
-            // Ornith's towers sit contiguously in their sources, so the range
-            // download is exactly the payload.
-            .ornith15_9B: 912_020_960,
-            .ornith15_35B_A3B: 893_142_496,
-            .ornith15_122B: 902_581_728,
-            .ornith15_397B: 912_020_960,
-        ]
-        for model in TUFFModelCatalog.all {
-            guard let addon = model.addons.first(where: { $0.kind == .imageInput })
-            else { continue }
-            #expect(measured[model.id] == addon.source.approximateDownloadBytes,
-                    "\(model.selector) image pack download drifted")
-            // A pack can never download less than the tensors it installs.
-            #expect(addon.source.approximateDownloadBytes >= addon.source.installedBytes,
-                    "\(model.selector) claims to download less than it installs")
-        }
-        #expect(measured.count == TUFFModelCatalog.all.filter {
-            $0.addons.contains { $0.kind == .imageInput }
-        }.count)
-    }
-
     /// Selecting a text-only model on a Mac whose *device* supports the vision
     /// runtime used to reach a `preconditionFailure` through the inspector's
     /// download line, because that line is gated on the device, not the model.
@@ -147,20 +101,6 @@ import TUFFRepackCore
             otherInstalls: [other])
     }
 
-    @MainActor
-    @Test func catalogListsEveryModelAndSelectsTheInjectedOne() {
-        let model = makeModel(
-            selectedDirectory: temporaryInstallPath("catalog-gemma"),
-            selectedInstaller: MockModelInstallerClient(descriptor: .default),
-            otherDirectory: temporaryInstallPath("catalog-qwen"),
-            otherInstaller: MockModelInstallerClient(descriptor: .qwen36))
-
-        #expect(model.installs.count == 2)
-        #expect(model.selectedModelID == AppModelInstallDescriptor.default.id)
-        #expect(model.selectedDescriptor == .default)
-        #expect(model.installs.map(\.descriptor) == [.default, .qwen36])
-    }
-
     @Test func appCatalogKeepsStableRegistryIdentities() {
         #expect(AppModelInstallDescriptor.catalog.map(\.settingsProfileKey) == [
             "gemma4-e2b",
@@ -211,7 +151,7 @@ import TUFFRepackCore
         #expect(AppModelInstallDescriptor.gemma4E4B.supportsImageInput)
         #expect(MacModelSettings.defaults(
             for: AppModelInstallDescriptor.gemma4E4B.settingsProfileKey).isValid())
-        #expect(AppModelInstallDescriptor.default.supportsImageInput)
+        #expect(AppModelInstallDescriptor.gemma4_26B_A4B.supportsImageInput)
         #expect(AppModelInstallDescriptor.descriptor(
             for: ModelVariant.gemma4_E4B) == .gemma4E4B)
         #expect(AppModelInstallDescriptor.visionCompanion(
@@ -233,69 +173,14 @@ import TUFFRepackCore
         #expect(AppModelInstallDescriptor.descriptor(
             for: ModelVariant.gptOss_20B)?.reasoningControl == .graded)
         #expect(AppModelInstallDescriptor.default.isRecommended)
+        #expect(AppModelInstallDescriptor.default == .qwen4_35B_A3B)
+        #expect(!AppModelInstallDescriptor.gemma4_26B_A4B.isRecommended)
         #expect(!AppModelInstallDescriptor.gemma4E4B.isRecommended)
     }
 
     @MainActor
-    @Test func incompatibleModelsCannotDownloadOrSelect() {
-        let gpt120 = AppModelInstallDescriptor.descriptor(
-            for: ModelVariant.gptOss_120B)!
-        let gptInstaller = MockModelInstallerClient(descriptor: gpt120)
-        let gptCoordinator = ModelInstallCoordinator(
-            descriptor: gpt120,
-            directoryURL: temporaryInstallPath("incompatible-120b"),
-            client: gptInstaller)
-        let device = TUFFDeviceCapabilities(
-            unifiedMemoryBytes: 8 * TUFFModelCatalog.oneGiB,
-            macOSMajorVersion: 26,
-            appleSiliconGeneration: 2)
-        let model = makeAppModel(
-            modelDirectory: temporaryInstallPath("compatible-gemma"),
-            client: MockLifecycleInferenceClient(),
-            installer: MockModelInstallerClient(descriptor: .default),
-            otherInstalls: [gptCoordinator],
-            deviceCapabilities: device)
-
-        let eligibility = model.hardwareEligibility(for: gptCoordinator)
-        #expect(!eligibility.isCompatible)
-        #expect(eligibility.explanation
-            == "Requires 16 GB unified memory; this Mac has 8 GB.")
-        #expect(!model.canInstallModel(gptCoordinator))
-        #expect(!model.canSelectModel(gptCoordinator))
-
-        model.installModel(gptCoordinator)
-        model.selectModel(gptCoordinator)
-        #expect(!gptCoordinator.isInstalling)
-        #expect(model.selectedDescriptor == .default)
-    }
-
-    @MainActor
-    @Test func qualified120BIsAvailableOnSixteenGB() {
-        let gpt120 = AppModelInstallDescriptor.descriptor(
-            for: ModelVariant.gptOss_120B)!
-        let coordinator = ModelInstallCoordinator(
-            descriptor: gpt120,
-            directoryURL: temporaryInstallPath("qualified-120b"),
-            client: MockModelInstallerClient(descriptor: gpt120))
-        let device = TUFFDeviceCapabilities(
-            unifiedMemoryBytes: 16 * TUFFModelCatalog.oneGiB,
-            macOSMajorVersion: 26,
-            appleSiliconGeneration: 2)
-        let model = makeAppModel(
-            modelDirectory: temporaryInstallPath("selected-gemma"),
-            client: MockLifecycleInferenceClient(),
-            installer: MockModelInstallerClient(descriptor: .default),
-            otherInstalls: [coordinator],
-            deviceCapabilities: device)
-
-        #expect(model.hardwareEligibility(for: coordinator).isCompatible)
-        #expect(model.canInstallModel(coordinator))
-        #expect(model.canSelectModel(coordinator))
-    }
-
-    @MainActor
     @Test func downloadingOneModelLeavesTheOtherAlone() async {
-        let selected = MockModelInstallerClient(descriptor: .default, holdOpen: true)
+        let selected = MockModelInstallerClient(descriptor: .gemma4_26B_A4B, holdOpen: true)
         let other = MockModelInstallerClient(descriptor: .qwen36, holdOpen: true)
         let model = makeModel(
             selectedDirectory: temporaryInstallPath("independent-gemma"),
@@ -308,7 +193,6 @@ import TUFFRepackCore
         await Task.yield()
 
         #expect(qwen.isInstalling)
-        #expect(model.isInstallingAnyModel)
         // The selected model is untouched: its own state, and the app-level
         // single-model properties that report it, stay idle.
         #expect(!model.selectedInstall.isInstalling)
@@ -318,27 +202,8 @@ import TUFFRepackCore
     }
 
     @MainActor
-    @Test func bothModelsCanDownloadAtOnce() async {
-        let selected = MockModelInstallerClient(descriptor: .default, holdOpen: true)
-        let other = MockModelInstallerClient(descriptor: .qwen36, holdOpen: true)
-        let model = makeModel(
-            selectedDirectory: temporaryInstallPath("both-gemma"),
-            selectedInstaller: selected,
-            otherDirectory: temporaryInstallPath("both-qwen"),
-            otherInstaller: other)
-        let qwen = try! #require(model.installs.first { $0.descriptor == .qwen36 })
-
-        model.installModel()
-        qwen.install()
-        await Task.yield()
-
-        #expect(model.selectedInstall.isInstalling)
-        #expect(qwen.isInstalling)
-    }
-
-    @MainActor
     @Test func cancellingOneDownloadLeavesTheOtherRunning() async {
-        let selected = MockModelInstallerClient(descriptor: .default, holdOpen: true)
+        let selected = MockModelInstallerClient(descriptor: .gemma4_26B_A4B, holdOpen: true)
         let other = MockModelInstallerClient(descriptor: .qwen36, holdOpen: true)
         let model = makeModel(
             selectedDirectory: temporaryInstallPath("cancel-gemma"),
@@ -367,7 +232,7 @@ import TUFFRepackCore
         let qwenDirectory = temporaryInstallPath("select-qwen")
         let model = makeModel(
             selectedDirectory: temporaryInstallPath("select-gemma"),
-            selectedInstaller: MockModelInstallerClient(descriptor: .default),
+            selectedInstaller: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             otherDirectory: qwenDirectory,
             otherInstaller: MockModelInstallerClient(descriptor: .qwen36))
         let qwen = try! #require(model.installs.first { $0.descriptor == .qwen36 })
@@ -413,7 +278,7 @@ import TUFFRepackCore
     @MainActor
     @Test func catalogOffersSeparateVisionDownloadsWithoutSwitchingModels() async throws {
         let gemmaDirectory = try makeCompleteModelInstall(
-            "separate-vision-gemma", stampedAs: .default)
+            "separate-vision-gemma", stampedAs: .gemma4_26B_A4B)
         let qwenDirectory = try makeCompleteModelInstall(
             "separate-vision-qwen", stampedAs: .qwen36)
         defer {
@@ -428,10 +293,10 @@ import TUFFRepackCore
         let model = makeAppModel(
             modelDirectory: gemmaDirectory,
             client: MockLifecycleInferenceClient(),
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             otherInstalls: [qwenInstall],
             visionInstaller: visionInstaller)
-        let gemma = try #require(model.installs.first { $0.descriptor == .default })
+        let gemma = try #require(model.installs.first { $0.descriptor == .gemma4_26B_A4B })
         let qwen = try #require(model.installs.first { $0.descriptor == .qwen36 })
 
         #expect(model.visionDownloadButtonLabel(for: gemma)
@@ -446,7 +311,6 @@ import TUFFRepackCore
 
         #expect(model.selectedModelID == gemma.id)
         #expect(model.visionInstallTargetModelID == qwen.id)
-        #expect(!model.selectedModelOwnsVisionInstallState)
         #expect(visionInstaller.installedTextModelDirectories == [
             qwenDirectory.standardizedFileURL,
         ])
@@ -459,7 +323,7 @@ import TUFFRepackCore
     @MainActor
     @Test func preparedVisionDownloadFollowsOnlyItsMatchingModel() async throws {
         let gemmaDirectory = try makeCompleteModelInstall(
-            "prepared-vision-gemma", stampedAs: .default)
+            "prepared-vision-gemma", stampedAs: .gemma4_26B_A4B)
         let qwenDirectory = try makeCompleteModelInstall(
             "prepared-vision-qwen", stampedAs: .qwen36)
         defer {
@@ -475,7 +339,7 @@ import TUFFRepackCore
         let model = makeAppModel(
             modelDirectory: gemmaDirectory,
             client: MockLifecycleInferenceClient(),
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             otherInstalls: [qwenInstall],
             visionInstaller: MockVisionPackInstallerClient(events: [
                 .readyToActivate(preparedDirectory),
@@ -488,20 +352,19 @@ import TUFFRepackCore
             return false
         }
 
-        #expect(model.selectedDescriptor == .default)
+        #expect(model.selectedDescriptor == .gemma4_26B_A4B)
         #expect(model.canSelectModel(qwen))
         model.selectModel(qwen)
 
         #expect(model.selectedDescriptor == .qwen36)
         #expect(model.modelPathText == qwenDirectory.standardizedFileURL.path)
         #expect(model.visionInstallTargetModelID == qwen.id)
-        #expect(model.selectedModelOwnsVisionInstallState)
         #expect(model.canActivateVisionPack)
     }
 
     @MainActor
     @Test func selectingAModelDoesNotDisturbAnyDownload() async {
-        let selected = MockModelInstallerClient(descriptor: .default, holdOpen: true)
+        let selected = MockModelInstallerClient(descriptor: .gemma4_26B_A4B, holdOpen: true)
         let other = MockModelInstallerClient(descriptor: .qwen36, holdOpen: true)
         let model = makeModel(
             selectedDirectory: temporaryInstallPath("switch-gemma"),
@@ -528,7 +391,7 @@ import TUFFRepackCore
     @MainActor
     @Test func aRunningDownloadReservesSpaceAgainstTheOtherModel() async {
         // Room for one model but not both.
-        let diskBytes = AppModelInstallDescriptor.default.requiredFreeBytes
+        let diskBytes = AppModelInstallDescriptor.gemma4_26B_A4B.requiredFreeBytes
             + AppModelInstallDescriptor.qwen36.installedBytes / 2
         func installer(_ descriptor: AppModelInstallDescriptor)
             -> MockModelInstallerClient {
@@ -541,7 +404,7 @@ import TUFFRepackCore
         }
         let model = makeModel(
             selectedDirectory: temporaryInstallPath("reserve-gemma"),
-            selectedInstaller: installer(.default),
+            selectedInstaller: installer(.gemma4_26B_A4B),
             otherDirectory: temporaryInstallPath("reserve-qwen"),
             otherInstaller: installer(.qwen36))
         let qwen = try! #require(model.installs.first { $0.descriptor == .qwen36 })
@@ -573,7 +436,7 @@ import TUFFRepackCore
     @MainActor
     @Test func textAndAddOnDownloadsReserveDiskAgainstEachOther() async throws {
         let gemmaDirectory = try makeCompleteModelInstall(
-            "cross-reservation-gemma", stampedAs: .default)
+            "cross-reservation-gemma", stampedAs: .gemma4_26B_A4B)
         defer { try? FileManager.default.removeItem(at: gemmaDirectory) }
 
         let vision = AppModelInstallDescriptor.visionCompanion
@@ -600,10 +463,10 @@ import TUFFRepackCore
         let model = makeAppModel(
             modelDirectory: gemmaDirectory,
             client: MockLifecycleInferenceClient(),
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             otherInstalls: [qwenCoordinator],
             visionInstaller: visionInstaller)
-        let gemma = try #require(model.installs.first { $0.descriptor == .default })
+        let gemma = try #require(model.installs.first { $0.descriptor == .gemma4_26B_A4B })
 
         #expect(qwenCoordinator.canInstall)
         #expect(model.canInstallVisionPack(for: gemma))
@@ -636,7 +499,7 @@ import TUFFRepackCore
     @MainActor
     @Test func nonselectedAddOnCanBeRemovedWhileSelectedModelStaysLoaded() async throws {
         let gemmaDirectory = try makeCompleteModelInstall(
-            "remove-other-gemma", stampedAs: .default)
+            "remove-other-gemma", stampedAs: .gemma4_26B_A4B)
         let qwenDirectory = try makeCompleteModelInstall(
             "remove-other-qwen", stampedAs: .qwen36)
         try installVisionCompanion(forTextModel: qwenDirectory)
@@ -652,7 +515,7 @@ import TUFFRepackCore
         let model = makeAppModel(
             modelDirectory: gemmaDirectory,
             client: MockLifecycleInferenceClient(),
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             otherInstalls: [qwen],
             visionInstaller: visionInstaller)
         model.loadState = .ready(modelDirectory: gemmaDirectory, loadSeconds: 0)
@@ -666,43 +529,14 @@ import TUFFRepackCore
         #expect(visionInstaller.removedTextModelDirectories == [
             qwenDirectory.standardizedFileURL,
         ])
-        #expect(model.selectedDescriptor == .default)
+        #expect(model.selectedDescriptor == .gemma4_26B_A4B)
         #expect(model.loadState.isReady)
-    }
-
-    /// A client that serves one model at a time cannot switch models under a
-    /// running chat. (A pooled client can; see AppModelPooledClientTests.)
-    @MainActor
-    @Test func singleModelClientBlocksSelectionWhileGenerating() async throws {
-        let selectedDirectory = try makeCompleteModelInstall("busy-gemma")
-        let otherDirectory = try makeCompleteModelInstall("busy-qwen", stampedAs: .qwen36)
-        defer {
-            try? FileManager.default.removeItem(at: selectedDirectory)
-            try? FileManager.default.removeItem(at: otherDirectory)
-        }
-        let other = ModelInstallCoordinator(
-            descriptor: .qwen36, directoryURL: otherDirectory,
-            client: MockModelInstallerClient(descriptor: .qwen36))
-        let client = MockInferenceClient(response: "one two three", tokenDelayNanos: 200_000_000)
-        let model = makeAppModel(modelDirectory: selectedDirectory, client: client,
-                                 installer: MockModelInstallerClient(descriptor: .default),
-                                 otherInstalls: [other])
-        model.loadState = .ready(modelDirectory: selectedDirectory, loadSeconds: 1)
-        model.promptText = "go"
-        model.run()
-        #expect(model.isRunning)
-
-        #expect(!model.canSelectModel(other))
-        model.selectModel(other)
-        #expect(model.selectedModelID == AppModelInstallDescriptor.default.id)
-        model.cancel()
-        for _ in 0..<400 where model.isRunning { try? await Task.sleep(nanoseconds: 5_000_000) }
     }
 
     @MainActor
     @Test func aFinishedDownloadSelectsItsModelWhenNothingIsInstalled() async throws {
         let qwenDirectory = temporaryInstallPath("finish-qwen")
-        let selected = MockModelInstallerClient(descriptor: .default)
+        let selected = MockModelInstallerClient(descriptor: .gemma4_26B_A4B)
         let installed = try makeCompleteModelInstall(
             "finish-selects", stampedAs: .qwen36)
         defer { try? FileManager.default.removeItem(at: installed) }

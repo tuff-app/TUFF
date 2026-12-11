@@ -23,6 +23,7 @@ Usage:
                        --vision-output <model.vision.gturbo>
   TUFFRepack --discard-partial
                        --vision-output <model.vision.gturbo>
+  TUFFRepack --mtp-head ... | --convert-mtp-head ...  (see TUFFRepack --mtp-head --help)
   TUFFRepack --help
 
 The installer streams the selected checkpoint (default: the supported Gemma 4
@@ -427,6 +428,9 @@ private func installPrism(_ arguments: Arguments, size: PrismRemoteInstaller.Siz
 }
 
 private func run(_ values: [String]) async -> Int32 {
+    if MTPHeadCommand.handles(values) {
+        return await MTPHeadCommand.run(values)
+    }
     let arguments: Arguments
     do {
         arguments = try Arguments.parse(values)

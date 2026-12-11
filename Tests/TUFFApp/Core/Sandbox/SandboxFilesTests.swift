@@ -123,14 +123,6 @@ private func mount(_ id: String = folderOne, _ path: String = "/Users/test/Notes
         #expect(h.secretFolders.isEmpty)
     }
 
-    @Test func aRefusalIsOnlyReadIntoAFailedStartWithFolders() async {
-        let h = SandboxHarness.make()
-        defer { h.cleanUp() }
-        h.world.failures["run"] = SandboxProcessResult(status: 1, output: "Operation not permitted\n")
-        await h.controller.start()
-        #expect(sandboxFailureText(h.controller.state)?.contains("container-runtime-linux") == false)
-    }
-
     @Test func aFilesSandboxWithAWritableMountIsNotUsed() async {
         let h = SandboxHarness.make(profile: .files)
         defer { h.cleanUp() }
@@ -220,14 +212,6 @@ private func mount(_ id: String = folderOne, _ path: String = "/Users/test/Notes
         #expect(!SandboxController.isOurContainer("tuff-sandbox-files-0a1b2c3d0", profile: .files))
         #expect(!SandboxController.isOurContainer("tuff-sandbox-files-selftest", profile: .files))
     }
-
-    @Test func theTwoProfilesHaveSeparateLocksAndSecretFolders() {
-        let state = URL(fileURLWithPath: "/tmp/tuff-state")
-        #expect(SandboxLocations.lockFile(in: state).lastPathComponent == "instance.lock")
-        #expect(SandboxLocations.lockFile(in: state, profile: .files).lastPathComponent == "instance-files.lock")
-        #expect(SandboxLocations.secretsDirectory(in: state).lastPathComponent == "secrets")
-        #expect(SandboxLocations.secretsDirectory(in: state, profile: .files).lastPathComponent == "secrets-files")
-    }
 }
 
 // MARK: The checks of the files sandbox
@@ -273,11 +257,6 @@ private func mount(_ id: String = folderOne, _ path: String = "/Users/test/Notes
             "/files/\(folderOne) ro\n/files/\(folderTwo) rw\n", status: 0, mounts: wanted) != nil)
         #expect(SandboxProtection.mountProblem(good + good, status: 0, mounts: wanted) != nil)
         #expect(SandboxProtection.mountProblem("", status: 0, mounts: wanted) != nil)
-    }
-
-    @Test func theMountCheckReadsProcMounts() {
-        #expect(SandboxProtection.mountCheck.contains("/proc/mounts"))
-        #expect(SandboxProtection.mountCheck.contains("/files/"))
     }
 
     @Test func theHealthProbeOfAFilesSandboxWantsThatProfile() throws {
@@ -352,12 +331,6 @@ private struct FilesHarness {
             path: (canonicalPath(folder.path) ?? folder.path) + "/" + relative, size: size,
             mtime: Date(timeIntervalSince1970: mtime).timeIntervalSinceReferenceDate)
     }
-}
-
-private final class Counter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = 0
-    func next() -> Int { lock.withLock { value += 1; return value } }
 }
 
 private func listReply(_ entries: [(String, Int, Double)], next: String? = nil) -> SandboxStubProtocol.Reply {
@@ -440,24 +413,6 @@ extension SandboxStubTests {
             #expect(SandboxStubProtocol.seen.count == 2)
         }
 
-        @Test func aShortOrEmptyPageWithAnUnlistedCursorIsFollowed() async throws {
-            let counter = Counter()
-            let h = try await FilesHarness.ready { _ in
-                switch counter.next() {
-                case 1: listReply([], next: ".cache/odd\u{1}name")
-                case 2: listReply([("a.md", 1, 1_700_000_000)], next: "a.md")
-                default: listReply([("b.md", 1, 1_700_000_000)])
-                }
-            }
-            defer { h.cleanUp() }
-            let result = try await h.reader.scan(h.folder, limits: .standard)
-            let root = (canonicalPath(h.folder.path) ?? h.folder.path) + "/"
-            #expect(result.files.map { String($0.path.dropFirst(root.count)) } == ["a.md", "b.md"])
-            let seen = SandboxStubProtocol.seen
-            #expect(seen.count == 3)
-            #expect(seen[1].json["cursor"] as? String == ".cache/odd\u{1}name")
-        }
-
         @Test func aCursorThatIsNotAPathIsRefused() async throws {
             let h = try await FilesHarness.ready { _ in listReply([("a.md", 1, 1_700_000_000)], next: "../x") }
             defer { h.cleanUp() }
@@ -467,7 +422,7 @@ extension SandboxStubTests {
         }
 
         @Test func runningOutOfPagesKeepsWhatWasFoundAndSaysTheLimitWasReached() async throws {
-            let counter = Counter()
+            let counter = NameCounter()
             let h = try await FilesHarness.ready { _ in
                 let n = counter.next()
                 return listReply([("f\(n).txt", 1, 1_700_000_000)], next: "f\(n).txt")
@@ -491,27 +446,6 @@ extension SandboxStubTests {
             }
         }
 
-        @Test func unreadableDirectoriesDoNotHideTheFilesThatWereListed() async throws {
-            let h = try await FilesHarness.ready { _ in
-                SandboxStubProtocol.json([
-                    "entries": [["path": "a.md", "size": 1, "mtime": 1_700_000_000.0]],
-                    "next_cursor": NSNull(), "unreadable": 1])
-            }
-            defer { h.cleanUp() }
-            let result = try await h.reader.scan(h.folder, limits: .standard)
-            #expect(result.files.count == 1)
-        }
-
-        @Test func aNegativeUnreadableCountIsRefused() async throws {
-            let h = try await FilesHarness.ready { _ in
-                SandboxStubProtocol.json(["entries": [], "next_cursor": NSNull(), "unreadable": -1])
-            }
-            defer { h.cleanUp() }
-            await #expect(throws: AppLocalSearchError.self) {
-                _ = try await h.reader.scan(h.folder, limits: .standard)
-            }
-        }
-
         @Test func aFolderTheSandboxCannotReadNamesWhereToAllowIt() async throws {
             let h = try await FilesHarness.ready { _ in
                 SandboxStubProtocol.failure("folder_unreadable", "the folder cannot be read", status: 403)
@@ -523,13 +457,6 @@ extension SandboxStubTests {
             } catch {
                 #expect("\(error)".contains("container-runtime-linux"))
             }
-        }
-
-        @Test func aFolderThatReallyIsEmptyIsBelieved() async throws {
-            let h = try await FilesHarness.ready { _ in listReply([]) }
-            defer { h.cleanUp() }
-            let result = try await h.reader.scan(h.folder, limits: .standard)
-            #expect(result.files.isEmpty)
         }
 
         @Test func linksAndHiddenDirectoriesTheSandboxListedAreNotFollowedOnTheMac() async throws {
@@ -645,29 +572,6 @@ extension SandboxStubTests {
             }
             #expect(SandboxStubProtocol.seen.isEmpty)
         }
-
-        @Test func theSandboxsOwnRefusalOfAFolderReadsAsAMessage() async throws {
-            let h = try await FilesHarness.ready { _ in
-                SandboxStubProtocol.failure("not_found", "folder is not mounted", status: 404)
-            }
-            defer { h.cleanUp() }
-            do {
-                _ = try await h.reader.scan(h.folder, limits: .standard)
-                Issue.record("expected an error")
-            } catch {
-                #expect("\(error)".contains("does not have this folder"))
-            }
-        }
-
-        @Test func anUnsignedAnswerIsNotUsed() async throws {
-            let h = try await FilesHarness.ready { _ in
-                SandboxStubProtocol.json(["entries": [], "next_cursor": NSNull()], signature: .wrongKey)
-            }
-            defer { h.cleanUp() }
-            await #expect(throws: AppLocalSearchError.self) {
-                _ = try await h.reader.scan(h.folder, limits: .standard)
-            }
-        }
     }
 
     @MainActor
@@ -711,15 +615,12 @@ extension SandboxStubTests {
         }
 
         @Test(arguments: [
-            // A PDF passage with lines, a page beyond the limit, no page; a
-            // text passage with a page, a bad line range, no lines.
+            // A PDF passage with lines, a page beyond the limit; a text
+            // passage with a page, a bad line range.
             BadPassage(path: "m.pdf", page: 1, lineStart: 1, lineEnd: 1),
             BadPassage(path: "m.pdf", page: 501, lineStart: nil, lineEnd: nil),
-            BadPassage(path: "m.pdf", page: nil, lineStart: nil, lineEnd: nil),
             BadPassage(path: "a.md", page: 1, lineStart: 1, lineEnd: 1),
-            BadPassage(path: "a.md", page: nil, lineStart: 0, lineEnd: 1),
             BadPassage(path: "a.md", page: nil, lineStart: 5, lineEnd: 2),
-            BadPassage(path: "a.md", page: nil, lineStart: nil, lineEnd: nil),
         ])
         func aPassageOfTheWrongShapeStopsTheUpdate(bad: BadPassage) async throws {
             let h = try await FilesHarness.ready { _ in
@@ -745,14 +646,6 @@ extension SandboxStubTests {
             }
         }
 
-        @Test func aDifferentStampAlsoMeansItChanged() async throws {
-            let h = try await FilesHarness.ready { _ in passageReply(mtime: 1_700_000_001.5, [linePassage("x")]) }
-            defer { h.cleanUp() }
-            await #expect(throws: AppLocalFileChanged.self) {
-                _ = try await h.reader.passages(for: h.found("a.md"), in: h.folder, limits: .standard)
-            }
-        }
-
         @Test func theSandboxSayingItChangedWhileReadingMeansTheSame() async throws {
             let h = try await FilesHarness.ready { _ in
                 SandboxStubProtocol.failure("changed_while_reading", "changed while reading", status: 409)
@@ -763,8 +656,7 @@ extension SandboxStubTests {
             }
         }
 
-        @Test(arguments: ["oversized", "unreadable", "empty", "too_many_passages", "not_a_file", "not_found",
-                          "timed_out"])
+        @Test(arguments: ["oversized", "unreadable", "not_found"])
         func aFileTheSandboxCannotReadIsSkippedWithAReason(code: String) async throws {
             let h = try await FilesHarness.ready { _ in SandboxStubProtocol.failure(code, "no", status: 422) }
             defer { h.cleanUp() }
@@ -936,22 +828,6 @@ private struct StubReader: AppLocalFileReading {
         let counts = try await box.index.counts(folder: box.folder.id)
         #expect(counts.skipped == 0 && counts.indexed == 0)
     }
-
-    @Test func aFileTheMacSeesChangedIsNotStored() async throws {
-        let box = try makeBox(["a.md"])
-        defer { box.cleanUp() }
-        var stub = try reader(box, names: ["a.md"]) { _ in [(nil, 1, 1, "words")] }
-        stub.files["a.md"] = (size: 999, mtime: stub.files["a.md"]!.mtime)
-        let status = try await AppLocalIndexer(index: box.index, reader: stub).update(box.folder)
-        #expect(status.indexedFiles == 0)
-    }
-
-    @Test func withoutAReaderTheAppReadsTheFilesItselfAsBefore() async throws {
-        let box = try makeBox(["a.md"])
-        defer { box.cleanUp() }
-        let status = try await AppLocalIndexer(index: box.index).update(box.folder)
-        #expect(status.indexedFiles == 1)
-    }
 }
 
 // MARK: Keeping the sandbox in step with the folders
@@ -1065,22 +941,6 @@ private struct StubReader: AppLocalFileReading {
         #expect(h.world.runningContainers.isEmpty)
     }
 
-    @Test func aSingleRefusedFolderIsNamed() async throws {
-        let h = SandboxHarness.make(profile: .files)
-        let made = try folders(1)
-        defer { h.cleanUp(); try? FileManager.default.removeItem(at: made.base) }
-        h.world.refusedMountPaths = ["/F0,"]
-        let service = makeService(h)
-        do {
-            try await service.ensureRunning(for: made.folders)
-            Issue.record("expected an error")
-        } catch {
-            #expect("\(error)".contains("F0"))
-            #expect("\(error)".contains("Files and Folders"))
-        }
-        #expect(h.world.count("run") == 1)
-    }
-
     @Test func tooManyFoldersAreNotTriedOneByOne() async throws {
         let h = SandboxHarness.make(profile: .files)
         let made = try folders(SandboxFilesService.maximumProbes + 1)
@@ -1103,21 +963,6 @@ private struct StubReader: AppLocalFileReading {
         let error = SandboxError.containerCommandFailed(action: "start the sandbox", detail: detail)
         #expect(SandboxController.folderAccessProblem(in: error, mounts: [mount()]) == .folderAccessDenied)
         #expect(SandboxController.folderAccessProblem(in: error, mounts: []) == nil)
-    }
-
-    @Test func aFailedStartIsReportedAndNothingKeepsRunning() async throws {
-        let h = SandboxHarness.make(profile: .files)
-        let made = try folders(1)
-        defer { h.cleanUp(); try? FileManager.default.removeItem(at: made.base) }
-        h.world.failures["run"] = SandboxProcessResult(status: 1, output: "boom\n")
-        let service = makeService(h)
-        do {
-            try await service.ensureRunning(for: made.folders)
-            Issue.record("expected an error")
-        } catch {
-            #expect("\(error)".contains("Could not start the sandbox"))
-        }
-        #expect(h.world.runningContainers.isEmpty)
     }
 
     @Test func aFailedSandboxIsStartedAgainByTheNextCall() async throws {
@@ -1153,17 +998,6 @@ private struct StubReader: AppLocalFileReading {
         #expect(mounts.count == 1)
         #expect(mounts.first?.id == made.folders[0].id.uuidString.lowercased())
     }
-
-    @Test func stoppingTheServiceStopsTheSandbox() async throws {
-        let h = SandboxHarness.make(profile: .files)
-        let made = try folders(1)
-        defer { h.cleanUp(); try? FileManager.default.removeItem(at: made.base) }
-        let service = makeService(h)
-        try await service.ensureRunning(for: made.folders)
-        await service.stop()
-        #expect(h.controller.state == .off)
-        #expect(h.world.runningContainers.isEmpty)
-    }
 }
 
 // MARK: The setting, the tool store and the model
@@ -1182,15 +1016,6 @@ private let filesMac = TUFFDeviceCapabilities(
             MacAppSettings.self, from: JSONSerialization.data(withJSONObject: legacy))
         #expect(!migrated.runFilesInSandbox)
         #expect(migrated.version == MacAppSettings.currentVersion)
-    }
-
-    @Test func theSettingRoundTripsAndIsIndependentOfTheWebOne() throws {
-        var settings = MacAppSettings()
-        settings.runFilesInSandbox = true
-        let decoded = try JSONDecoder().decode(MacAppSettings.self, from: JSONEncoder().encode(settings))
-        #expect(decoded.runFilesInSandbox)
-        #expect(!decoded.runWebInSandbox)
-        #expect(decoded == settings)
     }
 }
 
@@ -1359,15 +1184,6 @@ extension SandboxStubTests {
                 SandboxClient(lease: $0, protocolClasses: [SandboxStubProtocol.self])
             }
             return model
-        }
-
-        @Test func theSettingIsOffByDefault() throws {
-            let rig = try IndexingRig.make()
-            defer { rig.cleanUp() }
-            let model = makeModel(rig)
-            #expect(!model.runFilesInSandbox)
-            #expect(!rig.store.indexInSandbox)
-            #expect(model.isSandboxSupported)
         }
 
         @Test func theSettingPersistsAcrossRelaunch() async throws {

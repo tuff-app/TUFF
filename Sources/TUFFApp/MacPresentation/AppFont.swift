@@ -64,7 +64,6 @@ public struct AppFont: Equatable, Sendable {
     private var weightOverride: Font.Weight?
     private var design: Font.Design?
     private var isBold = false
-    private var isItalic = false
     private var usesMonospacedDigits = false
 
     private init(base: Base) { self.base = base }
@@ -74,10 +73,8 @@ public struct AppFont: Equatable, Sendable {
     public static let title2 = AppFont(base: .style(.title2))
     public static let title3 = AppFont(base: .style(.title3))
     public static let headline = AppFont(base: .style(.headline))
-    public static let subheadline = AppFont(base: .style(.subheadline))
     public static let body = AppFont(base: .style(.body))
     public static let callout = AppFont(base: .style(.callout))
-    public static let footnote = AppFont(base: .style(.footnote))
     public static let caption = AppFont(base: .style(.caption))
     public static let caption2 = AppFont(base: .style(.caption2))
 
@@ -107,12 +104,6 @@ public struct AppFont: Equatable, Sendable {
     public func bold() -> AppFont {
         var font = self
         font.isBold = true
-        return font
-    }
-
-    public func italic() -> AppFont {
-        var font = self
-        font.isItalic = true
         return font
     }
 
@@ -150,7 +141,6 @@ public struct AppFont: Equatable, Sendable {
         var font = Font.system(
             size: basePointSize * scale, weight: weight, design: design)
         if usesMonospacedDigits { font = font.monospacedDigit() }
-        if isItalic { font = font.italic() }
         return font
     }
 }

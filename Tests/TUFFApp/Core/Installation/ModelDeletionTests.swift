@@ -24,7 +24,7 @@ import TUFFRepackCore
         defer { try? FileManager.default.removeItem(at: directory) }
         let client = MockModelInstallerClient()
         let coordinator = ModelInstallCoordinator(
-            descriptor: .default,
+            descriptor: .gemma4_26B_A4B,
             directoryURL: directory.appendingPathComponent("missing.gturbo"),
             client: client)
 
@@ -155,7 +155,7 @@ import TUFFRepackCore
             defer { try? FileManager.default.removeItem(at: gemmaRoot) }
             let model = makeAppModel(
                 modelDirectory: gemmaRoot.appendingPathComponent("gemma.gturbo"),
-                installer: MockModelInstallerClient(descriptor: .default),
+                installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
                 otherInstalls: [qwen],
                 deletionCleanup: AppModelDeletionCleanup(
                     releaseFromBackgroundAPI: { _ in serverReleases },

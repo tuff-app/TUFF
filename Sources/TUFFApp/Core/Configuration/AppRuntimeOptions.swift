@@ -34,13 +34,6 @@ public enum AppModelVerification: String, CaseIterable, Sendable, Identifiable {
 
     public var id: String { rawValue }
 
-    public var label: String {
-        switch self {
-        case .fullSha256: return "Full SHA-256"
-        case .trustedInstall: return "Trust verified install"
-        }
-    }
-
     package var runtimeValue: ModelIntegrityPolicy {
         switch self {
         case .fullSha256: return .fullSha256
@@ -117,16 +110,6 @@ public struct AppRuntimeOptions: Equatable, Sendable {
         let prefill = prefillEnabled ? "prefill \(prefillChunkTokens)" : "prefill off"
         let verification = modelVerification == .fullSha256 ? "full SHA-256" : "trusted receipt"
         return "Cache \(expertCacheSlots) \(expertCachePolicy.label), \(prefill), FP16 KV, RDADVISE \(rdadvisePolicy.label.lowercased()), \(verification)"
-    }
-
-    public static func slotsLabel(for slots: Int) -> String {
-        switch slots {
-        case 8: "8, -0.8 GB"
-        case 16: "16, Default"
-        case 24: "24, +0.8 GB"
-        case 32: "32, +1.61 GB"
-        default: "\(slots)"
-        }
     }
 
     public func resolvedRuntimeConfiguration(forceLogitsHead: Bool) throws -> RuntimeConfiguration {

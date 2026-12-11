@@ -40,15 +40,6 @@ import Testing
         #expect(copy.contains("let answer = 42"))
     }
 
-    /// The reason the second button exists: the same answer has to reach the
-    /// pasteboard as two different strings.
-    @Test func theTwoFormatsDisagreeOnAMarkdownAnswer() {
-        let renderer = ResponseMarkdownRenderer()
-
-        #expect(AnswerCopyFormat.text.pasteboardText(for: Self.answer, renderer: renderer)
-            != AnswerCopyFormat.markdown.pasteboardText(for: Self.answer, renderer: renderer))
-    }
-
     /// An answer with no Markdown in it is the one case where they agree, and
     /// neither may mangle it.
     @Test func plainProseIsUnchangedByEitherFormat() {
@@ -57,12 +48,5 @@ import Testing
 
         #expect(AnswerCopyFormat.text.pasteboardText(for: prose, renderer: renderer) == prose)
         #expect(AnswerCopyFormat.markdown.pasteboardText(for: prose, renderer: renderer) == prose)
-    }
-
-    @Test func anEmptyAnswerCopiesAsNothing() {
-        let renderer = ResponseMarkdownRenderer()
-
-        #expect(AnswerCopyFormat.text.pasteboardText(for: "", renderer: renderer).isEmpty)
-        #expect(AnswerCopyFormat.markdown.pasteboardText(for: "", renderer: renderer).isEmpty)
     }
 }

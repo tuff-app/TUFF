@@ -39,6 +39,10 @@ public struct AppGenerationRequest: Equatable, Sendable {
     /// Auto refuses to silently remove history when its token estimate was low.
     public var preservesFullHistory: Bool
     public var ignoreEOS: Bool
+    /// Whether the engine may speculate on a greedy reply (multi-token
+    /// prediction or prompt lookup). False runs plain decode. The output is
+    /// the same either way.
+    public var automaticSpeculation: Bool = true
 
     public init(modelDirectory: URL,
                 prompt: String,

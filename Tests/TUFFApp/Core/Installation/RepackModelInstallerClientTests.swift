@@ -70,15 +70,10 @@ import Testing
         }
     }
 
-    @Test func rejectsUInt64MaxCheckpointDestinationBytes() throws {
+    /// UInt64.max, a sum that overflows, and a total above the installed model.
+    @Test func rejectsImpossibleCheckpointDestinationBytes() throws {
         try expectCorruptCheckpoint(destinationBytes: [UInt64.max])
-    }
-
-    @Test func rejectsCheckpointDestinationByteOverflow() throws {
         try expectCorruptCheckpoint(destinationBytes: [UInt64.max, 1])
-    }
-
-    @Test func rejectsCheckpointDestinationBytesAboveInstalledModel() throws {
         try expectCorruptCheckpoint(destinationBytes: [101])
     }
 

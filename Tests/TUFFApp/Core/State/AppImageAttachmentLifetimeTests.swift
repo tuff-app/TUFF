@@ -7,26 +7,9 @@ import TUFFEngine
 /// Who owns a staged image file, and when it is deleted. Every case here used
 /// to leak a full-size copy or delete one that was still on screen.
 @Suite(.serialized) struct AppImageAttachmentLifetimeTests {
-    /// `addImages` is gated on the vision runtime, and it is the only way in:
-    /// `imageAttachments` is read-only from outside, which is what keeps the
-    /// ownership rules in one place.
-    private func withVisionEnabled<T>(_ body: () throws -> T) rethrows -> T {
-        let previous = ProcessInfo.processInfo.environment[
-            "TUFF_VISION_RUNTIME"]
-        setenv("TUFF_VISION_RUNTIME", "1", 1)
-        defer {
-            if let previous {
-                setenv("TUFF_VISION_RUNTIME", previous, 1)
-            } else {
-                unsetenv("TUFF_VISION_RUNTIME")
-            }
-        }
-        return try body()
-    }
-
     @MainActor
     private func attach(_ model: AppModel, _ urls: [URL]) async {
-        withVisionEnabled { model.addImages(urls) }
+        model.addImages(urls)
         let deadline = Date().addingTimeInterval(5)
         while model.isAddingImages, Date() < deadline {
             try? await Task.sleep(nanoseconds: 5_000_000)
@@ -74,6 +57,8 @@ import TUFFEngine
         await attach(model, [good, missing])
 
         #expect(model.imageAttachments.isEmpty)
+        #expect(!model.isAddingImages,
+                "a failed staging batch left the counter above zero")
         #expect(model.imageAttachmentError != nil, "the failure must be reported")
         #expect(stagedFileCount(store) == 0,
                 "the images staged before the failure were orphaned")
@@ -134,46 +119,18 @@ import TUFFEngine
         let shown = try #require(model.outputImageAttachments.first)
         #expect(try Data(contentsOf: shown.fileURL) == Data("fixture".utf8))
 
-        for _ in 0..<200 where model.isRunning {
+        for _ in 0..<400 where model.isRunning {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
+        // The request must point at the transcript's copies, not at the
+        // composer's paths that `.clear` has just unlinked.
+        #expect(model.error == nil,
+                "the run could not open the images the composer had just deleted")
+        #expect(!model.outputText.isEmpty, "the run produced nothing")
         // Clearing the transcript is what finally frees them.
         model.clearOutput()
         #expect(model.outputImageAttachments.isEmpty)
         #expect(stagedFileCount(store) == 0)
-    }
-
-    /// What the test above could not see. It asserted the composer was emptied
-    /// and the transcript still rendered, both of which were true while every
-    /// image run under this setting failed: the request still pointed at the
-    /// composer's paths, and `.clear` unlinked them before the run opened them.
-    /// The transcript's copies are hard links at *different* paths, so they
-    /// never covered for it. Fails on the old code now that the mock opens what
-    /// it is handed.
-    @MainActor
-    @Test func aClearedPromptLeavesTheRunAbleToOpenItsImages() async throws {
-        let (root, store) = makeStore()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let source = try writeSource(root, "source.png", "fixture")
-
-        let directory = try makeVisionReadyModelInstall("lifetime-clear-runs")
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let client = MockInferenceClient(response: "answer", tokenDelayNanos: 1)
-        let model = makeAppModel(modelDirectory: directory, client: client,
-                             attachmentStore: store)
-        model.loadState = .ready(modelDirectory: directory, loadSeconds: 1)
-        model.sentPromptBehavior = .clear
-        await attach(model, [source])
-        model.promptText = "describe it"
-        model.maxNewTokensOverride = 1
-        model.run()
-
-        for _ in 0..<400 where model.isRunning {
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
-        #expect(model.error == nil,
-                "the run could not open the images the composer had just deleted")
-        #expect(!model.outputText.isEmpty, "the run produced nothing")
     }
 
     /// Without its own reference nothing guarantees the files outlive the
@@ -236,9 +193,7 @@ import TUFFEngine
 
         let promises = root.appendingPathComponent("promises", isDirectory: true)
         let dropped = try writeSource(promises, "dropped.png", "promised")
-        withVisionEnabled {
-            model.addImages([dropped], discardingSourceDirectory: promises)
-        }
+        model.addImages([dropped], discardingSourceDirectory: promises)
 
         #expect(model.imageAttachmentError != nil,
                 "the drop vanished with nothing said about it")
@@ -265,7 +220,7 @@ import TUFFEngine
         model.promptText = "describe it"
         #expect(model.canRun)
 
-        withVisionEnabled { model.addImages([source]) }
+        model.addImages([source])
         #expect(model.isAddingImages)
         #expect(!model.canRun,
                 "a run could start while its own images were still being copied")
@@ -301,8 +256,8 @@ import TUFFEngine
         }
 
         // Both batches admit themselves against a composer that is still empty.
-        withVisionEnabled { model.addImages(first) }
-        withVisionEnabled { model.addImages(second) }
+        model.addImages(first)
+        model.addImages(second)
 
         let deadline = Date().addingTimeInterval(10)
         while model.isAddingImages, Date() < deadline {
@@ -394,20 +349,6 @@ import TUFFEngine
 /// dragged from one that only promises to write the bytes later. Both used to
 /// be refused with an instruction to go and find a file.
 @Suite(.serialized) struct AppPastedImageTests {
-    private func withVisionEnabled<T>(_ body: () throws -> T) rethrows -> T {
-        let previous = ProcessInfo.processInfo.environment[
-            "TUFF_VISION_RUNTIME"]
-        setenv("TUFF_VISION_RUNTIME", "1", 1)
-        defer {
-            if let previous {
-                setenv("TUFF_VISION_RUNTIME", previous, 1)
-            } else {
-                unsetenv("TUFF_VISION_RUNTIME")
-            }
-        }
-        return try body()
-    }
-
     private func makeStore() -> (root: URL, store: AppImageAttachmentStore) {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("pasted-\(UUID().uuidString)", isDirectory: true)
@@ -415,7 +356,7 @@ import TUFFEngine
             directoryURL: root.appendingPathComponent("staged", isDirectory: true)))
     }
 
-    @Test func stagingBytesProducesTheSameSealedCopyAsAFile() throws {
+    @Test func stagingBytesProducesTheSameSealedAndBoundedCopyAsAFile() throws {
         let (root, store) = makeStore()
         defer { try? FileManager.default.removeItem(at: root) }
         let bytes = Data("pretend png".utf8)
@@ -428,11 +369,8 @@ import TUFFEngine
             atPath: attachment.fileURL.path)
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o400,
                 "a pasted image must be sealed like any other")
-    }
 
-    @Test func pastedBytesAreBoundedTheSameWayAFileIs() throws {
-        let (root, store) = makeStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        // Pasted bytes are bounded the same way a file is.
         #expect(throws: VisionImageError.self) {
             _ = try store.stage(data: Data(), displayName: "empty.png")
         }
@@ -457,10 +395,8 @@ import TUFFEngine
         let capacity = model.maximumImageAttachments
 
         for index in 0..<(capacity + 1) {
-            withVisionEnabled {
-                model.addImageData(Data("image \(index)".utf8),
-                                   displayName: "Pasted image.png")
-            }
+            model.addImageData(Data("image \(index)".utf8),
+                               displayName: "Pasted image.png")
             let deadline = Date().addingTimeInterval(5)
             while model.isAddingImages, Date() < deadline {
                 try? await Task.sleep(nanoseconds: 5_000_000)
@@ -479,36 +415,6 @@ import TUFFEngine
 /// Add-images button with no tower behind it, and the failure only appeared
 /// when the user pressed Generate.
 @Suite(.serialized) struct AppImageAvailabilityTests {
-    private func withVisionEnabled<T>(_ body: () throws -> T) rethrows -> T {
-        let previous = ProcessInfo.processInfo.environment[
-            "TUFF_VISION_RUNTIME"]
-        setenv("TUFF_VISION_RUNTIME", "1", 1)
-        defer {
-            if let previous {
-                setenv("TUFF_VISION_RUNTIME", previous, 1)
-            } else {
-                unsetenv("TUFF_VISION_RUNTIME")
-            }
-        }
-        return try body()
-    }
-
-    @MainActor
-    @Test func imageInputNeedsTheCompanionAndNotJustTheFlag() throws {
-        let directory = try makeCompleteModelInstall("image-availability")
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = makeAppModel(modelDirectory: directory)
-        #expect(model.isModelInstalled)
-        #expect(!model.isVisionPackInstalled)
-
-        withVisionEnabled {
-            #expect(model.visionRuntimeEnabled)
-            #expect(!model.isImageInputAvailable,
-                    "the composer offered images with no companion installed")
-        }
-        #expect(!model.isImageInputAvailable)
-    }
-
     /// The app always releases the image tower after each image, so nothing in
     /// the UI can ask for the other policy. It used to be a Memory setting; the
     /// figure that would have justified it — about 1 GB of page cache held —
@@ -536,8 +442,6 @@ import TUFFEngine
             try? FileManager.default.removeItem(at: withPack)
             try? FileManager.default.removeItem(at: withoutPack)
         }
-        setenv("TUFF_VISION_RUNTIME", "1", 1)
-        defer { unsetenv("TUFF_VISION_RUNTIME") }
 
         #expect(makeAppModel(modelDirectory: withPack).isImageInputAvailable)
         #expect(!makeAppModel(modelDirectory: withoutPack).isImageInputAvailable)

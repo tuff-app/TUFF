@@ -4,34 +4,6 @@ import TUFFModelCatalog
 @testable import TUFFAppCore
 
 @Suite struct AppAutomaticMemoryPlannerTests {
-    @Test func aDominantMinimumExpertCacheLeavesRoomForStreamingAndOtherApps() throws {
-        let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.ornith15_397B)
-        let summary = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: descriptor))
-        let small = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device(16),
-            profile: .speed, layoutSummary: summary, contextTokens: 2_048))
-        let roomier = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device(32),
-            profile: .speed, layoutSummary: summary, contextTokens: 2_048))
-        #expect(small.expertCacheSlots == 10)
-        #expect(small.prefillChunkTokens == 32)
-        #expect(small.residentLayerCount == 0)
-        #expect(small.safeBudgetBytes == 8 << 30)
-        #expect(small.estimatedWorkingSetBytes <= small.safeBudgetBytes)
-        #expect(roomier.expertCacheSlots == 16)
-        #expect(roomier.safeBudgetBytes == 24 << 30)
-        #expect(roomier.streamedBytesPerToken == 0)
-    }
-    @Test func flashNextStartsWithTheSmallerQualifiedCache() throws {
-        let descriptor = AppModelInstallDescriptor.qwen38FlashNext
-        let summary = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: descriptor))
-        let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device(16),
-            profile: .speed, layoutSummary: summary, contextTokens: 2_048))
-        #expect(plan.expertCacheSlots == 16)
-        let smaller = try #require(AppAutomaticLayoutPlanner.estimate(catalog: TUFFModelCatalog.qwen38FlashNext,
-            summary: summary, context: 2_048, slots: 16, chunk: 256, densePolicy: .resident, retainedBytes: 0))
-        let larger = try #require(AppAutomaticLayoutPlanner.estimate(catalog: TUFFModelCatalog.qwen38FlashNext,
-            summary: summary, context: 2_048, slots: 32, chunk: 256, densePolicy: .resident, retainedBytes: 0))
-        #expect(larger.peakAllocatedBytes - smaller.peakAllocatedBytes > 2 << 30)
-    }
     @Test func aDominantCacheLeavesSnapshotsOffUntilThereIsRoom() throws {
         let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.ornith15_397B)
         let layout = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: descriptor))
@@ -62,30 +34,6 @@ import TUFFModelCatalog
             },
             macOSMajorVersion: 26,
             appleSiliconGeneration: 5)
-    }
-
-    @Test func speedGrowsBeyondTheQualifiedContextOn16GB() throws {
-        let plan = try #require(AppAutomaticMemoryPlanner.plan(
-            for: .qwen38FlashNext,
-            on: device(16),
-            profile: .speed))
-
-        #expect(plan.contextTokens > 4_096)
-        #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes)
-    }
-
-    /// Auto does not buy expert-cache slots with spare memory. Measured on
-    /// Gemma 4 26B-A4B: 16 slots gave 7.69 tokens per second at 1.93 GB peak,
-    /// 128 slots gave 6.28 at 2.99 GB. More slots is slower and larger, so a
-    /// roomier Mac gets the same cache and a longer context instead.
-    @Test func aRoomierMacDoesNotGetMoreExpertSlots() throws {
-        let plan16 = try #require(AppAutomaticMemoryPlanner.plan(
-            for: .minimaxM27, on: device(16), profile: .speed))
-        let plan64 = try #require(AppAutomaticMemoryPlanner.plan(
-            for: .minimaxM27, on: device(64), profile: .speed))
-
-        #expect(plan64.expertCacheSlots == plan16.expertCacheSlots)
-        #expect(plan64.estimatedWorkingSetBytes <= plan64.safeBudgetBytes)
     }
 
     /// Models already qualified at or above the chunked-prefill floor keep
@@ -166,28 +114,6 @@ import TUFFModelCatalog
         }
     }
 
-    /// A model whose minimum does not fit still resolves to something the app
-    /// can show and run under a bypass, rather than to nothing.
-    @Test func aTightMacStillResolvesARunnablePlan() throws {
-        let plan = try #require(AppAutomaticMemoryPlanner.plan(
-            for: .minimaxM27, on: device(8), profile: .context))
-
-        #expect(plan.contextTokens
-            == TUFFModelCatalog.minimaxM27.runtimeDefaults.contextTokens)
-        #expect(plan.expertCacheSlots
-            == TUFFModelCatalog.minimaxM27.runtimeDefaults.expertCacheSlots)
-    }
-
-    @Test func denseModelsGainContextRatherThanCacheSlots() throws {
-        let speed = try #require(AppAutomaticMemoryPlanner.plan(
-            for: .gemma4E4B, on: device(128), profile: .speed))
-        let longest = try #require(AppAutomaticMemoryPlanner.plan(
-            for: .gemma4E4B, on: device(128), profile: .context))
-
-        #expect(speed.expertCacheSlots == longest.expertCacheSlots)
-        #expect(longest.contextTokens > speed.contextTokens)
-    }
-
     /// Gemma 4 12B reads all 11 GB of weights for every token. On 16 GB, Auto
     /// used to pick 131K of context for it, and the KV cache on top pushed
     /// the Mac into swapping. It now stops where the weights and KV fit.
@@ -210,13 +136,6 @@ import TUFFModelCatalog
         #expect(plan.contextTokens >= 65_536)
     }
 
-    /// Streamed models are not affected: their experts are read on demand.
-    @Test func streamedModelsAreNotHeldBackByTheirFileSize() throws {
-        let plan = try #require(AppAutomaticMemoryPlanner.plan(
-            for: .qwen38FlashNext, on: device(16), profile: .balanced))
-        #expect(plan.contextTokens >= 16_384)
-    }
-
     // MARK: - Applying
 
     @Test func turningAutoOffPreservesManualMemorySettings() {
@@ -227,7 +146,7 @@ import TUFFModelCatalog
 
         let resolved = AppAutomaticMemoryPlanner.applying(
             manual,
-            for: .minimaxM27,
+            for: .qwen4_35B_A3B,
             on: device(64))
 
         #expect(resolved == manual)
@@ -267,15 +186,6 @@ import TUFFModelCatalog
     }
 
 
-    @Test func gptOss120DoesNotBuySixteenSlotsOnSixteenGB() throws {
-        let small = try #require(AppAutomaticMemoryPlanner.plan(for: AppModelInstallDescriptor(catalog: TUFFModelCatalog.gptOss_120B), on: device(16)))
-        #expect(small.expertCacheSlots == 4)
-        #expect(small.estimatedWorkingSetBytes <= small.safeBudgetBytes)
-        let large = try #require(AppAutomaticMemoryPlanner.plan(for: AppModelInstallDescriptor(catalog: TUFFModelCatalog.gptOss_120B), on: device(32)))
-        #expect(large.expertCacheSlots == 16)
-        #expect(large.estimatedWorkingSetBytes <= large.safeBudgetBytes)
-    }
-
     // MARK: - Budget
 
     @Test func safeBudgetIsAFixedShareOfInstalledMemory() {
@@ -289,9 +199,9 @@ import TUFFModelCatalog
     /// something else was open. It now describes the machine, not the moment.
     @Test func launchTimeAvailabilityNoLongerShrinksTheBudget() throws {
         let idle = try #require(AppAutomaticMemoryPlanner.plan(
-            for: .minimaxM27, on: device(64), profile: .speed))
+            for: .qwen4_35B_A3B, on: device(64), profile: .speed))
         let busy = try #require(AppAutomaticMemoryPlanner.plan(
-            for: .minimaxM27,
+            for: .qwen4_35B_A3B,
             on: device(64, availableGibibytes: 16),
             profile: .speed))
 

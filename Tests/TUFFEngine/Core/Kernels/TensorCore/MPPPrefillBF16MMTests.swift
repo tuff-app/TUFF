@@ -13,7 +13,7 @@ import TUFFValidationSupport
 
     /// The batched BF16 projection matches a CPU reference, including a
     /// weight tensor that starts mid-word and rows that pick the 32-row tile.
-    @Test(arguments: [(70, 45, 192), (20, 96, 128), (129, 33, 64)])
+    @Test(arguments: [(70, 45, 192), (20, 96, 128)])
     func bf16ProjectionMatchesTheCPUReference(_ c: (Int, Int, Int)) throws {
         let (m, n, k) = c
         let context = try MetalContext()

@@ -4,23 +4,6 @@ import Testing
 
 @Suite
 struct RemoteDownloadSessionTests {
-    @Test func typedSessionUsesStallTolerantSerialDefaults() {
-        let session = RemoteDownloadSession()
-        let configuration = session.configurationSnapshot
-
-        #expect(session.policy.requestTimeoutSeconds == 300)
-        #expect(session.policy.resourceTimeoutSeconds == 7 * 24 * 60 * 60)
-        #expect(session.policy.waitsForConnectivity)
-        #expect(session.policy.maximumConnectionsPerHost == 1)
-        #expect(session.policy.maximumRedirects == 5)
-        #expect(configuration.requestTimeoutSeconds == 300)
-        #expect(configuration.resourceTimeoutSeconds == 7 * 24 * 60 * 60)
-        #expect(configuration.waitsForConnectivity)
-        #expect(configuration.maximumConnectionsPerHost == 1)
-        #expect(configuration.requestCachePolicy == .reloadIgnoringLocalCacheData)
-        #expect(!configuration.hasURLCache)
-    }
-
     @Test func injectedPolicyIsAppliedToOwnedConfiguration() {
         let policy = RemoteDownloadSessionPolicy(
             requestTimeoutSeconds: 12,

@@ -338,20 +338,6 @@ func servingTestRoot(_ name: String) throws -> URL {
         await owner.shutdown()
     }
 
-    @Test func mismatchedBuildIsNotAttachedTo() async throws {
-        let root = try servingTestRoot("build"); defer { try? FileManager.default.removeItem(at: root) }
-        let profile = try ServingHostProfile(
-            applicationSupportURL: root, bundleIdentifier: "test.tuff.build")
-        let owner = try ServingHostRuntime.startOwner(
-            profile: profile, buildIdentity: "tuff-old",
-            installed: ServerInstalledModels(modelsRoot: root))
-        #expect(throws: PrivateServingIPCError.incompatibleBuild(host: "tuff-old")) {
-            _ = try PrivateServingIPCConnection.connect(
-                profile: profile, clientID: try profile.clientID(), expectedBuildIdentity: "tuff-new")
-        }
-        await owner.shutdown()
-    }
-
     @Test func olderHostIsIdentifiedForTakeoverAndNewerIsNot() async throws {
         let root = try servingTestRoot("older"); defer { try? FileManager.default.removeItem(at: root) }
         let profile = try ServingHostProfile(applicationSupportURL: root, bundleIdentifier: "test.tuff.older")

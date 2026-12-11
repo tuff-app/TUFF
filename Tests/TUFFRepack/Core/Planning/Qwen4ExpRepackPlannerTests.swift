@@ -67,21 +67,6 @@ import Testing
         try body(configURL.path)
     }
 
-    @Test func pinnedSourceIsRecognized() {
-        let source = SupportedModelSource.named("qwen38-flash-next")
-        #expect(source?.repoID == "mlx-community/Qwen3.8-Flash-Next-4bit")
-        #expect(source?.revision == "07b5dc6c54600a359b87f1e53e7adf6351c72a2c")
-        #expect(source?.sourceIndexSHA256
-            == "3581f8d40a330d40009d0417359f5f75b7cf79e9f8fc48ba0b1461eabd43dd5f")
-        // The fingerprint table is keyed by model ID, so a colliding ID would
-        // trap at initialization rather than fail here.
-        #expect(SourceFingerprint.modelID(
-            forIndexSha256: source!.sourceIndexSHA256,
-            repoID: source!.repoID) == source!.modelID)
-        #expect(SupportedModelSource.named("flash-next")?.repoID == source?.repoID)
-        #expect(SupportedModelSource.named("qwen-flash")?.repoID == source?.repoID)
-    }
-
     @Test func configParsesIntoThePinnedArchitecture() throws {
         try withConfig(pinnedConfig()) { path in
             let arch = try ArchInfo.load(configPath: path)

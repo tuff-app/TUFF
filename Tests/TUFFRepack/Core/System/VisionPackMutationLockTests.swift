@@ -70,13 +70,6 @@ import Testing
         }
     }
 
-    /// The installer's own lock has no reader side, so it keeps the plain
-    /// wording; widening every busy message would have been a lie in that case.
-    @Test func theInstallerLockKeepsItsOwnWording() {
-        #expect(RepackError.installBusy(path: "/tmp/x.install.lock").description
-                == "another installer holds /tmp/x.install.lock")
-    }
-
     @Test func transactionLockCanCoexistWithRuntimeLeaseWithoutDeadlock() throws {
         let parent = FileManager.default.temporaryDirectory
             .appendingPathComponent("vision-lock-order-\(UUID().uuidString)")

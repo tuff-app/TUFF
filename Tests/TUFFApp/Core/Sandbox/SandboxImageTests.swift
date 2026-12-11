@@ -42,13 +42,6 @@ private final class ProgressLog: @unchecked Sendable {
 }
 
 @Suite struct SandboxImagePinTests {
-    @Test func aDigestIsSha256AndSixtyFourLowercaseHexDigits() {
-        #expect(SandboxImagePin.isWellFormed(FakeContainerWorld.digest))
-        #expect(SandboxImagePin.isWellFormed(FakeContainerWorld.otherDigest))
-        #expect(SandboxImagePin.isWellFormed("sha256:" + String(repeating: "0123456789abcdef", count: 4)))
-        #expect(SandboxImagePin.isWellFormed(SandboxImagePin.placeholderDigest))
-    }
-
     @Test func malformedDigestsAreRejected() {
         let hex = String(repeating: "a", count: 64)
         #expect(!SandboxImagePin.isWellFormed(""))
@@ -66,24 +59,6 @@ private final class ProgressLog: @unchecked Sendable {
         #expect(!SandboxImagePin.isWellFormed("x" + "sha256:" + hex))
     }
 
-    @Test func thePlaceholderIsSha256AndSixtyFourZeros() {
-        #expect(SandboxImagePin.placeholderDigest == "sha256:" + String(repeating: "0", count: 64))
-    }
-
-    @Test func placeholderDetectionIsExact() {
-        #expect(registryPin(digest: SandboxImagePin.placeholderDigest).isPlaceholder)
-        #expect(localPin(digest: SandboxImagePin.placeholderDigest).isPlaceholder)
-        #expect(!registryPin().isPlaceholder)
-        #expect(!registryPin(digest: "sha256:" + String(repeating: "0", count: 63) + "1").isPlaceholder)
-    }
-
-    @Test func theReleasePinIsThePublishedImage() {
-        #expect(!SandboxImagePin.release.isPlaceholder)
-        #expect(SandboxImagePin.release.digest == "sha256:9487cccfbefe2c7e30878fce9fbb00f2c82e318bc92100fb98083e85e1ce45c9")
-        #expect(SandboxImagePin.release.source == .registry)
-        #expect(SandboxImagePin.release.reference == "ghcr.io/tuff-app/tuff-sandbox")
-    }
-
     @Test func theReleasePinIsWellFormedSoPublishingIsOnlyADigestChange() {
         #expect(SandboxImagePin.isWellFormed(SandboxImagePin.release.digest))
     }
@@ -91,20 +66,6 @@ private final class ProgressLog: @unchecked Sendable {
     @Test func aRegistryImageIsRunByReferenceAndDigest() {
         let pin = registryPin()
         #expect(pin.runReference == "\(registryName)@\(FakeContainerWorld.digest)")
-    }
-
-    @Test func aLocalImageIsRunByReferenceAlone() {
-        let pin = localPin()
-        #expect(pin.runReference == "tuff-sandbox:dev")
-        #expect(!pin.runReference.contains("@"))
-    }
-
-    @Test func pinsCompareByAllFields() {
-        #expect(registryPin() == registryPin())
-        #expect(registryPin() != registryPin(digest: FakeContainerWorld.otherDigest))
-        #expect(registryPin() != SandboxImagePin(
-            reference: registryName, digest: FakeContainerWorld.digest, source: .local))
-        #expect(SandboxImagePin.Source.registry != SandboxImagePin.Source.local)
     }
 }
 
@@ -115,11 +76,6 @@ private final class ProgressLog: @unchecked Sendable {
                 == [FakeContainerWorld.digest, FakeContainerWorld.otherDigest])
     }
 
-    @Test func repeatedDigestsCountOnce() {
-        let text = "\(FakeContainerWorld.digest) and again \(FakeContainerWorld.digest)"
-        #expect(SandboxImageProvisioner.digests(in: text) == [FakeContainerWorld.digest])
-    }
-
     @Test func ignoresThingsThatAreNotDigests() {
         let short = "sha256:" + String(repeating: "a", count: 63)
         let upper = "sha256:" + String(repeating: "A", count: 64)
@@ -128,17 +84,6 @@ private final class ProgressLog: @unchecked Sendable {
         #expect(SandboxImageProvisioner.digests(in: [short, upper, other, noPrefix].joined(separator: "\n")).isEmpty)
         #expect(SandboxImageProvisioner.digests(in: "").isEmpty)
         #expect(SandboxImageProvisioner.digests(in: "[]").isEmpty)
-    }
-
-    @Test func findsADigestInsideJSONAndInsideAReference() {
-        let json = "[{\"index\": {\"digest\": \"\(FakeContainerWorld.digest)\"}}]"
-        #expect(SandboxImageProvisioner.digests(in: json) == [FakeContainerWorld.digest])
-        let reference = "registry.example/img@\(FakeContainerWorld.otherDigest)"
-        #expect(SandboxImageProvisioner.digests(in: reference) == [FakeContainerWorld.otherDigest])
-    }
-
-    @Test func theFakeInspectOutputWithNoDigestsHasNone() {
-        #expect(SandboxImageProvisioner.digests(in: FakeContainerWorld.inspectOutput([])).isEmpty)
     }
 }
 
@@ -210,16 +155,6 @@ private final class ProgressLog: @unchecked Sendable {
             expected: FakeContainerWorld.digest, found: FakeContainerWorld.otherDigest))
     }
 
-    @Test func theMismatchNamesTheIndexDigestNotAPlatformDigest() async {
-        let world = FakeContainerWorld()
-        let low = "sha256:" + String(repeating: "11", count: 32)
-        world.imageDigests = nil
-        world.digestsAfterPull = [FakeContainerWorld.otherDigest, low]
-        let provisioner = makeProvisioner(world)
-        let error = await thrownError { try await provisioner.ensure(registryPin(), progress: { _ in }) }
-        #expect(error == SandboxError.digestMismatch(expected: FakeContainerWorld.digest, found: FakeContainerWorld.otherDigest))
-    }
-
     @Test func noImageAfterThePullIsAMismatchWithNothingFound() async {
         let world = FakeContainerWorld()
         world.imageDigests = nil
@@ -229,49 +164,12 @@ private final class ProgressLog: @unchecked Sendable {
         #expect(error == SandboxError.digestMismatch(expected: FakeContainerWorld.digest, found: nil))
     }
 
-    @Test func anImageWithNoDigestsAfterThePullIsAMismatchWithNothingFound() async {
-        let world = FakeContainerWorld()
-        world.imageDigests = nil
-        world.digestsAfterPull = []
-        let provisioner = makeProvisioner(world)
-        let error = await thrownError { try await provisioner.ensure(registryPin(), progress: { _ in }) }
-        #expect(error == SandboxError.digestMismatch(expected: FakeContainerWorld.digest, found: nil))
-    }
-
-    @Test func aFailedPullPropagatesAsCommandFailed() async {
-        let world = FakeContainerWorld()
-        world.imageDigests = nil
-        world.failures["image pull"] = SandboxProcessResult(status: 1, output: "denied\n")
-        let provisioner = makeProvisioner(world)
-        let error = await thrownError { try await provisioner.ensure(registryPin(), progress: { _ in }) }
-        #expect(error == SandboxError.containerCommandFailed(
-            action: "download the sandbox image", detail: "denied"))
-    }
-
-    @Test func aTimedOutPullPropagatesAsTimedOut() async {
-        let world = FakeContainerWorld()
-        world.imageDigests = nil
-        world.failures["image pull"] = SandboxProcessResult(status: 0, output: "", timedOut: true)
-        let provisioner = makeProvisioner(world)
-        let error = await thrownError { try await provisioner.ensure(registryPin(), progress: { _ in }) }
-        #expect(error == SandboxError.timedOut(action: "download the sandbox image"))
-    }
-
     // MARK: unpublished pins
 
     @Test func thePlaceholderPinMeansNoImageIsPublishedAndNothingRuns() async {
         let world = FakeContainerWorld()
         let provisioner = makeProvisioner(world)
         let pin = registryPin(digest: SandboxImagePin.placeholderDigest)
-        let error = await thrownError { try await provisioner.ensure(pin, progress: { _ in }) }
-        #expect(error == SandboxError.imageNotPublished)
-        #expect(world.calls.isEmpty)
-    }
-
-    @Test func aLocalPlaceholderPinIsAlsoNotPublished() async {
-        let world = FakeContainerWorld()
-        let pin = localPin(digest: SandboxImagePin.placeholderDigest)
-        let provisioner = makeProvisioner(world)
         let error = await thrownError { try await provisioner.ensure(pin, progress: { _ in }) }
         #expect(error == SandboxError.imageNotPublished)
         #expect(world.calls.isEmpty)

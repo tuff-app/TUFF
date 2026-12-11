@@ -87,19 +87,15 @@ import TUFFValidationSupport
 
     /// Eight is what every shipping model uses, ten is Qwen3.8 Flash Next.
     @Test(arguments: [8, 10])
-    func selectionReturnsExactlyTheRequestedExperts(k: Int) throws {
+    func selectionReturnsTheRequestedExpertsWithNormalizedWeights(k: Int) throws {
         guard let result = try Self.selectTopK(k) else { return }
         #expect(result.indices.count == k)
         // The gains decrease with expert index, so the top-k is 0..<k in order.
         #expect(result.indices == (0..<UInt32(k)).map { $0 })
-    }
 
-    /// The softmax runs over the selected set, so the weights must sum to one
-    /// across all `k`. Normalizing over eight while selecting ten would leave
-    /// this short.
-    @Test(arguments: [8, 10])
-    func routingWeightsNormalizeOverTheFullSelection(k: Int) throws {
-        guard let result = try Self.selectTopK(k) else { return }
+        // The softmax runs over the selected set, so the weights must sum to
+        // one across all `k`. Normalizing over eight while selecting ten
+        // would leave this short.
         let total = result.weights.reduce(0, +)
         #expect(abs(total - 1.0) < 0.01, "k=\(k) weights sum to \(total)")
         for (i, weight) in result.weights.enumerated() {

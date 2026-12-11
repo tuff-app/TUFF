@@ -48,6 +48,7 @@ public enum DecodeGenerationTranslation {
         command.conversationKey = request.conversationKey
         command.preservesFullHistory = request.preservesFullHistory
         command.ignoreEOS = request.ignoreEOS
+        command.automaticSpeculation = request.automaticSpeculation ? nil : false
         return command
     }
 }

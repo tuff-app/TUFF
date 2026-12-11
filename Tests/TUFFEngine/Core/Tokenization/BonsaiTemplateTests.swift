@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TUFFEngine
+import TUFFTestSupport
 
 /// Opt-in: native chat rendering of the repacked Bonsai packs against the
 /// publisher's Jinja template (rendered by `bonsai_template_fixture.py`).
@@ -34,7 +35,9 @@ import Testing
         #expect(mismatches.isEmpty, "\(size) renders differ from the publisher template: \(mismatches)")
     }
 
-    @Test func nativeRenderingMatchesPublisherTemplate() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_BONSAI_TEMPLATE_FIXTURE")))
+
+    func nativeRenderingMatchesPublisherTemplate() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let fixturePath = env["TUFF_BONSAI_TEMPLATE_FIXTURE"] else { return }
         let all = try JSONDecoder().decode([String: [String: Case]].self,

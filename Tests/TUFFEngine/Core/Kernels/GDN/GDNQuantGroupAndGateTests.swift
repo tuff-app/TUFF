@@ -24,8 +24,11 @@ import TUFFValidationSupport
     /// One INT4 matrix laid out the way the repacker writes a sub-tensor:
     /// packed weights, then BF16 scales, then BF16 biases, in one buffer.
     private struct PackedProjection {
+        static let distinctRows = 61
         let view: TensorView
+        /// The dequantized pool; row `r` of the matrix is `rows[r % rows.count]`.
         let rows: [[Float]]
+        let rowCount: Int
 
         init(device: MTLDevice, rows rowCount: Int, n: Int, groupSize: Int,
              rng: inout SplitMix64) {
@@ -34,18 +37,29 @@ import TUFFValidationSupport
             var weights = [UInt8](repeating: 0, count: rowCount * packedPerRow)
             var scales = [UInt16](repeating: 0, count: rowCount * groups)
             var biases = [UInt16](repeating: 0, count: rowCount * groups)
+            // Quantizing every row of a production-size matrix on the CPU
+            // took minutes. A pool of distinct rows repeated with a prime
+            // period still gives neighbouring rows different data, so a
+            // kernel that read the wrong row or group would still disagree.
+            let distinct = min(rowCount, Self.distinctRows)
             var dequantized: [[Float]] = []
-            for row in 0..<rowCount {
+            for pattern in 0..<distinct {
                 let values = (0..<n).map { _ in rng.uniform(-0.5, 0.5) }
                 let q = Quantization.quantizeInt4Affine(values, groupSize: groupSize)
-                for i in 0..<packedPerRow { weights[row * packedPerRow + i] = q.packed[i] }
-                for i in 0..<groups {
-                    scales[row * groups + i] = q.scales[i]
-                    biases[row * groups + i] = q.biases[i]
-                }
                 dequantized.append(Quantization.dequantizeInt4Affine(
                     q, n: n, groupSize: groupSize))
+                var row = pattern
+                while row < rowCount {
+                    weights.replaceSubrange(
+                        (row * packedPerRow)..<((row + 1) * packedPerRow), with: q.packed)
+                    scales.replaceSubrange(
+                        (row * groups)..<((row + 1) * groups), with: q.scales)
+                    biases.replaceSubrange(
+                        (row * groups)..<((row + 1) * groups), with: q.biases)
+                    row += distinct
+                }
             }
+            self.rowCount = rowCount
             let scaleOffset = weights.count
             let biasOffset = scaleOffset + scales.count * 2
             let total = biasOffset + biases.count * 2
@@ -73,11 +87,12 @@ import TUFFValidationSupport
         }
 
         func product(with x: [Float]) -> [Float] {
-            rows.map { row in
+            let distinct = rows.map { row in
                 var acc: Float = 0
                 for i in 0..<x.count { acc += row[i] * x[i] }
                 return acc
             }
+            return (0..<rowCount).map { distinct[$0 % distinct.count] }
         }
     }
 

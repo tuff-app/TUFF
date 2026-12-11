@@ -63,13 +63,6 @@ import Testing
         ], "fixture hashes: \(hashes)")
     }
 
-    @Test func sharedConstantsMatchExistingFacades() {
-        #expect(GTurboJSON.magic == GTurboFormatV1.magic)
-        #expect(GTurboJSON.versionMajor == GTurboFormatV1.versionMajor)
-        #expect(GTurboBinary.indexHeaderBytes == GTurboFormatV1.residentHeaderBytes)
-        #expect(GTurboBinary.indexEntryBytes == GTurboFormatV1.residentEntryBytes)
-    }
-
     private func makeFixture() -> (
         config: ArchConfig,
         plan: RepackPlan,

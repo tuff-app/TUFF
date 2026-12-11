@@ -44,31 +44,6 @@ import Testing
                 "the counter never returned to zero, so Generate stays disabled forever")
     }
 
-    /// A failing batch has to give its count back too. The error path decrements
-    /// on its own line rather than through the success path's `defer`, which is
-    /// exactly the kind of asymmetry that strands the counter above zero.
-    @MainActor
-    @Test func afailedBatchStillReleasesItsCount() async throws {
-        let directory = try makeVisionReadyModelInstall("image-add-failure")
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let staging = try Self.makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: staging) }
-
-        let model = makeAppModel(
-            modelDirectory: directory,
-            attachmentStore: AppImageAttachmentStore(directoryURL: staging))
-
-        model.addImages([staging.appendingPathComponent("does-not-exist.png")])
-        #expect(model.isAddingImages)
-
-        try await Self.untilIdle(model)
-
-        #expect(!model.isAddingImages,
-                "a failed staging batch left the counter above zero")
-        #expect(model.imageAttachments.isEmpty)
-        #expect(model.imageAttachmentError != nil, "the failure was not reported")
-    }
-
     /// Interleaving a data paste with a file add exercises the second entry
     /// point into the counter.
     @MainActor

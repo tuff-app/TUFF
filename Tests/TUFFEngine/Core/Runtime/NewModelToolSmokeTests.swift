@@ -4,15 +4,17 @@ import Testing
 import TUFFInferenceTypes
 import TUFFValidationSupport
 @testable import TUFFEngine
+import TUFFTestSupport
 
 /// Real-model opt-in smoke: generated calls must pass the app's structured decoder.
 @Suite(.serialized) struct NewModelToolSmokeTests {
-    @Test func flint() async throws { try await smoke("TUFF_FLINT_OUTPUT", architecture: .flint40B) }
-    @Test func bonsai2B() async throws { try await smoke("TUFF_PRISM_2B_OUTPUT", architecture: .bonsai2_2B) }
-    @Test func bonsai27B() async throws { try await smoke("TUFF_PRISM_27B_OUTPUT", architecture: .bonsai2_27B) }
+    @Test(.enabled(if: laneProvides("TUFF_PRISM_2B_OUTPUT")))
+    func bonsai2B() async throws { try await smoke("TUFF_PRISM_2B_OUTPUT", architecture: .bonsai2_2B) }
+    @Test(.enabled(if: laneProvides("TUFF_PRISM_27B_OUTPUT")))
+    func bonsai27B() async throws { try await smoke("TUFF_PRISM_27B_OUTPUT", architecture: .bonsai2_27B) }
 
     private func smoke(_ variable: String, architecture: ArchConfig) async throws {
-        guard let path = ProcessInfo.processInfo.environment[variable] else { return }
+        let path = try #require(ProcessInfo.processInfo.environment[variable])
         let context = try MetalContext()
         let model = try Model.load(directoryURL: URL(fileURLWithPath: path), device: context.device, expecting: architecture)
         let tokenizer = try await GFTokenizer.load(from: URL(fileURLWithPath: path).appendingPathComponent("tokenizer"))

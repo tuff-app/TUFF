@@ -116,8 +116,8 @@ import Testing
         #expect(scale > 0 && worst <= 2e-5 * scale, "worst \(worst) against values up to \(scale)")
     }
 
-    /// Every block size up to past the largest tile, and a column count that
-    /// ends inside a tile.
+    /// Block sizes on each side of every tile edge up to past the largest
+    /// tile, and a column count that ends inside a tile.
     @Test(.enabled(if: MTLCreateSystemDefaultDevice()?.supportsFamily(.apple8) == true
                       && ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26,
                    "Metal tensor operations are unavailable on this device"),
@@ -163,7 +163,9 @@ import Testing
         let expected = try buffer(maxRows * outRows * 4), actual = try buffer(maxRows * outRows * 4)
         let factor: Float = nvfp4 ? 0.37 / 2_688 : 1
 
-        for rows in 1...maxRows {
+        // One row, each side of the 8, 16, 32 and 64 row tile edges, and a
+        // block that ends inside a tile.
+        for rows in [1, 7, 8, 9, 16, 17, 32, 33, 63, 64, 65, maxRows] {
             memset(actual.contents(), 0xFF, actual.length)
             let pass = try InklingPass(context.queue)
             kernels.groups(pass, nvfp4 ? "ink_expert_gemv_nvfp4" : "ink_expert_gemv_mxfp8",

@@ -85,16 +85,6 @@ struct RootView: View {
             }
         }
         #endif
-        #if DEBUG
-        // Debug builds only: `TUFF_DEBUG_PROMPT` sends one prompt after launch,
-        // for exercising streaming without driving the UI.
-        .task {
-            guard let prompt = ProcessInfo.processInfo.environment["TUFF_DEBUG_PROMPT"] else { return }
-            try? await Task.sleep(for: .seconds(2))
-            model.promptText = prompt
-            model.submit()
-        }
-        #endif
         .focusedSceneValue(
             \.appNavigationAction,
             AppNavigationAction(
@@ -165,13 +155,8 @@ struct RootView: View {
         // Now and then, once the app has been opened a few times, ask for a
         // star; only while the chat sits idle.
         .task {
-            #if DEBUG
-            let forced = ProcessInfo.processInfo.environment["TUFF_DEBUG_STAR_PROMPT"] == "1"
-            #else
-            let forced = false
-            #endif
-            guard StarPrompt.registerLaunch() || forced else { return }
-            try? await Task.sleep(for: .seconds(forced ? 3 : 25))
+            guard StarPrompt.registerLaunch() else { return }
+            try? await Task.sleep(for: .seconds(25))
             guard navigation.destination == .chat, !model.isRunning,
                   !model.loadState.isLoading, TUFFNoticeCenter.shared.current == nil else { return }
             TUFFNoticeCenter.shared.show(StarPrompt.notice())

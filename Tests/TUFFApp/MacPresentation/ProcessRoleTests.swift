@@ -6,8 +6,6 @@ import Testing
 @Suite struct ProcessRoleTests {
     @Test func linkedNamesSelectTheirRole() {
         let bin = "/Applications/TUFF.app/Contents/Resources/bin/"
-        #expect(ProcessRole(invokedAs: "/Applications/TUFF.app/Contents/MacOS/TUFFDecodeService")
-            == .decodeService)
         #expect(ProcessRole(invokedAs: bin + "TUFFServer") == .server)
         #expect(ProcessRole(invokedAs: bin + "TUFFCLI") == .commandLine)
         // launchd passes the agent's first program argument, not a path.

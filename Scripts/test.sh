@@ -1,8 +1,24 @@
 #!/usr/bin/env bash
-# Serial test runner. Shared Metal state makes in-process parallel tests
-# unreliable. Pass any extra arguments through, for example --filter.
-# `--build-only` compiles the package and its tests with the same flags and
-# runs nothing, so a later `Scripts/test.sh` reuses the build.
+# Test runner. Tests are grouped into lanes by what they need:
+#
+#   Scripts/test.sh              everything that needs nothing outside the
+#                                repository: fast, then gpu
+#   Scripts/test.sh fast         app, server, installer, formats, catalog.
+#                                No GPU.
+#   Scripts/test.sh gpu          Metal kernels, toy-model runners, tokenizers
+#   Scripts/test.sh models       installed current models (reference output
+#                                and exactness). Models are looked up in
+#                                TUFF_TEST_MODELS_ROOT, or the app's folder.
+#   Scripts/test.sh security     the command sandbox for real, and the live
+#                                container and web checks when their own
+#                                variables are set
+#   Scripts/test.sh --build-only compile the package and tests, run nothing
+#
+# Anything after the lane goes to `swift test`, for example --filter Name.
+# A test whose lane is not running shows as skipped, never as passed.
+#
+# Tests run serially: Metal tests share GPU state, and several app and server
+# suites change process-wide state.
 
 set -e
 
@@ -10,10 +26,11 @@ if [[ "${1:-}" == "--package-path" ]]; then
   shift 2
 fi
 build_only=false
-if [[ "${1:-}" == "--build-only" ]]; then
-  build_only=true
-  shift
-fi
+lane=all
+case "${1:-}" in
+  --build-only) build_only=true; shift ;;
+  fast|gpu|models|security|all) lane="$1"; shift ;;
+esac
 
 script_directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$script_directory/.."
@@ -63,4 +80,55 @@ sdk_flags=(-Xswiftc -Xclang-linker -Xswiftc -isysroot -Xswiftc -Xclang-linker -X
 if [[ "$build_only" == true ]]; then
   exec swift build --build-tests "${testing_flags[@]}" "${preview_flags[@]}" "${sdk_flags[@]}" "$@"
 fi
-exec swift test --no-parallel "${testing_flags[@]}" "${preview_flags[@]}" "${sdk_flags[@]}" "$@"
+
+# The engine test target holds every test that touches Metal.
+gpu_target='^TUFFTestsCore\.'
+# Suites that run an installed model.
+model_suites='(InklingReference|PrismReference|VerifyExactness|FlintReference|NewModelToolSmoke|BonsaiTemplate|InklingPrompt|DecodeServiceConcurrent)Tests'
+# Suites that need a real sandbox, container or network.
+security_suites='(AppWorkspace|SandboxLive|SandboxFilesLive|SandboxWebLive|PinnedHTTPTransport)Tests'
+
+# Point each real-model test at its installed folder, when it is there.
+provide_model() {
+  local variable="$1" folder="$2"
+  if [[ -z "${!variable:-}" && -d "$models_root/$folder" ]]; then
+    export "$variable=$models_root/$folder"
+  fi
+}
+
+lane_flags=()
+case "$lane" in
+  fast) lane_flags=(--skip "$gpu_target") ;;
+  gpu) lane_flags=(--filter "$gpu_target") ;;
+  models)
+    models_root="${TUFF_TEST_MODELS_ROOT:-$HOME/Library/Application Support/TUFF/Models}"
+    provide_model TUFF_INKLING_OUTPUT inkling-2-mini.gturbo
+    provide_model TUFF_INKLING_TOKENIZER_DIR inkling-2-mini.gturbo/tokenizer
+    provide_model TUFF_PRISM_2B_OUTPUT bonsai-2-2b.gturbo
+    provide_model TUFF_PRISM_27B_OUTPUT bonsai-2.5-27b.gturbo
+    provide_model TUFF_QWEN_DENSE_OUTPUT qwen38-27b.gturbo
+    provide_model TUFF_FLINT_OUTPUT flint-40b.gturbo
+    lane_flags=(--filter "$model_suites")
+    ;;
+  security)
+    export TUFF_COMMAND_SANDBOX_TEST=1
+    lane_flags=(--filter "$security_suites")
+    ;;
+esac
+
+# Each serving test makes a private socket folder in the temporary directory,
+# named by a digest of its throwaway profile, and unlinks only the socket.
+# Remove the folders this run added. `rmdir` leaves any folder that still
+# holds a socket, so a running TUFF host is never touched.
+socket_folders() {
+  find "${TMPDIR:-/tmp}" -maxdepth 1 -type d -name "tuff-serving-$(id -u)-*" 2>/dev/null | sort
+}
+socket_folders_before="$(socket_folders)"
+remove_new_socket_folders() {
+  comm -13 <(printf '%s\n' "$socket_folders_before") <(socket_folders) | while IFS= read -r folder; do
+    [[ -n "$folder" ]] && rmdir "$folder" 2>/dev/null || true
+  done
+}
+trap remove_new_socket_folders EXIT
+
+swift test --no-parallel "${testing_flags[@]}" "${preview_flags[@]}" "${sdk_flags[@]}" "${lane_flags[@]}" "$@"

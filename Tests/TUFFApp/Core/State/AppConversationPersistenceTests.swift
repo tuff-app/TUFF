@@ -29,7 +29,7 @@ private final class SessionCleanupClient: AppSessionInferenceClient, Sendable {
         let record = try #require(store.selectedConversation)
         let session = store.sessionID(for: record.id)
         client.state.withLock { $0.fail = true }
-        let model = makeAppModel(client: client, installer: MockModelInstallerClient(descriptor: .default),
+        let model = makeAppModel(client: client, installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
                                  conversationStore: store)
         model.deleteConversation(record)
         for _ in 0..<200 where client.state.withLock({ $0.ended.isEmpty }) {
@@ -50,13 +50,13 @@ private final class SessionCleanupClient: AppSessionInferenceClient, Sendable {
     @Test func rebindingChatEndsOldSession() async throws {
         let store = AppConversationStore(), client = SessionCleanupClient()
         store.recordCompletedTurn(AppChatTurn(prompt: "hello", response: "hi"), attachments: [],
-                                  modelID: AppModelInstallDescriptor.default.settingsProfileKey)
+                                  modelID: AppModelInstallDescriptor.gemma4_26B_A4B.settingsProfileKey)
         let id = try #require(store.selectedConversationID)
         let session = store.sessionID(for: id)
         let qwen = ModelInstallCoordinator(descriptor: .qwen36,
             directoryURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
             client: MockModelInstallerClient(descriptor: .qwen36))
-        let model = makeAppModel(client: client, installer: MockModelInstallerClient(descriptor: .default),
+        let model = makeAppModel(client: client, installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
                                  otherInstalls: [qwen], conversationStore: store)
         model.selectModel(qwen)
         for _ in 0..<200 where store.existingSessionID(for: id) != nil {
@@ -73,10 +73,10 @@ private final class SessionCleanupClient: AppSessionInferenceClient, Sendable {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = AppConversationStore(), client = SessionCleanupClient()
         store.recordCompletedTurn(AppChatTurn(prompt: "hello", response: "hi"), attachments: [],
-                                  modelID: AppModelInstallDescriptor.default.settingsProfileKey)
+                                  modelID: AppModelInstallDescriptor.gemma4_26B_A4B.settingsProfileKey)
         let id = try #require(store.selectedConversationID)
         let session = store.sessionID(for: id)
-        let model = makeAppModel(client: client, installer: MockModelInstallerClient(descriptor: .default),
+        let model = makeAppModel(client: client, installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
                                  conversationStore: store)
         model.setModelURL(directory)
         model.promptText = "next"
@@ -222,7 +222,7 @@ private final class SessionCleanupClient: AppSessionInferenceClient, Sendable {
         store.recordCompletedTurn(
             AppChatTurn(prompt: "hello", response: "hi"),
             attachments: [],
-            modelID: AppModelInstallDescriptor.default.settingsProfileKey)
+            modelID: AppModelInstallDescriptor.gemma4_26B_A4B.settingsProfileKey)
         let qwenInstaller = MockModelInstallerClient(descriptor: .qwen36)
         let qwen = ModelInstallCoordinator(
             descriptor: .qwen36,
@@ -232,7 +232,7 @@ private final class SessionCleanupClient: AppSessionInferenceClient, Sendable {
         let model = makeAppModel(
             modelDirectory: FileManager.default.temporaryDirectory
                 .appendingPathComponent("gemma-switch-\(UUID().uuidString).gturbo"),
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             otherInstalls: [qwen],
             conversationStore: store)
 
@@ -265,7 +265,7 @@ private final class SessionCleanupClient: AppSessionInferenceClient, Sendable {
                     encodedBytes: 3,
                     sha256: String(repeating: "0", count: 64)),
             ],
-            modelID: AppModelInstallDescriptor.default.settingsProfileKey)
+            modelID: AppModelInstallDescriptor.gemma4_26B_A4B.settingsProfileKey)
         #expect(store.selectedConversation?.turns.first?.attachments.isEmpty == false)
 
         // GPT-OSS has no vision tower, so it is the genuine text-only case.
@@ -280,7 +280,7 @@ private final class SessionCleanupClient: AppSessionInferenceClient, Sendable {
         let model = makeAppModel(
             modelDirectory: FileManager.default.temporaryDirectory
                 .appendingPathComponent("gemma-switch-\(UUID().uuidString).gturbo"),
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             otherInstalls: [textOnly],
             conversationStore: store)
 
@@ -292,7 +292,7 @@ private final class SessionCleanupClient: AppSessionInferenceClient, Sendable {
         #expect(model.selectedModelID == before)
         #expect(model.error != nil)
         #expect(store.selectedConversation?.modelID
-            == AppModelInstallDescriptor.default.settingsProfileKey)
+            == AppModelInstallDescriptor.gemma4_26B_A4B.settingsProfileKey)
     }
 
     @Test func attachmentPathsCannotEscapeManagedStorage() {

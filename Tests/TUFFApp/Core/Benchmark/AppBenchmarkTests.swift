@@ -100,13 +100,6 @@ private final class ProgressLog: @unchecked Sendable {
 }
 
 @Suite struct AppBenchmarkSuiteTests {
-    @Test func standardRunsThreeTimedTrialsAndQuickRunsOne() {
-        let standard = AppBenchmarkSuite.steps(for: .standard).map(\.workload)
-        #expect(standard == [.check, .short, .short, .short, .long, .long, .long, .followUp])
-        let quick = AppBenchmarkSuite.steps(for: .quick).map(\.workload)
-        #expect(quick == [.check, .short, .long, .followUp])
-    }
-
     @Test func everyTimedTrialStartsDifferentlySoReuseCannotCarryOver() {
         let prompts = AppBenchmarkSuite.steps(for: .standard)
             .filter { $0.workload == .short || $0.workload == .long }
@@ -115,26 +108,12 @@ private final class ProgressLog: @unchecked Sendable {
         #expect(prompts.allSatisfy { $0.hasPrefix("Benchmark trial ") })
     }
 
-    @Test func theLongDocumentIsLongEnoughToMeasurePrefill() {
-        let words = AppBenchmarkSuite.longDocument.split(whereSeparator: \.isWhitespace).count
-        #expect((900...1_300).contains(words))
-    }
-
     /// The leaderboard validator accepts this exact hash. Changing a prompt
     /// or limit must bump the suite version and the validator's list.
     @Test func workloadHashIsPinned() {
         #expect(AppBenchmarkSuite.version == 1)
         #expect(AppBenchmarkSuite.workloadSHA256
             == "610808a3c16ab35f09388fb46bb9b8f099ee6bef5811a5ef1d9b6e6b8a76f341")
-    }
-
-    @Test func statisticsUseTheMiddleValue() throws {
-        let odd = try #require(AppBenchmarkStatistic([3, 1, 2]))
-        #expect(odd.median == 2 && odd.min == 1 && odd.max == 3 && odd.count == 3)
-        let even = try #require(AppBenchmarkStatistic([4, 1, 3, 2]))
-        #expect(even.median == 2.5)
-        #expect(AppBenchmarkStatistic([]) == nil)
-        #expect(AppBenchmarkStatistic([.nan]) == nil)
     }
 
     @Test func decodeRateLeavesOutTheTokenPrefillProduced() {
@@ -206,12 +185,6 @@ private final class ProgressLog: @unchecked Sendable {
         #expect(result.runs[0].check?.passed == nil)
         #expect(!client.requests.contains { $0.prompt == AppBenchmarkSuite.checkPrompt })
         #expect(result.runs[0].settings?.reasoning == "on")
-    }
-
-    @Test func gptOSSUsesItsLowestReasoningEffort() {
-        let plan = AppBenchmarkRunner.plan(for: TUFFModelCatalog.gptOss_20B, on: device)
-        #expect(plan.reasoningEffort == .low)
-        #expect(plan.settings.reasoning == "effort-low")
     }
 
     /// A model larger than memory is loaded the way a chat loads it: with

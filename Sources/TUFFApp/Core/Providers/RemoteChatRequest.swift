@@ -13,10 +13,6 @@ public struct RemoteImage: Equatable, Sendable {
         self.mediaType = mediaType
     }
 
-    /// The formats every provider here accepts. Anything else is re-encoded
-    /// as PNG on this Mac first.
-    static let sendableTypes: Set<String> = ["image/png", "image/jpeg", "image/gif", "image/webp"]
-
     /// Reads a staged image. Formats providers do not take, such as HEIC, are
     /// converted to PNG; an unreadable file fails rather than being dropped.
     public static func load(_ url: URL) throws -> RemoteImage {

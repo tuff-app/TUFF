@@ -44,12 +44,6 @@ import Testing
             == .consume)
     }
 
-    @Test func newlineAndModifiedReturnRepeatsRemainNative() {
-        #expect(decision(.return, [], canRun: true, isRepeat: true) == .deferToEditor)
-        #expect(decision(
-            .shiftReturn, .shift, canRun: true, isRepeat: true) == .deferToEditor)
-    }
-
     private func decision(
         _ shortcut: AppNewlineShortcut,
         _ modifiers: EventModifiers,

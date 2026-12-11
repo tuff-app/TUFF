@@ -3,15 +3,6 @@ import Testing
 @testable import TUFFAppCore
 
 @Suite struct AppPresentationStateTests {
-    @Test func staleReadyPrecedesLastRun() {
-        var snapshot = Self.installedSnapshot(loadState: .ready(
-            modelDirectory: URL(fileURLWithPath: "/tmp/model.gturbo"), loadSeconds: 1))
-        snapshot.hasStaleRuntime = true
-        snapshot.lastStopReason = .maxTokens
-        let state = AppPresentationState.resolve(snapshot)
-        #expect(state.label == "Reload required")
-    }
-
     @Test func loadFailureIsVisibleAndRetryable() {
         let state = AppPresentationState.resolve(Self.installedSnapshot(
             loadState: .failed(.modelLoadFailed("synthetic"))))
@@ -28,27 +19,6 @@ import Testing
         #expect(state.label == "Storage check failed")
         #expect(state.detail == "disk probe failed")
         #expect(!state.showsActivity)
-    }
-
-    @Test func activeLifecycleStatesHaveExpectedPresentation() {
-        var snapshot = Self.installedSnapshot(loadState: .loading(.tokenizer))
-        var state = AppPresentationState.resolve(snapshot)
-        #expect(state.showsActivity)
-
-        snapshot.loadState = .unloading
-        state = AppPresentationState.resolve(snapshot)
-        #expect(state.label == "Unloading model")
-    }
-
-    @Test func installedAndReadyStatesHaveExpectedLabels() {
-        var snapshot = Self.installedSnapshot(loadState: .notLoaded)
-        var state = AppPresentationState.resolve(snapshot)
-        #expect(state.label == "Installed · Not loaded")
-
-        snapshot.loadState = .ready(modelDirectory: URL(fileURLWithPath: "/tmp/model.gturbo"),
-                                    loadSeconds: 1)
-        state = AppPresentationState.resolve(snapshot)
-        #expect(state.label == "Ready")
     }
 
     @Test func conversationActionOnlyExposesIdleRecovery() {
@@ -109,21 +79,30 @@ import Testing
             #expect(state.label == label)
             #expect(state.showsActivity == activity)
         }
-    }
 
-    @Test func prefillProgressUsesCompactFractionLabel() {
-        let ready = AppModelLoadState.ready(
-            modelDirectory: URL(fileURLWithPath: "/tmp/model.gturbo"),
-            loadSeconds: 1)
-        var snapshot = Self.installedSnapshot(loadState: ready)
+        // A stale runtime precedes the last run.
+        snapshot = Self.installedSnapshot(loadState: ready)
+        snapshot.hasStaleRuntime = true
+        snapshot.lastStopReason = .maxTokens
+        #expect(AppPresentationState.resolve(snapshot).label == "Reload required")
+
+        // Loading shows activity.
+        snapshot = Self.installedSnapshot(loadState: .loading(.tokenizer))
+        #expect(AppPresentationState.resolve(snapshot).showsActivity)
+
+        // Installed and ready labels.
+        snapshot = Self.installedSnapshot(loadState: .notLoaded)
+        #expect(AppPresentationState.resolve(snapshot).label == "Installed · Not loaded")
+        snapshot.loadState = ready
+        #expect(AppPresentationState.resolve(snapshot).label == "Ready")
+
+        // Prefill progress uses a compact fraction label.
+        snapshot = Self.installedSnapshot(loadState: ready)
         snapshot.isRunning = true
         snapshot.generationPhase = .prefill
         snapshot.livePrefillDone = 128
         snapshot.livePrefillTotal = 514
-
-        let state = AppPresentationState.resolve(snapshot)
-
-        #expect(state.label == "Prefill (128/514)")
+        #expect(AppPresentationState.resolve(snapshot).label == "Prefill (128/514)")
     }
 
     private static func installedSnapshot(loadState: AppModelLoadState) -> AppPresentationSnapshot {

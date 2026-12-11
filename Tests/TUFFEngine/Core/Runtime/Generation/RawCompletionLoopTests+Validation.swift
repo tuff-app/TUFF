@@ -61,7 +61,7 @@ extension RawCompletionLoopTests {
         #expect(producer.produceCalls == 1)
     }
 
-    @Test func rawCompletionRejectsContextOverflowBeforeReset() async throws {
+    @Test func rawCompletionRejectsInvalidRequestsBeforeReset() async throws {
         let context = try MetalContext()
         let tokenizer = try await GFTokenizer.load()
         let tokenA = tokenizer.encode("a", addBOS: false).first!
@@ -94,21 +94,14 @@ extension RawCompletionLoopTests {
 
         #expect(producer.resetCalls == 0)
         #expect(producer.produceCalls == 0)
-    }
 
-    @Test func rawCompletionRejectsZeroMaxNewBeforeReset() async throws {
-        let context = try MetalContext()
-        let tokenizer = try await GFTokenizer.load()
-        let tokenA = tokenizer.encode("a", addBOS: false).first!
-        let promptIDs = tokenizer.encode("one two three", addBOS: true)
-        let producer = CountingProducer(
+        // A zero token budget and an empty prompt are refused the same way.
+        let unbounded = CountingProducer(
             vocabSize: tokenizer.vocabSize,
             step: automaton([tokenA], end: tokenizer.eosID))
-        let scratch = try RawCompletionScratch(context: context, vocab: tokenizer.vocabSize)
-
         do {
             _ = try await runRawCompletion(
-                producer: producer,
+                producer: unbounded,
                 tokenizer: tokenizer,
                 promptIds: promptIDs,
                 config: GenerationConfig(maxNewTokens: 0, temperature: 0),
@@ -123,23 +116,9 @@ extension RawCompletionLoopTests {
             }
             #expect(reason.contains("maxNewTokens"))
         }
-
-        #expect(producer.resetCalls == 0)
-        #expect(producer.produceCalls == 0)
-    }
-
-    @Test func rawCompletionRejectsEmptyPromptBeforeReset() async throws {
-        let context = try MetalContext()
-        let tokenizer = try await GFTokenizer.load()
-        let tokenA = tokenizer.encode("a", addBOS: false).first!
-        let producer = CountingProducer(
-            vocabSize: tokenizer.vocabSize,
-            step: automaton([tokenA], end: tokenizer.eosID))
-        let scratch = try RawCompletionScratch(context: context, vocab: tokenizer.vocabSize)
-
         do {
             _ = try await runRawCompletion(
-                producer: producer,
+                producer: unbounded,
                 tokenizer: tokenizer,
                 promptIds: [],
                 config: GenerationConfig(maxNewTokens: 1, temperature: 0),
@@ -151,7 +130,7 @@ extension RawCompletionLoopTests {
             #expect(error == .emptyPrompt)
         }
 
-        #expect(producer.resetCalls == 0)
-        #expect(producer.produceCalls == 0)
+        #expect(unbounded.resetCalls == 0)
+        #expect(unbounded.produceCalls == 0)
     }
 }

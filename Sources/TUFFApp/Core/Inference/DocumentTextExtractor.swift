@@ -124,36 +124,8 @@ public enum DocumentTextExtractor {
         public let text: String
     }
 
-    public static func extractSections(from url: URL,
-                                       maximumPDFPages: Int = 1_000) throws -> [Section] {
-        let name = url.lastPathComponent
-        guard canExtract(from: url) else {
-            throw DocumentExtractionError.unsupportedType(url.pathExtension.lowercased())
-        }
-        if url.pathExtension.lowercased() == "pdf" {
-            guard let document = PDFDocument(url: url) else {
-                throw DocumentExtractionError.unreadable(name)
-            }
-            var sections: [Section] = []
-            for index in 0..<min(document.pageCount, maximumPDFPages) {
-                guard let content = document.page(at: index)?.string?
-                    .trimmingCharacters(in: .whitespacesAndNewlines), !content.isEmpty else { continue }
-                sections.append(Section(page: index + 1, text: content))
-            }
-            guard !sections.isEmpty else { throw DocumentExtractionError.empty(name) }
-            return sections
-        }
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else {
-            throw DocumentExtractionError.unreadable(name)
-        }
-        guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw DocumentExtractionError.empty(name)
-        }
-        return [Section(page: nil, text: content)]
-    }
-
-    /// Like `extractSections(from:)` for bytes the caller already read through
-    /// a descriptor it verified; `name` only supplies the type.
+    /// Bytes the caller already read through a descriptor it verified;
+    /// `name` only supplies the type.
     public static func extractSections(data: Data, name: URL,
                                        maximumPDFPages: Int = 1_000) throws -> [Section] {
         let displayName = name.lastPathComponent

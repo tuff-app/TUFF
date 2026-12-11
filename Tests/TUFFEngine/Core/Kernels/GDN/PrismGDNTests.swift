@@ -75,7 +75,7 @@ import TUFFValidationSupport
     /// Small shapes at a few lengths, then Bonsai 2B's GDN shape (16 key and
     /// value heads of 128) and a 27B-style one with more value heads, at a
     /// full 300-row chunk.
-    @Test(arguments: [(1, 2, 4, 64), (5, 2, 4, 64), (37, 2, 4, 64),
+    @Test(arguments: [(1, 2, 4, 64), (37, 2, 4, 64),
                       (300, 16, 16, 128), (300, 16, 48, 128)])
     func chunkKernelsMatchRowByRowDecode(shape: (rows: Int, kHeads: Int, vHeads: Int, dim: Int)) throws {
         let rows = shape.rows

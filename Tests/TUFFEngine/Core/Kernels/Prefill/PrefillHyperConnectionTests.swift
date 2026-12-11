@@ -39,7 +39,7 @@ import TUFFValidationSupport
 
     /// Grouped centered RMSNorm over a chunk equals the same norm applied to
     /// each token on its own.
-    @Test(arguments: [1, 3, 8])
+    @Test(arguments: [1, 8])
     func groupedCenteredNormMatchesTheDecodeKernel(tokens: Int) throws {
         let f = try Self.make(tokens: tokens, seed: 0x484E_0001)
         let ctx = f.ctx

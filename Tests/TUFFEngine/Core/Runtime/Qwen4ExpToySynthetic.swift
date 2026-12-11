@@ -298,16 +298,20 @@ enum Qwen4ExpToySynthetic {
                         memset(rows.advanced(by: stream * rowBytes),
                                Int32(byte), rowBytes)
                     }
-                } else {
-                    memset(base.advanced(by: Int(entry.fileOffset)), 0x11,
-                           Int(entry.sizeBytes))
-                }
-                if entry.scaleSize > 0 {
-                    let scales = base.advanced(by: Int(entry.scaleOffset))
-                        .assumingMemoryBound(to: UInt16.self)
-                    for i in 0..<(Int(entry.scaleSize) / u16) {
-                        scales[i] = Quantization.bf16Bits(0.01)
+                    if entry.scaleSize > 0 {
+                        let scales = base.advanced(by: Int(entry.scaleOffset))
+                            .assumingMemoryBound(to: UInt16.self)
+                        for i in 0..<(Int(entry.scaleSize) / u16) {
+                            scales[i] = Quantization.bf16Bits(0.01)
+                        }
                     }
+                } else {
+                    ToyWeightFill.fillAffine(
+                        base: base, name: entry.name,
+                        weightOffset: Int(entry.fileOffset), weightBytes: Int(entry.sizeBytes),
+                        scaleOffset: Int(entry.scaleOffset), scaleBytes: Int(entry.scaleSize),
+                        biasOffset: Int(entry.biasOffset), biasBytes: Int(entry.biasSize),
+                        elements: Int(entry.logicalShape4[0]) * Int(entry.logicalShape4[1]))
                 }
             }
             for entry in entries where entry.dtype == 5 {

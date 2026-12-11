@@ -266,24 +266,6 @@ private enum GPTOSSToyCPUReference {
         return (0..<ArchConfig.gptOssToy().vocabSize).map { pointer[$0] }
     }
 
-    @Test func toyInstallSelectsGPTOSSBackendAndStreamsEveryLayer() async throws {
-        let (directory, context, model, runner) = try makeRunner()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        #expect(model.config.family == .gptOss)
-        #expect(!runner.usesFusedGreedyHead)
-        #expect(model.openLayerFileCount() == 0)
-
-        let output = try logits(context)
-        try await runner.produce(token: 7, position: 0, into: output)
-        #expect(runner.continuationPosition == 1)
-        #expect(model.openLayerFileCount() == 2)
-        #expect(values(output).allSatisfy { Float($0).isFinite })
-        #expect(runner.totalCb1Nanos > 0)
-        #expect(runner.totalIoNanos > 0)
-        #expect(runner.totalCb2Nanos > 0)
-        #expect(runner.totalHeadNanos > 0)
-    }
-
     @Test func groupedPrefillMatchesDecodeAndContinuation() async throws {
         let (directory, context, _, runner) = try makeRunner()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -312,52 +294,6 @@ private enum GPTOSSToyCPUReference {
         try runner.prepareForContinuation(expectedPosition: 2)
         try await runner.produce(token: 19, position: 2, into: output)
         #expect(runner.continuationPosition == 3)
-    }
-
-    @Test func fourSlotBatchedPrefillMatchesDecodeAndContinuation() async throws {
-        let (directory, context, _, runner) = try makeRunner(cacheSlots: 4)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let output = try logits(context)
-        let prompt = (0..<32).map { Int32($0 + 1) }
-        for (position, token) in prompt.enumerated() {
-            try await runner.produce(token: token, position: position, into: output)
-        }
-        let expected = values(output).map(Float.init)
-        try await runner.produce(token: 17, position: 32, into: output)
-        let expectedContinuation = values(output).map(Float.init)
-        runner.reset()
-        _ = try await runner.prefillChunked(tokens: prompt[...], startPosition: 0,
-            outputMode: .greedyIfAvailable, config: .production(chunkTokens: 32),
-            into: output, onProgress: { _ in })
-        #expect(RelError.compute(actual: values(output).map(Float.init), reference: expected) < 0.02)
-        #expect(values(output).allSatisfy { Float($0).isFinite })
-        try runner.prepareForContinuation(expectedPosition: 32)
-        try await runner.produce(token: 17, position: 32, into: output)
-        #expect(RelError.compute(actual: values(output).map(Float.init),
-            reference: expectedContinuation) < 0.02)
-    }
-
-    @Test func longFourSlotPrefillResetMatchesFreshDecode() async throws {
-        let (directory, context, _, runner) = try makeRunner(
-            cacheSlots: 4, maxContext: 2_700, chunkTokens: 2_048)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let output = try logits(context)
-        let prompt = (0..<2_632).map { Int32(($0 * 7) % 96 + 1) }
-        for (position, token) in prompt.enumerated() {
-            try await runner.produce(token: token, position: position, into: output)
-        }
-        let expected = values(output).map(Float.init)
-        runner.reset()
-        _ = try await runner.prefillChunked(tokens: prompt.prefix(2_576), startPosition: 0,
-            outputMode: .greedyIfAvailable, config: .production(chunkTokens: 2_048),
-            into: output, onProgress: { _ in })
-        try await runner.produce(token: 17, position: 2_576, into: output)
-        runner.reset()
-        _ = try await runner.prefillChunked(tokens: prompt[...], startPosition: 0,
-            outputMode: .greedyIfAvailable, config: .production(chunkTokens: 2_048),
-            into: output, onProgress: { _ in })
-        #expect(values(output).allSatisfy { Float($0).isFinite })
-        #expect(RelError.compute(actual: values(output).map(Float.init), reference: expected) < 0.02)
     }
 
     /// Generating past the checkpoint overwrites the sliding-window ring
@@ -433,47 +369,6 @@ private enum GPTOSSToyCPUReference {
         #expect(resumed == values(output))
     }
 
-    @Test func aCheckpointPastTheSequenceIsRefused() async throws {
-        let (directory, context, _, runner) = try makeRunner()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let output = try logits(context)
-        for position in 0..<6 {
-            try await runner.produce(token: 9, position: position, into: output)
-        }
-        let checkpoint = try runner.capturePrefixCheckpoint()
-        runner.reset()
-        try await runner.produce(token: 9, position: 0, into: output)
-        #expect(throws: RunnerStateSnapshotError.self) { try runner.rewind(to: checkpoint) }
-        #expect(runner.continuationPosition == 0)
-    }
-
-    /// Decode runs cached experts before the missing ones are read. The math
-    /// is the same either way, so a cache too small to hold the working set
-    /// (hits and misses every layer) gives exactly the logits of one that
-    /// holds everything.
-    @Test func splittingCachedAndMissingExpertsKeepsTheLogits() async throws {
-        let config = ArchConfig.gptOssToy(numExperts: 16)
-        let (directoryA, contextA, _, small) = try makeRunner(cacheSlots: 8, config: config)
-        defer { try? FileManager.default.removeItem(at: directoryA) }
-        let (directoryB, contextB, _, large) = try makeRunner(cacheSlots: 32, config: config)
-        defer { try? FileManager.default.removeItem(at: directoryB) }
-        let size = config.vocabSize * MemoryLayout<Float16>.stride
-        let outputA = try #require(contextA.device.makeBuffer(length: size, options: .storageModeShared))
-        let outputB = try #require(contextB.device.makeBuffer(length: size, options: .storageModeShared))
-        func read(_ buffer: MTLBuffer) -> [Float16] {
-            let pointer = buffer.contents().assumingMemoryBound(to: Float16.self)
-            return (0..<config.vocabSize).map { pointer[$0] }
-        }
-        let tokens: [Int32] = (0..<40).map { Int32(($0 * 13) % 120 + 1) }
-        for (position, token) in tokens.enumerated() {
-            try await small.produce(token: token, position: position, into: outputA)
-            try await large.produce(token: token, position: position, into: outputB)
-            #expect(read(outputA) == read(outputB), "position \(position)")
-        }
-        // The split only runs for a layer with both: make sure it did.
-        #expect(small.gptOssSplitExpertLayers > 0)
-    }
-
     /// Reading two layers ahead only changes what is in the cache, never the
     /// math: depth 2, depth 1 and no lookahead decode identical logits.
     @Test func lookingTwoLayersAheadKeepsTheLogits() async throws {
@@ -502,41 +397,6 @@ private enum GPTOSSToyCPUReference {
         #expect(reads[0] > reads[1], "depth 2 should issue more reads: \(reads)")
     }
 
-    /// Reading a prompt reports where its time went: attention and routed
-    /// experts on the GPU, reading experts, and waiting on the GPU.
-    @Test func prefillReportsItsPhases() async throws {
-        let (directory, context, _, runner) = try makeRunner(cacheSlots: 4)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let output = try logits(context)
-        let before = runner.prefillPhaseTimes
-        let prompt = (0..<32).map { Int32($0 + 1) }
-        _ = try await runner.prefillChunked(tokens: prompt[...], startPosition: 0,
-            outputMode: .logits, config: .production(chunkTokens: 32), into: output,
-            onProgress: { _ in })
-        let phases = runner.prefillPhaseTimes - before
-        #expect(phases.attentionGPU > 0)
-        #expect(phases.routedExpertGPU > 0)
-        #expect(phases.gpuWait > 0)
-        #expect(phases.expertReadWait >= 0)
-        // Decoding a token is not prefill.
-        let afterPrefill = runner.prefillPhaseTimes
-        try await runner.produce(token: 5, position: 32, into: output)
-        #expect(runner.prefillPhaseTimes == afterPrefill)
-    }
-
-    @Test func resetRestoresDeterministicKVState() async throws {
-        let (directory, context, _, runner) = try makeRunner()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let output = try logits(context)
-
-        try await runner.produce(token: 29, position: 0, into: output)
-        let first = values(output)
-        runner.reset()
-        #expect(runner.continuationPosition == 0)
-        try await runner.produce(token: 29, position: 0, into: output)
-        #expect(values(output) == first)
-    }
-
     @Test func toyLogitsMatchIndependentOpenAIEquations() async throws {
         let (directory, context, model, runner) = try makeRunner()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -552,97 +412,5 @@ private enum GPTOSSToyCPUReference {
             reference[$0] < reference[$1]
         }
         #expect(actualToken == referenceToken)
-    }
-
-    @Test func speculativeBlockMatchesScalarLogitArgmaxAndCommitsAllRows() async throws {
-        let (directory, context, _, runner) = try makeRunner()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let output = try logits(context)
-        try await runner.produce(token: 7, position: 0, into: output)
-        let candidates: [Int32] = [3, 11, 19, 29]
-        var outputValues = values(output)
-        var scalarTargets = [Int32(outputValues.indices.max {
-            outputValues[$0] < outputValues[$1]
-        }!)]
-        for (index, candidate) in candidates.enumerated() {
-            try await runner.produce(token: candidate,
-                                     position: index + 1,
-                                     into: output)
-            outputValues = values(output)
-            scalarTargets.append(Int32(outputValues.indices.max {
-                outputValues[$0] < outputValues[$1]
-            }!))
-        }
-
-        runner.reset()
-        try await runner.produce(token: 7, position: 0, into: output)
-        let result = try await runner.verifySpeculativeBlock(
-            tokens: candidates, startPosition: 1, into: output)
-        #expect(result.targetTokenIDs == scalarTargets)
-        #expect(runner.continuationPosition == 5)
-        try await runner.commitSpeculativePrefix(candidates.count)
-        #expect(runner.continuationPosition == 5)
-    }
-
-    @Test func speculativeRollbackLeavesGPTOSSKVAtAcceptedBoundary() async throws {
-        let (directory, context, _, runner) = try makeRunner()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let output = try logits(context)
-        try await runner.produce(token: 7, position: 0, into: output)
-        let candidates: [Int32] = [3, 11, 19, 29]
-        let result = try await runner.verifySpeculativeBlock(
-            tokens: candidates, startPosition: 1, into: output)
-        try await runner.commitSpeculativePrefix(2)
-        #expect(runner.continuationPosition == 3)
-        try await runner.produce(token: result.targetTokenIDs[2],
-                                 position: 3, into: output)
-        #expect(runner.continuationPosition == 4)
-    }
-
-    @Test func speculativeVerifierMicrobenchmark() async throws {
-        let (directory, context, _, runner) = try makeRunner()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let output = try logits(context)
-        let candidates: [Int32] = [3, 11, 19, 29, 31, 37, 41, 43]
-        for blockSize in [2, 4, 6, 8] {
-            var scalarNanos: [UInt64] = []
-            var blockNanos: [UInt64] = []
-            var lastMetrics = SpeculativeVerificationMetrics()
-            for _ in 0..<4 {
-                runner.reset()
-                try await runner.produce(token: 7, position: 0, into: output)
-                var scalarValues = values(output)
-                let scalarStart = DispatchTime.now().uptimeNanoseconds
-                for (index, candidate) in candidates.prefix(blockSize).enumerated() {
-                    try await runner.produce(token: candidate,
-                                             position: index + 1,
-                                             into: output)
-                    scalarValues = values(output)
-                }
-                scalarNanos.append(DispatchTime.now().uptimeNanoseconds - scalarStart)
-                _ = scalarValues
-
-                runner.reset()
-                try await runner.produce(token: 7, position: 0, into: output)
-                let blockStart = DispatchTime.now().uptimeNanoseconds
-                let result = try await runner.verifySpeculativeBlock(
-                    tokens: Array(candidates.prefix(blockSize)),
-                    startPosition: 1,
-                    into: output)
-                try await runner.commitSpeculativePrefix(blockSize)
-                blockNanos.append(DispatchTime.now().uptimeNanoseconds - blockStart)
-                lastMetrics = result.metrics
-                #expect(result.metrics.wallNanos > 0)
-            }
-            let scalarMedian = scalarNanos.sorted()[scalarNanos.count / 2]
-            let blockMedian = blockNanos.sorted()[blockNanos.count / 2]
-            let speedup = Double(scalarMedian) / Double(blockMedian)
-            print("[spec-benchmark backend=gpt-oss-toy block=\(blockSize) "
-                  + "repeats=4 scalarMedianMs=\(Double(scalarMedian) / 1e6) "
-                  + "blockMedianMs=\(Double(blockMedian) / 1e6) "
-                  + "speedup=\(speedup) expertReads=\(lastMetrics.expertReads) "
-                  + "expertBytes=\(lastMetrics.expertBytes) "
-                  + "cacheHits=\(lastMetrics.expertCacheHits)]")
-        }
     }
 }

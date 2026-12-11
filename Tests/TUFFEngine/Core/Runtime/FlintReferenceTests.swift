@@ -3,9 +3,11 @@ import Metal
 import Testing
 import TUFFValidationSupport
 @testable import TUFFEngine
+import TUFFTestSupport
 
 @Suite(.serialized) struct FlintReferenceTests {
-    @Test func pinnedSingleTokenLogits() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_FLINT_OUTPUT", "TUFF_FLINT_REFERENCE")))
+    func pinnedSingleTokenLogits() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["TUFF_FLINT_OUTPUT"], let reference = env["TUFF_FLINT_REFERENCE"] else { return }
         let object = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: reference))) as? [String: Any])
@@ -29,7 +31,8 @@ import TUFFValidationSupport
             #expect(abs(Double(actual[index]) - expected) < 0.5)
         }
     }
-    @Test func pinnedChatGreedyReference() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_FLINT_OUTPUT", "TUFF_FLINT_REFERENCE_CHAT")))
+    func pinnedChatGreedyReference() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["TUFF_FLINT_OUTPUT"], let reference = env["TUFF_FLINT_REFERENCE_CHAT"] else { return }
         let object = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: reference))) as? [String: Any])

@@ -96,8 +96,6 @@ final class ResidentBufferSet {
         let fileOffset: UInt64
         let size: UInt64
         let tensorNames: [String]
-
-        var endOffset: UInt64 { fileOffset + size }
     }
 
     struct ResolvedEntry {

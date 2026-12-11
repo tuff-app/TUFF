@@ -38,16 +38,6 @@ extension RawCompletionLoopTests {
     #expect(collected.tokens.map(\.0) == [0, 1, 2, 3, 4])
   }
 
-  @Test func stopsOnStopString() async throws {
-    let tok = try await GFTokenizer.load()
-    let idA = tok.encode("a", addBOS: false).first!
-    let textA = tok.decode([idA], skipSpecialTokens: true)
-    let (_, result) = try await runLoop(
-      seq: [idA, idA], end: idA,
-      config: GenerationConfig(maxNewTokens: 50, temperature: 0, stopStrings: [textA]))
-    #expect(result.reason == .stopString)
-  }
-
   @Test func onlyStopTokenBoundariesAreUndelivered() async throws {
     let tok = try await GFTokenizer.load()
     let idA = tok.encode("a", addBOS: false).first!

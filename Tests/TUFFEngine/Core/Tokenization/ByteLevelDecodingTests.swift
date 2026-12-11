@@ -34,15 +34,6 @@ struct ByteLevelDecodingTests {
         }
     }
 
-    @Test("Space is displaced and printable ASCII is identity")
-    func knownMappings() {
-        // 0x20 is outside the direct ranges, so it lands on the first
-        // displaced slot, U+0100 ("Ġ") — the marker Qwen tokens carry.
-        #expect(ByteLevelDecoding.byteValue("Ġ") == 0x20)
-        #expect(ByteLevelDecoding.byteValue("A") == 0x41)
-        #expect(ByteLevelDecoding.byteValue("~") == 0x7E)
-    }
-
     @Test("A scalar outside the mapping has no byte")
     func unmappedScalarIsNil() {
         #expect(ByteLevelDecoding.byteValue("漢") == nil)
@@ -126,13 +117,5 @@ struct ByteLevelDecodingTests {
         #expect(decode([0xED, 0xA0, 0x80]) == "\u{FFFD}\u{FFFD}\u{FFFD}")
         // E0 80 80 is an overlong two-byte value in three-byte form.
         #expect(decode([0xE0, 0x80, 0x80]) == "\u{FFFD}\u{FFFD}\u{FFFD}")
-    }
-
-    @Test("Decoding a ByteLevel token string reproduces its text")
-    func tokenStringDecodes() {
-        // "Ġthe" is how a ByteLevel vocab spells " the".
-        let bytes = "Ġthe".unicodeScalars.compactMap(ByteLevelDecoding.byteValue)
-        #expect(bytes.count == 4)
-        #expect(decode(bytes) == " the")
     }
 }

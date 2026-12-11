@@ -109,3 +109,72 @@ public final class LeasedModelRunner: ChunkedPrefillRunner, ContinuableLogitProd
 extension LeasedModelRunner: PrefillPhaseReporting {
     public var prefillPhaseTimes: PrefillPhaseTimes { runner.prefillPhaseTimes }
 }
+
+/// Speculation through the lease: each target call takes it, like a token
+/// forward, so other sessions can run between a block's verify and commit.
+/// The transaction itself lives in this session's own runner.
+extension LeasedModelRunner: SpeculativeVerificationRunner {
+    public var supportsSpeculativeVerification: Bool { runner.supportsSpeculativeVerification }
+
+    public var automaticSpeculationCanPay: Bool { runner.automaticSpeculationCanPay }
+
+    public func verifySpeculativeBlock(tokens: [Int32], startPosition: Int,
+                                       into logits: MTLBuffer) async throws
+        -> SpeculativeVerificationResult {
+        let output = SessionOutputBuffer(buffer: logits)
+        return try await lease.withLease {
+            try await self.runner.verifySpeculativeBlock(
+                tokens: tokens, startPosition: startPosition, into: output.buffer)
+        }
+    }
+
+    public var supportsSampledSpeculativeVerification: Bool {
+        runner.supportsSampledSpeculativeVerification
+    }
+
+    public func verifySpeculativeBlockLogits(tokens: [Int32], startPosition: Int,
+                                             rowLogits: MTLBuffer) async throws
+        -> SpeculativeVerificationMetrics {
+        let output = SessionOutputBuffer(buffer: rowLogits)
+        return try await lease.withLease {
+            try await self.runner.verifySpeculativeBlockLogits(
+                tokens: tokens, startPosition: startPosition, rowLogits: output.buffer)
+        }
+    }
+
+    public func commitSpeculativePrefix(_ count: Int) async throws {
+        try await lease.withLease {
+            try await self.runner.commitSpeculativePrefix(count)
+        }
+    }
+
+    public func speculativeBoundaryToken() async throws -> Int32? {
+        try await runner.speculativeBoundaryToken()
+    }
+}
+
+#if !TUFF_ENGINE_GPT_OSS
+extension LeasedModelRunner: MTPDraftingRunner {
+    public func prepareMTPDrafting() -> Bool { runner.prepareMTPDrafting() }
+
+    public func resetMTPDrafting() { runner.resetMTPDrafting() }
+
+    public func proposeMTP(history: [Int32], maxTokens: Int, startPosition: Int) async throws -> DraftProposal {
+        try await lease.withLease {
+            try await self.runner.proposeMTP(history: history, maxTokens: maxTokens,
+                                             startPosition: startPosition)
+        }
+    }
+
+    public func setSpeculativeBoundaryToken(_ token: Int32) {
+        runner.setSpeculativeBoundaryToken(token)
+    }
+
+    public var pendingSpeculativeToken: Int32? { runner.pendingSpeculativeToken }
+
+    public var mtpPolicyMemory: MTPBlockPolicy.Memory? {
+        get { runner.mtpPolicyMemory }
+        set { runner.mtpPolicyMemory = newValue }
+    }
+}
+#endif

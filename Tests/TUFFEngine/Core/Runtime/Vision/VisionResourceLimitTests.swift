@@ -71,7 +71,7 @@ import Testing
         let context = try MetalContext()
         let config = VisionConfig()
         let runtime = try VisionRuntime.open(
-            textModelURL: modelURL, context: context, environment: [:])
+            textModelURL: modelURL, context: context)
 
         let rows = config.poolingKernel * config.poolingKernel
         let patches = try #require(context.device.makeBuffer(
@@ -117,7 +117,7 @@ import Testing
         #expect(throws: (any Error).self) {
             _ = try VisionRuntime.open(
                 textModelURL: modelURL, context: context,
-                visionPackURL: candidate, environment: [:])
+                visionPackURL: candidate)
         }
 
         let lock = parent.appendingPathComponent(".model.vision.gturbo.use.lock")
@@ -151,38 +151,15 @@ import Testing
         try VisionRuntime.requireSupportedDevice(supported: true)
     }
 
-    @Test(.enabled(if: !Self.supportsVisionRuntime,
-                   "requires a GPU below Apple7"))
-    func unsupportedDeviceIsRejectedBeforeModelIO() throws {
-        let context = try MetalContext()
-        let missing = FileManager.default.temporaryDirectory
-            .appendingPathComponent("missing-model-\(UUID().uuidString)")
-        #expect {
-            _ = try VisionRuntime.open(textModelURL: missing, context: context)
-        } throws: { error in
-            guard case VisionRuntimeError.unsupportedKernel(let detail) = error else {
-                return false
-            }
-            return detail.contains("requires an Apple Silicon Mac")
+    @Test func onlyTheGemmaTowerOnTensorOpsMacsUsesTheMPPAttention() {
+        #expect(VisionRuntime.attentionUsesTensorOps(
+            tensorOps: true, config: VisionConfig()))
+        #expect(!VisionRuntime.attentionUsesTensorOps(
+            tensorOps: false, config: VisionConfig()))
+        for family in [ModelFamily.qwen36, .qwen4Exp] {
+            #expect(!VisionRuntime.attentionUsesTensorOps(
+                tensorOps: true, config: VisionConfig(family: family)))
         }
-    }
-
-    @Test func defaultKernelSelectionKeepsPromotedAndBaselinePathsDistinct() {
-        let promoted = VisionRuntime.resolvedKernelEnvironment([:])
-        #expect(promoted["TUFF_VISION_ATTENTION_MPP"] == "1")
-        #expect(promoted["TUFF_VISION_REGISTER_GEMM"] == "1")
-
-        let baseline = VisionRuntime.resolvedKernelEnvironment(
-            ["TUFF_VISION_BASELINE_KERNELS": "1"])
-        #expect(baseline["TUFF_VISION_ATTENTION_MPP"] == nil)
-        #expect(baseline["TUFF_VISION_REGISTER_GEMM"] == nil)
-
-        let explicit = VisionRuntime.resolvedKernelEnvironment([
-            "TUFF_VISION_ATTENTION_Q8": "1",
-            "TUFF_VISION_REGISTER_ATTENTION": "1",
-        ])
-        #expect(explicit["TUFF_VISION_ATTENTION_MPP"] == nil)
-        #expect(explicit["TUFF_VISION_REGISTER_GEMM"] == nil)
     }
 
     private static func writeSolidPNG(width: Int, height: Int, to url: URL) throws {
@@ -227,57 +204,8 @@ import Testing
 
     static var visionModelURL: URL? { visionModelURL() }
 
-    /// The real Qwen tower is deliberately opt-in: a normal package test must
-    /// never map or execute a locally installed 0.9 GB companion merely because
-    /// it happens to exist. Set the documented flag to validate that exact pack.
-    static var qwenOptInModelURL: URL? {
-        guard ProcessInfo.processInfo.environment[
-            "TUFF_VALIDATE_QWEN_VISION"] == "1" else { return nil }
-        let manager = FileManager.default
-        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        while directory.path != "/" {
-            let candidate = directory.appendingPathComponent("scratch/qwen36.gturbo")
-            if let companion = try? VisionPackLocation.companionURL(
-                forTextModel: candidate),
-               manager.fileExists(atPath: candidate.path),
-               manager.fileExists(atPath: companion.path) {
-                return candidate
-            }
-            directory = directory.deletingLastPathComponent()
-        }
-        return nil
-    }
-
     static var supportsVisionRuntime: Bool {
         MTLCreateSystemDefaultDevice()?.supportsFamily(.apple7) == true
-    }
-
-    @Test(.enabled(if: Self.qwenOptInModelURL != nil && Self.supportsVisionRuntime,
-                   "set TUFF_VALIDATE_QWEN_VISION=1 with the local Qwen pack installed"))
-    func optInRealQwenStillImageTowerProducesFiniteLanguageFeatures() throws {
-        let textModel = try #require(Self.qwenOptInModelURL)
-        let context = try MetalContext()
-        let runtime = try VisionRuntime.open(
-            textModelURL: textModel, context: context, environment: [:])
-        let image = FileManager.default.temporaryDirectory
-            .appendingPathComponent("qwen-real-vision-\(UUID().uuidString).png")
-        defer { try? FileManager.default.removeItem(at: image) }
-        try Self.writeSolidPNG(width: 256, height: 256, to: image)
-
-        let features = try runtime.encodeImage(at: image)
-
-        #expect(runtime.config.family == .qwen36)
-        #expect(features.family == .qwen36)
-        #expect(features.hiddenSize == 2_048)
-        #expect(features.tokenCount == 64)
-        let values = features.buffer.contents().bindMemory(
-            to: Float16.self, capacity: features.tokenCount * features.hiddenSize)
-        for index in stride(
-            from: 0,
-            to: features.tokenCount * features.hiddenSize,
-            by: 4_093) {
-            #expect(Float(values[index]).isFinite)
-        }
     }
 
     @Test func osSidecarsDoNotInvalidateAPack() {

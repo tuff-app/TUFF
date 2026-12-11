@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import TUFFModelCatalog
 @testable import TUFFAppCore
+import TUFFTestSupport
 
 @Suite(.serialized) struct AppResidencyCoordinatorTests {
     @Test func imageWorkspaceBlocksOtherModelsOnlyWhileInUse() async throws {
@@ -62,7 +63,8 @@ import TUFFModelCatalog
     /// the whole budget, so a second session can still open beside them.
     /// Point `TUFF_UNLISTED_PACK` at a real pack whose manifest model ID this
     /// build does not list.
-    @Test func unlistedPackWithReadableLayoutIsSizedFromIt() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_UNLISTED_PACK")))
+    func unlistedPackWithReadableLayoutIsSizedFromIt() async throws {
         guard let path = ProcessInfo.processInfo.environment["TUFF_UNLISTED_PACK"] else { return }
         let pack = URL(fileURLWithPath: path, isDirectory: true)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("TUFFUnlisted-\(UUID())")

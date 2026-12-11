@@ -142,20 +142,6 @@ import Testing
         #expect(controller.isEnabled)
     }
 
-    @Test func adaptiveControllerDisablesAfterZeroAcceptance() {
-        var controller = SpeculativeDecodeController(
-            config: SpeculativeDecodeConfig(mode: .auto, draftTokens: 8))
-
-        controller.record(proposedTokens: 4,
-                          acceptedTokens: 0,
-                          verificationWallNanos: 1_000,
-                          draftWallNanos: 1,
-                          boundaryAdvanceNanos: 100)
-
-        #expect(controller.disabled)
-        #expect(controller.blockSize(remainingTokens: 8) == 0)
-    }
-
     @Test func adaptiveControllerStopsWhenExpertTrafficIsUnprofitable() {
         var controller = SpeculativeDecodeController(
             config: SpeculativeDecodeConfig(mode: .auto, draftTokens: 8))
@@ -220,19 +206,60 @@ import Testing
         #expect(controller.isEnabled)
     }
 
-    @Test func appAndServerSpeculateOnlyForPlainGreedyRequests() {
+    @Test func appAndServerSpeculateForEveryRequestButBenchmarks() {
         let greedy = GenerationConfig(maxNewTokens: 64, temperature: 0)
         #expect(greedy.withAutomaticSpeculation(environment: [:]).speculative.mode == .auto)
         #expect(greedy.withAutomaticSpeculation(environment: [:]).automaticDraftProducer != nil)
         #expect(greedy.withAutomaticSpeculation(environment: ["TUFF_SPECULATIVE": "off"])
             .speculative.mode == .off)
-        let sampled = GenerationConfig(maxNewTokens: 64, temperature: 0.7)
-        #expect(sampled.withAutomaticSpeculation(environment: [:]).speculative.mode == .off)
+        // Sampled requests replay the sampler over verified rows.
+        let sampled = GenerationConfig(maxNewTokens: 64, temperature: 0.7, topK: 20, topP: 0.8)
+        #expect(sampled.withAutomaticSpeculation(environment: [:]).speculative.mode == .auto)
+        #expect(sampled.withAutomaticSpeculation(environment: [:]).automaticDraftProducer != nil)
+        #expect(sampled.withAutomaticSpeculation(environment: ["TUFF_SPECULATIVE": "off"])
+            .speculative.mode == .off)
         #expect(sampled.automaticDraftProducer == nil)
         let benchmark = GenerationConfig(maxNewTokens: 64, temperature: 0, ignoreEOS: true)
         #expect(benchmark.withAutomaticSpeculation(environment: [:]).speculative.mode == .off)
+        let sampledBenchmark = GenerationConfig(maxNewTokens: 64, temperature: 1, ignoreEOS: true)
+        #expect(sampledBenchmark.withAutomaticSpeculation(environment: [:]).speculative.mode == .off)
         let penalized = GenerationConfig(maxNewTokens: 64, temperature: 0, repetitionPenalty: 1.1)
-        #expect(penalized.withAutomaticSpeculation(environment: [:]).speculative.mode == .off)
+        #expect(penalized.withAutomaticSpeculation(environment: [:]).speculative.mode == .auto)
+    }
+
+    /// Sampled acceptance: row r's draw must equal draft r + 1. Rows past
+    /// the first batch are drawn only when that batch all matched.
+    @Test func sampledAcceptanceStopsDrawingAtTheFirstMismatch() throws {
+        let proposal: [Int32] = [10, 11, 12, 13]
+        func run(_ draws: [Int32]) throws -> (SpeculativeGreedyDecision, [Range<Int>]) {
+            var asked: [Range<Int>] = []
+            let decision = try SpeculativeDecoder.drawUntilMismatch(
+                proposal: proposal, firstBatch: 2) { rows in
+                asked.append(rows)
+                return rows.map { draws[$0] }
+            }
+            return (decision, asked)
+        }
+        // The first row's draw differs: only the first batch is drawn.
+        let (early, earlyAsked) = try run([99, 12, 13, 14])
+        #expect(early == SpeculativeGreedyDecision(acceptedDraftCount: 1, firstMismatchIndex: 1,
+                                                   nextTargetToken: 99))
+        #expect(earlyAsked == [0..<2])
+        // A mismatch in the second batch.
+        let (late, lateAsked) = try run([11, 12, 77, 14])
+        #expect(late == SpeculativeGreedyDecision(acceptedDraftCount: 3, firstMismatchIndex: 3,
+                                                  nextTargetToken: 77))
+        #expect(lateAsked == [0..<2, 2..<4])
+        // Every draft matches: the last row's draw is the bonus.
+        let (all, _) = try run([11, 12, 13, 55])
+        #expect(all == SpeculativeGreedyDecision(acceptedDraftCount: 4, firstMismatchIndex: nil,
+                                                 nextTargetToken: 55))
+        // A one-token block is just the boundary and its bonus.
+        let single = try SpeculativeDecoder.drawUntilMismatch(proposal: [10], firstBatch: 2) { rows in
+            rows.map { _ in 42 }
+        }
+        #expect(single == SpeculativeGreedyDecision(acceptedDraftCount: 1, firstMismatchIndex: nil,
+                                                    nextTargetToken: 42))
     }
 
     @Test func offModeNeverResumes() {

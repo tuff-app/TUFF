@@ -85,7 +85,6 @@ package struct PrefillChunkScratchLayout: Sendable, Equatable {
     package var hcInjectElements: Int { streamCount > 1 ? chunkTokens * streamCount : 0 }
     package var ngramEmbeddingElements: Int { chunkTokens * ngramEmbedDim }
     package var qElements: Int { chunkTokens * qProjElementsPerToken }
-    package var attnElements: Int { chunkTokens * maxQElementsPerToken }
     package var attnQElements: Int { chunkTokens * attnGateElementsPerToken }
     package var attnGateElements: Int { attnQElements }
     package var gdnConvOutElements: Int { chunkTokens * gdnQKVDim }

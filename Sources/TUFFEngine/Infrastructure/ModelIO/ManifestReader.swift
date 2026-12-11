@@ -1,12 +1,3 @@
 @_exported import TUFFModelMetadata
-public typealias ManifestFileEntry = TUFFModelMetadata.ManifestFileEntry
-public typealias ManifestArch = TUFFModelMetadata.ManifestArch
-public typealias ManifestHyperConnection = TUFFModelMetadata.ManifestHyperConnection
-public typealias ManifestNgramEmbedding = TUFFModelMetadata.ManifestNgramEmbedding
-public typealias ManifestAttentionIndexer = TUFFModelMetadata.ManifestAttentionIndexer
-public typealias ManifestQuantSlot = TUFFModelMetadata.ManifestQuantSlot
-public typealias ManifestQuant = TUFFModelMetadata.ManifestQuant
-public typealias ManifestNgramShard = TUFFModelMetadata.ManifestNgramShard
-public typealias ManifestNgramTable = TUFFModelMetadata.ManifestNgramTable
 public typealias Manifest = TUFFModelMetadata.Manifest
 public typealias ManifestReader = TUFFModelMetadata.ManifestReader

@@ -558,6 +558,9 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
             runner: event.runner.map(runnerDiagnostics),
             droppedTurns: event.droppedTurns ?? 0)
         diagnostics.cachedPromptTokens = event.cachedPromptTokens
+        diagnostics.draftedTokens = event.draftedTokens
+        diagnostics.acceptedDraftTokens = event.acceptedDraftTokens
+        diagnostics.speculationPaused = event.speculationPaused
         diagnostics.conversationCacheSource = event.conversationCacheSource
         diagnostics.retainedConversations = event.retainedConversations
         diagnostics.retainedConversationBytes = event.retainedConversationBytes

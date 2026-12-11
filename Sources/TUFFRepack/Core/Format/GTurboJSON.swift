@@ -6,7 +6,6 @@ import TUFFFormat
 /// rather than streaming.
 enum GTurboJSON {
 
-    static let magic = GTurboFormatV1.magic
     static let versionMajor = GTurboFormatV1.versionMajor
     static let versionMinor = GTurboFormatV1.versionMinor
 

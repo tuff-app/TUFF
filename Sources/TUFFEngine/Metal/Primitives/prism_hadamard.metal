@@ -179,14 +179,6 @@ kernel void prism_affine2_gemv(
     }
 }
 
-static inline float prism_code_dot(uint packed, float4 x0, float4 x1, float4 x2, float4 x3) {
-    const float4 c0 = float4(uint4(packed, packed >> 2, packed >> 4, packed >> 6) & 3u);
-    const float4 c1 = float4(uint4(packed >> 8, packed >> 10, packed >> 12, packed >> 14) & 3u);
-    const float4 c2 = float4(uint4(packed >> 16, packed >> 18, packed >> 20, packed >> 22) & 3u);
-    const float4 c3 = float4(uint4(packed >> 24, packed >> 26, packed >> 28, packed >> 30) & 3u);
-    return dot(c0, x0) + dot(c1, x1) + dot(c2, x2) + dot(c3, x3);
-}
-
 // Code k of a word sits at bits 2k, so (packed & (3 << 2k)) is code * 4^k.
 // Multiplying x by 4^-k first turns each code into one AND and a convert,
 // with no shift. Powers of two scale exactly, so every product, and so the
@@ -247,45 +239,6 @@ static inline void prism_gemv_wide_core(
     }
 }
 
-// The same loop shifting each code down; kept to compare against.
-static inline void prism_gemv_wide_shift_core(
-    device const half *input, device const uint *weights,
-    device const half *scales, device const half *biases, device half *output,
-    uint columns, uint outputs, uint firstRow, uint lane) {
-    const uint groups = columns / 128u;
-    const uint words = columns / 16u;
-    float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint rowWords[4], rowGroups[4];
-    for (uint r = 0; r < 4u; ++r) {
-        const uint row = min(firstRow + r, outputs - 1u);
-        rowWords[r] = row * words;
-        rowGroups[r] = row * groups;
-    }
-    for (uint word = lane * 2u; word < words; word += 64u) {
-        const device half4 *xp = (const device half4 *)(input + word * 16u);
-        const float4 a0 = float4(xp[0]), a1 = float4(xp[1]), a2 = float4(xp[2]), a3 = float4(xp[3]);
-        const float4 b0 = float4(xp[4]), b1 = float4(xp[5]), b2 = float4(xp[6]), b3 = float4(xp[7]);
-        const float xsum = dot(a0 + a1 + a2 + a3 + b0 + b1 + b2 + b3, float4(1.0f));
-        const uint quantGroup = word / 8u;
-        uint2 packed[4];
-        float s[4], b[4];
-        for (uint r = 0; r < 4u; ++r) {
-            packed[r] = *(const device uint2 *)(weights + rowWords[r] + word);
-            s[r] = float(scales[rowGroups[r] + quantGroup]);
-            b[r] = float(biases[rowGroups[r] + quantGroup]);
-        }
-        for (uint r = 0; r < 4u; ++r) {
-            const float codeDot = prism_code_dot(packed[r].x, a0, a1, a2, a3)
-                                + prism_code_dot(packed[r].y, b0, b1, b2, b3);
-            sums[r] = fma(s[r], codeDot, fma(b[r], xsum, sums[r]));
-        }
-    }
-    for (uint r = 0; r < 4u; ++r) {
-        const float sum = simd_sum(sums[r]);
-        if (lane == 0 && firstRow + r < outputs) output[firstRow + r] = half(sum);
-    }
-}
-
 kernel void prism_affine2_gemv_wide(
     device const half *input [[buffer(0)]],
     device const uint *weights [[buffer(1)]],
@@ -302,7 +255,11 @@ kernel void prism_affine2_gemv_wide(
     prism_gemv_wide_core(input, weights, scales, biases, output, columns, outputs, firstRow, lane);
 }
 
-kernel void prism_affine2_gemv_wide_shift(
+// prism_gemv_wide_core for up to eight token rows that share each weight
+// load. Every token's arithmetic is the single-row kernel's, in the same
+// order, so a speculative verification row equals the decode step for that
+// token. Token rows are `columns` apart; output rows `outputStride` apart.
+kernel void prism_affine2_gemv_wide_rows(
     device const half *input [[buffer(0)]],
     device const uint *weights [[buffer(1)]],
     device const half *scales [[buffer(2)]],
@@ -310,12 +267,66 @@ kernel void prism_affine2_gemv_wide_shift(
     device half *output [[buffer(4)]],
     constant uint &columns [[buffer(5)]],
     constant uint &outputs [[buffer(6)]],
+    constant uint &rows [[buffer(7)]],
+    constant uint &outputStride [[buffer(8)]],
     uint group [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     const uint firstRow = (group * 2u + simd) * 4u;
     if (firstRow >= outputs) return;
-    prism_gemv_wide_shift_core(input, weights, scales, biases, output, columns, outputs, firstRow, lane);
+    const uint tokens = min(rows, 8u);
+    const uint groups = columns / 128u;
+    const uint words = columns / 16u;
+    const float4 s0 = prism_q2_scale0, s1 = s0 / 256.0f, s2 = s1 / 256.0f, s3 = s2 / 256.0f;
+    // Every loop over tokens is unrolled with a uniform guard, so the
+    // accumulators stay in registers instead of indexed thread memory.
+    float sums[8][4];
+    #pragma unroll
+    for (uint t = 0; t < 8u; ++t) {
+        #pragma unroll
+        for (uint r = 0; r < 4u; ++r) sums[t][r] = 0.0f;
+    }
+    uint rowWords[4], rowGroups[4];
+    for (uint r = 0; r < 4u; ++r) {
+        const uint row = min(firstRow + r, outputs - 1u);
+        rowWords[r] = row * words;
+        rowGroups[r] = row * groups;
+    }
+    for (uint word = lane * 2u; word < words; word += 64u) {
+        const uint quantGroup = word / 8u;
+        uint2 packed[4];
+        float s[4], b[4];
+        for (uint r = 0; r < 4u; ++r) {
+            packed[r] = *(const device uint2 *)(weights + rowWords[r] + word);
+            s[r] = float(scales[rowGroups[r] + quantGroup]);
+            b[r] = float(biases[rowGroups[r] + quantGroup]);
+        }
+        #pragma unroll
+        for (uint t = 0; t < 8u; ++t) {
+            if (t >= tokens) break;
+            const device half4 *xp = (const device half4 *)(input + t * columns + word * 16u);
+            const float4 a0 = float4(xp[0]), a1 = float4(xp[1]), a2 = float4(xp[2]), a3 = float4(xp[3]);
+            const float4 b0 = float4(xp[4]), b1 = float4(xp[5]), b2 = float4(xp[6]), b3 = float4(xp[7]);
+            const float xsum = dot(a0 + a1 + a2 + a3 + b0 + b1 + b2 + b3, float4(1.0f));
+            const float4 sa0 = a0 * s0, sa1 = a1 * s1, sa2 = a2 * s2, sa3 = a3 * s3;
+            const float4 sb0 = b0 * s0, sb1 = b1 * s1, sb2 = b2 * s2, sb3 = b3 * s3;
+            #pragma unroll
+            for (uint r = 0; r < 4u; ++r) {
+                const float codeDot = prism_code_dot_scaled(packed[r].x, sa0, sa1, sa2, sa3)
+                                    + prism_code_dot_scaled(packed[r].y, sb0, sb1, sb2, sb3);
+                sums[t][r] = fma(s[r], codeDot, fma(b[r], xsum, sums[t][r]));
+            }
+        }
+    }
+    #pragma unroll
+    for (uint t = 0; t < 8u; ++t) {
+        if (t >= tokens) break;
+        #pragma unroll
+        for (uint r = 0; r < 4u; ++r) {
+            const float sum = simd_sum(sums[t][r]);
+            if (lane == 0 && firstRow + r < outputs) output[t * outputStride + firstRow + r] = half(sum);
+        }
+    }
 }
 
 // Two projections in one dispatch: rows [0, outputsA) use set A, the next
@@ -373,50 +384,32 @@ kernel void prism_f32_gemv_dual(
     if (lane == 0) (second ? outputB : outputA)[row] = sum;
 }
 
-// Four SIMD groups split the columns of the same four rows and combine through
-// threadgroup memory, so each lane issues far fewer dependent loads.
-kernel void prism_affine2_gemv_split(
+// prism_f32_gemv_dual's arithmetic for token rows `inputStride` apart: one
+// output per threadgroup, rows A then B, written at `token * outputs + row`.
+kernel void prism_f32_gemv_dual_rows(
     device const half *input [[buffer(0)]],
-    device const uint *weights [[buffer(1)]],
-    device const half *scales [[buffer(2)]],
-    device const half *biases [[buffer(3)]],
-    device half *output [[buffer(4)]],
+    device const float *weightsA [[buffer(1)]],
+    device const float *weightsB [[buffer(2)]],
+    device float *outputA [[buffer(3)]],
+    device float *outputB [[buffer(4)]],
     constant uint &columns [[buffer(5)]],
     constant uint &outputs [[buffer(6)]],
-    uint group [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]],
+    constant uint &inputStride [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float partial[4][4];
-    const uint firstRow = group * 4u;
-    const uint groups = columns / 128u;
-    const uint words = columns / 16u;
-    const uint span = words / 4u;
-    float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint rowWords[4], rowGroups[4];
-    for (uint r = 0; r < 4u; ++r) {
-        const uint row = min(firstRow + r, outputs - 1u);
-        rowWords[r] = row * words;
-        rowGroups[r] = row * groups;
+    const bool second = group.x >= outputs;
+    const uint row = second ? group.x - outputs : group.x;
+    const uint token = group.y;
+    device const float *weights = second ? weightsB : weightsA;
+    device const half *x = input + token * inputStride;
+    float sum = 0.0f;
+    for (uint col = lane * 4u; col < columns; col += 128u) {
+        const float4 w = *(device const float4 *)(weights + row * columns + col);
+        const float4 v = float4(*(device const half4 *)(x + col));
+        sum += dot(w, v);
     }
-    for (uint word = simd * span + lane; word < (simd + 1u) * span; word += 32u) {
-        const device half4 *xp = (const device half4 *)(input + word * 16u);
-        const float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
-        const float xsum = dot(x0 + x1 + x2 + x3, float4(1.0f));
-        const uint quantGroup = word / 8u;
-        for (uint r = 0; r < 4u; ++r) {
-            const float codeDot = prism_code_dot(weights[rowWords[r] + word], x0, x1, x2, x3);
-            sums[r] = fma(float(scales[rowGroups[r] + quantGroup]), codeDot,
-                          fma(float(biases[rowGroups[r] + quantGroup]), xsum, sums[r]));
-        }
-    }
-    for (uint r = 0; r < 4u; ++r) {
-        const float sum = simd_sum(sums[r]);
-        if (lane == 0) partial[simd][r] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd == 0 && lane < 4u && firstRow + lane < outputs) {
-        output[firstRow + lane] = half(partial[0][lane] + partial[1][lane] + partial[2][lane] + partial[3][lane]);
-    }
+    sum = simd_sum(sum);
+    if (lane == 0) (second ? outputB : outputA)[token * outputs + row] = sum;
 }
 
 // Each SIMD group shares a dequantized weight across four token rows. The

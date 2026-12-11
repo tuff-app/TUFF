@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import TUFFInferenceTypes
 @testable import TUFFEngine
+import TUFFTestSupport
 
 /// Inkling 2's prompt format and the decoder that reads a turn back.
 /// Expected prompts were rendered by the publisher's `chat_template.jinja`.
@@ -221,7 +222,8 @@ import TUFFInferenceTypes
     }
 
     /// The real tokenizer against Hugging Face `tokenizers`, when it is at hand.
-    @Test func realTokenizerEncodesLikeTheReference() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_INKLING_TOKENIZER_DIR")))
+    func realTokenizerEncodesLikeTheReference() async throws {
         guard let path = ProcessInfo.processInfo.environment["TUFF_INKLING_TOKENIZER_DIR"] else { return }
         struct Case: Decodable { let text: String; let ids: [Int32] }
         let cases = try JSONDecoder().decode([Case].self,

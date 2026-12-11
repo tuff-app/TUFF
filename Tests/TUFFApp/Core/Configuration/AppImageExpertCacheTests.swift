@@ -42,15 +42,6 @@ import TUFFRuntimeDescriptions
         #expect(image.expertCacheSlots >= RuntimeConfiguration.minimumExpertCacheSlotsForChunkedPrefill)
     }
 
-    private func withVisionEnabled<T>(_ body: () throws -> T) rethrows -> T {
-        let previous = ProcessInfo.processInfo.environment["TUFF_VISION_RUNTIME"]
-        setenv("TUFF_VISION_RUNTIME", "1", 1)
-        defer {
-            if let previous { setenv("TUFF_VISION_RUNTIME", previous, 1) } else { unsetenv("TUFF_VISION_RUNTIME") }
-        }
-        return try body()
-    }
-
     private func writePNG(to url: URL) throws {
         let image = NSImage(size: NSSize(width: 32, height: 32))
         image.lockFocus()
@@ -86,7 +77,7 @@ import TUFFRuntimeDescriptions
 
         let png = root.appendingPathComponent("red.png")
         try writePNG(to: png)
-        withVisionEnabled { model.addImages([png]) }
+        model.addImages([png])
         let deadline = Date().addingTimeInterval(5)
         while model.isAddingImages, Date() < deadline { try await Task.sleep(nanoseconds: 5_000_000) }
         try #require(model.imageAttachments.count == 1)
@@ -125,7 +116,7 @@ import TUFFRuntimeDescriptions
 
         let png = root.appendingPathComponent("red.png")
         try writePNG(to: png)
-        withVisionEnabled { model.addImages([png]) }
+        model.addImages([png])
         let deadline = Date().addingTimeInterval(5)
         while model.isAddingImages, Date() < deadline { try await Task.sleep(nanoseconds: 5_000_000) }
         try #require(model.imageAttachments.count == 1)

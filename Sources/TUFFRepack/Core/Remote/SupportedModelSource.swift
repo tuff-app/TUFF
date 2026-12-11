@@ -70,7 +70,7 @@ public struct SupportedModelSource: Sendable, Equatable {
     public static let ornith15_397B = SupportedModelSource(catalog: TUFFModelCatalog.ornith15_397B)
 
     /// Default source when no `--model` selector is given.
-    public static let `default` = gemma4
+    public static let `default` = qwen4_35B_A3B
 
     public static let all: [SupportedModelSource] =
         TUFFModelCatalog.all.map(SupportedModelSource.init(catalog:))

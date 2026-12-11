@@ -138,8 +138,6 @@ public enum DecodeModelReasoningEffort: String, Codable, Sendable, Equatable {
     case high
 }
 
-public typealias DecodeGPTOSSReasoningEffort = DecodeModelReasoningEffort
-
 public struct DecodeGenerationRequest: Codable, Sendable {
     public var prompt: String
     /// Prior turns, oldest first. Decoded as empty when absent, so an older
@@ -177,6 +175,10 @@ public struct DecodeGenerationRequest: Codable, Sendable {
     public var conversationKey: String?
     public var preservesFullHistory: Bool
     public var ignoreEOS: Bool
+    /// False turns off automatic speculation for this request: plain decode,
+    /// no multi-token prediction or prompt lookup. Absent means on, as in
+    /// every request before it existed.
+    public var automaticSpeculation: Bool?
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -212,6 +214,7 @@ public struct DecodeGenerationRequest: Codable, Sendable {
         conversationKey = try container.decodeIfPresent(String.self, forKey: .conversationKey)
         preservesFullHistory = try container.decodeIfPresent(Bool.self, forKey: .preservesFullHistory) ?? false
         ignoreEOS = try container.decodeIfPresent(Bool.self, forKey: .ignoreEOS) ?? false
+        automaticSpeculation = try container.decodeIfPresent(Bool.self, forKey: .automaticSpeculation)
     }
 
     public init(prompt: String, systemPrompt: String? = nil,
@@ -376,6 +379,10 @@ public struct DecodeServiceEvent: Codable, Sendable {
     /// from other errors.
     public var errorKind: String?
     public var cachedPromptTokens: Int?
+    /// Speculation counts for the reply; absent from older services.
+    public var draftedTokens: Int?
+    public var acceptedDraftTokens: Int?
+    public var speculationPaused: Bool?
     public var conversationCacheSource: String?
     public var retainedConversations: Int?
     public var retainedConversationBytes: Int?

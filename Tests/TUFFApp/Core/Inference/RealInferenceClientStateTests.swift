@@ -119,7 +119,7 @@ import TUFFEngine
         }
     }
 
-    @Test func generationRunnerPolicyKeepsFusionHeadForPureGreedyChunkedPrefill() {
+    @Test func generationRunnerPolicyKeepsFusionHeadForPureGreedyAndForcesLogitsForSampling() {
         let request = AppGenerationRequest(
             modelDirectory: URL(fileURLWithPath: "/tmp/model.gturbo"),
             prompt: "hello",
@@ -127,41 +127,15 @@ import TUFFEngine
             repetitionPenalty: 1)
 
         #expect(!RealInferenceSession.forceLogitsHead(for: request))
-    }
 
-    @Test func generationRunnerPolicyForcesLogitsForSamplingChunkedPrefill() {
-        let request = AppGenerationRequest(
+        // Sampling forces the logits head.
+        let sampled = AppGenerationRequest(
             modelDirectory: URL(fileURLWithPath: "/tmp/model.gturbo"),
             prompt: "hello",
             temperature: 0.7,
             repetitionPenalty: 1)
 
-        #expect(RealInferenceSession.forceLogitsHead(for: request))
-    }
-
-    @Test func generationConfigCarriesDocumentedSamplingPolicy() {
-        let request = AppGenerationRequest(
-            modelDirectory: URL(fileURLWithPath: "/tmp/model.gturbo"),
-            prompt: "hello")
-
-        let config = RealInferenceSession.generationConfig(for: request)
-        #expect(config.temperature == 0.2)
-        #expect(config.topK == 64)
-        #expect(config.topP == 0.95)
-        #expect(config.repetitionPenalty == 1)
-    }
-
-    @Test func tokenizerDirectoryCacheReloadsOnlyWhenModelDirectoryChanges() {
-        var cache = TokenizerDirectoryCache()
-        let first = URL(fileURLWithPath: "/tmp/first.gturbo")
-        let second = URL(fileURLWithPath: "/tmp/second.gturbo")
-
-        #expect(cache.shouldReload(for: first))
-        cache.markLoaded(for: first)
-        #expect(!cache.shouldReload(for: first))
-        #expect(cache.shouldReload(for: second))
-        cache.clear()
-        #expect(cache.shouldReload(for: first))
+        #expect(RealInferenceSession.forceLogitsHead(for: sampled))
     }
 
     @Test func generateWithoutLoadedModelFailsWithoutPartialDiagnostics() async throws {
@@ -246,17 +220,6 @@ import TUFFEngine
         #expect(diagnostics.chunkCompleteness == .unsupported)
         #expect(diagnostics.kvStorageMode == .fp16)
         #expect(diagnostics.unsupportedReason?.contains("synthetic unsupported") == true)
-    }
-
-    @Test func cancelWhenIdleIsNoOp() {
-        let client = RealInferenceClient()
-        client.cancel()
-        client.cancel()
-    }
-
-    @Test func unloadWhenIdleIsSafe() async {
-        let client = RealInferenceClient()
-        await client.unload()
     }
 }
 

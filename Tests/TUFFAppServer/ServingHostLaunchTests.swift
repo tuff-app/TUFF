@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Testing
 import TUFFServerCore
+import TUFFTestSupport
 
 /// Exercises the real `TUFFServer --private-host` process (no model, no GPU).
 /// Guard-returns unless `TUFF_SERVING_HOST_EXECUTABLE` names the built binary.
@@ -16,7 +17,7 @@ import TUFFServerCore
         var snapshot: (hosts: [UUID], pids: [pid_t]) { lock.withLock { (hosts, pids) } }
     }
 
-    @Test(.timeLimit(.minutes(3)))
+    @Test(.enabled(if: laneProvides("TUFF_SERVING_HOST_EXECUTABLE")), .timeLimit(.minutes(3)))
     func racingClientsShareOneIndependentHostThatIdlesOutAfterTheLastClientLeaves() async throws {
         guard let path = ProcessInfo.processInfo.environment["TUFF_SERVING_HOST_EXECUTABLE"] else { return }
         let root = FileManager.default.temporaryDirectory

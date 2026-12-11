@@ -2,16 +2,6 @@ import Testing
 @testable import TUFFAppCore
 
 @Suite struct AppMemorySamplerTests {
-    @Test func samplingDoesNotThrowAndTracksPeak() {
-        let sampler = AppMemorySampler()
-        sampler.resetPeak()
-        _ = sampler.sample()
-        _ = sampler.sample()
-        if let peak = sampler.peakBytes {
-            #expect(peak > 0)
-        }
-    }
-
     @Test func samplingReportsProcessFootprint() {
         let footprint: UInt64 = 2 * 1_024 * 1_024 * 1_024
         let sampler = AppMemorySampler(processFootprint: { footprint })

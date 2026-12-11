@@ -119,6 +119,7 @@ struct ModelCatalogRow: View {
     @State private var showingDiscardConfirmation = false
     @State private var showingVisionDiscardConfirmation = false
     @State private var showingVisionRemoveConfirmation = false
+    @State private var showingMTPRemoveConfirmation = false
     @State private var showingDeleteConfirmation = false
 
     private var isSelected: Bool { install.id == model.selectedModelID }
@@ -135,6 +136,9 @@ struct ModelCatalogRow: View {
             }
             message
             actions
+            if install.isInstalled, model.showsMTPHeadRow(for: install) {
+                mtpHeadSupport
+            }
             if showsAddOns && install.descriptor.supportsImageInput {
                 visionSupport
             }
@@ -171,6 +175,12 @@ struct ModelCatalogRow: View {
                         + "requires downloading this add-on again.",
                      symbol: "photo", confirm: "Remove Image Support",
                      cancel: "Keep Image Support") { model.removeVisionPack(for: install) }
+        .tuffConfirm("Remove Faster replies for \(install.descriptor.displayName)?",
+                     isPresented: $showingMTPRemoveConfirmation,
+                     message: "Replies stay the same, generated at normal speed. "
+                        + "You can download the add-on again at any time.",
+                     symbol: "bolt", confirm: "Remove Add-on",
+                     cancel: "Keep Add-on") { model.removeMTPHead(for: install) }
         .tuffConfirm("Delete \(install.descriptor.displayName)?",
                      isPresented: $showingDeleteConfirmation,
                      message: deleteMessage,
@@ -461,6 +471,87 @@ struct ModelCatalogRow: View {
                 }
             }
             .controlSize(compact ? .small : .regular)
+        }
+    }
+
+    /// The multi-token prediction head, an optional add-on: downloaded only
+    /// when asked for here, and removable.
+    private var mtpHeadSupport: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider()
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Label("Faster replies", systemImage: "bolt")
+                    .appFont(.caption.weight(.semibold))
+                Spacer(minLength: 8)
+                Text(mtpStatusText)
+                    .appFont(.caption2)
+                    .foregroundStyle(TUFFDesign.secondaryTextColor)
+            }
+            if model.isMTPHeadInstallTarget(install), let fraction = model.mtpInstallProgressFraction {
+                ProgressView(value: fraction)
+                    .animation(.linear(duration: 0.25), value: fraction)
+                    .accessibilityLabel("Faster replies download")
+                    .accessibilityValue(Text(MetricFormat.percent(fraction * 100)))
+            }
+            if model.isMTPHeadInstallTarget(install), case .failed(let text) = model.mtpInstallState {
+                Label(text, systemImage: "exclamationmark.triangle.fill")
+                    .appFont(.caption)
+                    .foregroundStyle(TUFFMacTheme.accentTextColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                mtpAction
+                Spacer(minLength: 8)
+                if let source = install.descriptor.mtpHeadSource {
+                    Text(MetricFormat.storage(source.approximateDownloadBytes))
+                        .appFont(.caption2.monospacedDigit())
+                        .foregroundStyle(TUFFDesign.secondaryTextColor)
+                }
+            }
+            .controlSize(compact ? .small : .regular)
+        }
+    }
+
+    @ViewBuilder
+    private var mtpAction: some View {
+        let status = model.mtpHeadStatus(for: install)
+        if model.isMTPHeadInstallTarget(install), model.isInstallingMTPHead {
+            if model.mtpInstallState.canCancel {
+                Button("Cancel Download") { model.cancelMTPHeadInstall() }
+            }
+        } else if status == .installed {
+            Button("Remove", role: .destructive) { showingMTPRemoveConfirmation = true }
+                .disabled(!model.canRemoveMTPHead(for: install))
+        } else {
+            if status == .partial {
+                Button("Discard", role: .destructive) { model.removeMTPHead(for: install) }
+                    .disabled(!model.canRemoveMTPHead(for: install))
+            }
+            Button(status == .partial ? "Resume" : "Download") { model.installMTPHead(for: install) }
+                .buttonStyle(.tuffSecondary)
+                .disabled(!model.canInstallMTPHead(for: install))
+                .help("Optional add-on that makes replies faster. The replies are the same.")
+        }
+    }
+
+    private var mtpStatusText: String {
+        let status = model.mtpHeadStatus(for: install)
+        guard model.isMTPHeadInstallTarget(install) else {
+            switch status {
+            case .installed: return "Installed"
+            case .partial: return "Paused"
+            default: return "Not installed"
+            }
+        }
+        switch model.mtpInstallState {
+        case .copyingPayload: return model.mtpInstallProgressFraction.map { "Downloading " + MetricFormat.percent($0 * 100) } ?? "Downloading"
+        case .finalizing, .hashingOutput: return "Converting"
+        case .discarding: return "Removing"
+        case .failed: return "Failed"
+        case .cancelled, .cancelling: return "Paused"
+        default:
+            if model.isInstallingMTPHead { return "Preparing" }
+            return status == .installed ? "Installed" : "Not installed"
         }
     }
 

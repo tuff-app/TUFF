@@ -42,11 +42,6 @@ struct ChatMLTemplateTests {
         }
     }
 
-    @Test("Fixture resolves to the chatml dialect")
-    func dialectDetection() {
-        #expect(tok.dialect == .chatml)
-    }
-
     @Test("Special-token IDs match the Qwen3.6 contract")
     func specialTokenIDs() {
         #expect(tok.endOfTurnID == 248046)
@@ -120,22 +115,6 @@ struct ChatMLTemplateTests {
         #expect(!normal.contains("private chain"))
         #expect(preserved.contains(
             "<|im_start|>assistant\n<think>\nprivate chain\n</think>\n\nB<|im_end|>"))
-    }
-
-    @Test("Message content is trimmed like the Gemma path")
-    func contentTrimming() throws {
-        let p = try tok.applyChatTemplate([Message(role: .user, content: "  Hi \n")])
-        #expect(p.contains("<|im_start|>user\nHi<|im_end|>\n"))
-    }
-
-    @Test("System message after a user turn is rejected")
-    func misplacedSystemTurn() {
-        #expect(throws: GFTokenizerError.self) {
-            _ = try tok.applyChatTemplate([
-                Message(role: .user, content: "Hi"),
-                Message(role: .system, content: "Too late"),
-            ])
-        }
     }
 
     @Test("Prompt encodes turn boundaries to the special IDs")

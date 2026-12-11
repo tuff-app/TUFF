@@ -18,9 +18,8 @@ struct VisionGEMMPaddedStore {
     uint paddedHeadDim;
 };
 
-/// Same expression as the standalone `vision_geglu` kernel. `up` is rounded to
-/// bfloat first because the split path stored it in a bfloat buffer before the
-/// elementwise pass read it back.
+/// tanh-approximated GELU(gate) * up. `up` is rounded to bfloat first, as the
+/// original split GEMM-then-GeGLU path stored it in a bfloat buffer.
 inline bfloat vision_geglu_combine(bfloat gate, float up) {
     const float x = float(gate);
     const float tanhInput = clamp(

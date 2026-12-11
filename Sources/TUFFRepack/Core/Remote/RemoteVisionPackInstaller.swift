@@ -287,6 +287,14 @@ public final class RemoteVisionPackInstaller {
     }
 
     public static func removeInstalled(outputDirectory: String) throws {
+        _ = try removeInstalled(outputDirectory: outputDirectory, onlyIf: { true })
+    }
+
+    /// Removes the pack only if `stillWanted` agrees once its install and use
+    /// locks are held, so the decision cannot go stale before the removal.
+    /// Returns whether it removed anything.
+    public static func removeInstalled(outputDirectory: String,
+                                       onlyIf stillWanted: () -> Bool) throws -> Bool {
         let lock = try InstallLock.acquire(outputDirectory: outputDirectory)
         defer { withExtendedLifetime(lock) {} }
         guard try Posix.entryKind(lock.paths.finalDirectory) == .directory else {
@@ -295,6 +303,7 @@ public final class RemoteVisionPackInstaller {
         let useLock = try VisionPackMutationLock.acquire(
             outputDirectory: lock.paths.finalDirectory)
         defer { withExtendedLifetime(useLock) {} }
+        guard stillWanted() else { return false }
         for path in [
             lock.paths.finalDirectory,
             lock.paths.partialDirectory,
@@ -305,6 +314,7 @@ public final class RemoteVisionPackInstaller {
             }
         }
         try Posix.fsyncDirectory(lock.paths.parentDirectory)
+        return true
     }
 
     private func runPrepared(

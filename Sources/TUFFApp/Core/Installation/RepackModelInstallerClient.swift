@@ -27,7 +27,7 @@ public final class RepackModelInstallerClient: AppModelInstallerClient, Sendable
 
     public init(descriptor: AppModelInstallDescriptor = .default) {
         self.descriptor = descriptor
-        self.runInstall = { outputDirectory, progress in
+        let installText: InstallRunner = { outputDirectory, progress in
             guard let id = descriptor.catalogID, let model = TUFFModelCatalog.model(id: id) else {
                 throw InferenceEngineCatalogError.noCompatibleEngine(descriptor.displayName)
             }
@@ -63,6 +63,9 @@ public final class RepackModelInstallerClient: AppModelInstallerClient, Sendable
                 await engine.release()
                 throw error
             }
+        }
+        self.runInstall = { outputDirectory, progress in
+            try await installText(outputDirectory, progress)
         }
         self.runDiscard = { outputDirectory in
             if let id = descriptor.catalogID, PrismRemoteInstaller.Size(modelID: id) != nil {
@@ -214,6 +217,20 @@ public final class RepackModelInstallerClient: AppModelInstallerClient, Sendable
         let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: parent)) ?? []
         for name in leftovers where name.hasPrefix(prefix) {
             try FileManager.default.removeItem(atPath: (parent as NSString).appendingPathComponent(name))
+        }
+        // The multi-token prediction head beside it goes with it.
+        // A head download that was just cancelled may hold its lock for a moment.
+        if directory.pathExtension == "gturbo" {
+            var attempt = 0
+            while true {
+                do {
+                    try MTPHeadInstaller.removeInstalled(textModelDirectory: directory)
+                    break
+                } catch RepackError.installBusy where attempt < 50 {
+                    attempt += 1
+                    usleep(100_000)
+                }
+            }
         }
     }
 

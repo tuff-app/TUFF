@@ -174,8 +174,6 @@ struct OpenAIRequestFieldTests {
         let validated = try OpenAIRequestValidator.validate(omp, modelID: "m", dialect: .chatml)
         #expect(validated.reasoning == .on)
         #expect(validated.preserveThinking)
-        #expect(validated.conversationTranscript.preserveThinking)
-        #expect(!validated.allowsTextBridge)
 
         // The template argument alone drives TUFF's own control.
         let nested = try Self.decode(#""chat_template_kwargs":{"enable_thinking":false}"#)
@@ -193,12 +191,9 @@ struct OpenAIRequestFieldTests {
         let request = try JSONDecoder().decode(OpenAIChatRequest.self, from: data)
         let validated = try OpenAIRequestValidator.validate(request, modelID: "m", dialect: .chatml)
         #expect(validated.messages[1].thinking == "checked carefully")
-        #expect(validated.conversationTranscript.messages[1].thinking == "checked carefully")
         #expect(validated.preserveThinking)
-        #expect(!validated.allowsTextBridge)
         let ordinary = try OpenAIRequestValidator.validate(try Self.decode(""), modelID: "m")
         #expect(!ordinary.preserveThinking)
-        #expect(ordinary.allowsTextBridge)
     }
 
     @Test func reasoningOnNonAssistantMessagesIsRefused() throws {
@@ -343,16 +338,20 @@ struct OpenAIRequestFieldTests {
         }
     }
 
-    @Test func capturedClientRequestsStillDecode() throws {
-        let directory = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("Fixtures")
-        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-            .filter { $0.hasSuffix(".json") }
-        #expect(!names.isEmpty)
-        for name in names {
-            let data = try Data(contentsOf: directory.appendingPathComponent(name))
-            _ = try JSONDecoder().decode(OpenAIChatRequest.self, from: data)
+    @Test func promptCacheKeyIsReadAsAPreferenceOnly() throws {
+        func decode(_ extra: String) throws -> OpenAIChatRequest {
+            try JSONDecoder().decode(OpenAIChatRequest.self, from: Data("""
+            {"model":"m","messages":[{"role":"user","content":"x"}],\(extra)}
+            """.utf8))
         }
+        #expect(try decode(#""prompt_cache_key":"chat-7""#).promptCacheKey == "chat-7")
+        #expect(try decode(#""prompt_cache_key":"""#).promptCacheKey == nil)
+        // Before 8.0 any value was tolerated; a non-string is still ignored.
+        #expect(try decode(#""prompt_cache_key":42"#).promptCacheKey == nil)
+        let long = String(repeating: "k", count: 600)
+        #expect(try decode("\"prompt_cache_key\":\"\(long)\"").promptCacheKey?.utf8.count == 256)
+        let validated = try OpenAIRequestValidator.validate(
+            try decode(#""prompt_cache_key":"chat-7""#), modelID: "m")
+        #expect(validated.promptCacheKey == "chat-7")
     }
 }

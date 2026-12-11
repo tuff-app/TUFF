@@ -12,14 +12,14 @@ import TUFFValidationSupport
 
     @Test(arguments: [
         // bits, group, silu, tokens
+        // Each weight layout once and each row tile once. The tile and
+        // layout pairs left out are in MPPPrefillAffineQMMTests.
         (4, 64, false, 70),   // Gemma 4 dense / shared MLP
-        (4, 32, true, 70),    // Qwen 3.8 Flash Next shared expert
-        (8, 64, false, 70),   // Gemma 4 12B dense MLP
         (4, 64, true, 129),   // Qwen 3.6 shared expert, partial tiles
         (4, 64, true, 2),     // shortest batched block, 8-row tile
         (4, 64, false, 13),   // short prompt, 16-row tile
-        (4, 32, true, 26),    // short follow-up, 32-row tile
-        (8, 64, false, 31),   // just under one 32-row tile
+        (4, 32, true, 26),    // Flash Next shared expert, 32-row tile
+        (8, 64, false, 31),   // Gemma 4 12B dense MLP, just under one 32-row tile
     ])
     func batchedMatchesPerTokenRows(_ c: (Int, Int, Bool, Int)) throws {
         let (bits, group, silu, tokens) = c

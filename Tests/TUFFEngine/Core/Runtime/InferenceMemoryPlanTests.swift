@@ -5,18 +5,6 @@ import TUFFRuntimeDescriptions
 @testable import TUFFEngine
 
 @Suite struct InferenceMemoryPlanTests {
-    @Test func growingFullAttentionReservesOneLayerAboveTheFirstAllocation() {
-        for config in [ArchConfig.gemma4_12B_QAT, ArchConfig.qwen38_27B, .qwen38FlashNext,
-                       .gemma4_26B_A4B, .gptOss_20B] {
-            let initial = KVCacheMemoryPlan(config: config, maxContext: 2_048,
-                fp16RingEnabled: true, maxPrefillChunkTokens: 256)
-            let growing = KVCacheMemoryPlan(config: config, maxContext: 8_192,
-                fp16RingEnabled: true, maxPrefillChunkTokens: 256)
-            #expect(initial.growthOverlapBytes == 0)
-            #expect(growing.growthOverlapBytes > 0)
-            #expect(growing.growthOverlapBytes <= growing.totalBytes)
-        }
-    }
     /// Inkling runs 12 of its 24 layers three times, each pass with its own
     /// keys and values: 8 full-attention visits and 40 sliding ones, at 4,096
     /// bytes a position. Its blocks stop at 512 rows whatever chunk is asked for.

@@ -5,6 +5,7 @@ import TUFFAppCore
 import TUFFDecodeProtocol
 import TUFFServerCore
 @testable import TUFFAppServer
+import TUFFTestSupport
 
 /// Opt-in real-model evidence for the shared serving pool. Runs the actual
 /// `TUFFServer --private-host` process, the GUI client and an API-role client
@@ -106,7 +107,7 @@ private final class PIDList: @unchecked Sendable {
     /// `TUFF_SERVING_REAL_VISION_SUPPORT` is an isolated Application Support
     /// root whose TUFF/Models contains the verified E2B text and vision packs.
     /// This is separate from the two-model fixture above.
-    @Test(.timeLimit(.minutes(20)))
+    @Test(.enabled(if: laneProvides("TUFF_SERVING_REAL_VISION_SUPPORT", "TUFF_SERVING_HOST_EXECUTABLE", "TUFF_SERVING_HELPER_EXECUTABLE")), .timeLimit(.minutes(20)))
     func secondLiveSessionCanUseInstalledVisionCompanion() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let support = environment["TUFF_SERVING_REAL_VISION_SUPPORT"],
@@ -167,7 +168,8 @@ private final class PIDList: @unchecked Sendable {
         try await gui.endSession(owner, requestID: UUID())
     }
 
-    @Test(.timeLimit(.minutes(20)))
+    @Test(.enabled(if: laneProvides("TUFF_SERVING_REAL_SUPPORT", "TUFF_SERVING_HOST_EXECUTABLE", "TUFF_SERVING_HELPER_EXECUTABLE")),
+          .timeLimit(.minutes(20)))
     func commonHostSharesOneHandlePerModelAcrossGUIAndAPIAndSurvivesOwnerExit() async throws {
         guard let fixture = Self.fixture() else { return }
         setenv("TUFF_APPLICATION_SUPPORT_ROOT", fixture.support.path, 1)
@@ -334,7 +336,8 @@ private final class PIDList: @unchecked Sendable {
     /// generating must not interrupt the API work, and the same for a killed
     /// API-role process while a GUI stream runs. Both surfaces are real
     /// processes sharing one host and one Gemma E2B helper.
-    @Test(.timeLimit(.minutes(20)))
+    @Test(.enabled(if: laneProvides("TUFF_SERVING_REAL_SUPPORT", "TUFF_SERVING_HOST_EXECUTABLE", "TUFF_SERVING_HELPER_EXECUTABLE")),
+          .timeLimit(.minutes(20)))
     func killingOneSurfaceProcessNeverInterruptsTheOthersGeneration() async throws {
         guard let fixture = Self.fixture() else { return }
         setenv("TUFF_APPLICATION_SUPPORT_ROOT", fixture.support.path, 1)

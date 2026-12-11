@@ -302,13 +302,6 @@ public final class ConversationStateStore {
         activeIsPrefixOnly = runnerPosition != entry.kvPosition
     }
 
-    /// Drops every retained conversation and the active claim, for example
-    /// when the model or its runtime changes.
-    public func clear() {
-        active = nil
-        retained.removeAll()
-    }
-
     /// Releases retained conversations without touching the active one, for
     /// memory pressure.
     public func releaseRetained() {

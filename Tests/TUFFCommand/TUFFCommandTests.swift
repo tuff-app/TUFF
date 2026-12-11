@@ -127,6 +127,46 @@ struct TUFFCommandTests {
             modelURL: URL(fileURLWithPath: model, isDirectory: true)))
     }
 
+    /// With no model chosen, a Mac that only has the previous default keeps
+    /// opening it, and a Mac with the current default gets that.
+    @Test func withNoChoiceAnInstalledModelWinsOverTheDefault() throws {
+        func chosenModel(installed: [TUFFModelDescriptor]) throws -> String? {
+            var existing: Set<String> = [
+                "/repo/Package.swift",
+                "/repo/Sources/TUFFApp/Mac",
+                "/repo/.build/debug/TUFFCLI",
+            ]
+            for model in installed {
+                existing.insert("/repo/scratch/\(model.installDirectoryName)/verified-install.json")
+            }
+            let plan = try TUFFCommand.plan(
+                arguments: ["prompt", "Hi"],
+                executableURL: repository.appendingPathComponent(".build/debug/TUFFCommand"),
+                currentDirectoryURL: repository,
+                applicationSupportURL: appSupport,
+                environment: [:],
+                selectedModel: nil,
+                device: Self.mac(memoryGiB: 64),
+                fileExists: existing.contains)
+            guard case .run(_, let arguments) = plan else { return nil }
+            return option("--model", in: arguments)
+        }
+        let gemma = TUFFModelCatalog.gemma4_26B_A4B
+        let qwen = TUFFModelCatalog.qwen4_35B_A3B
+        let e2b = TUFFModelCatalog.gemma4_E2B
+        let gptOSS = TUFFModelCatalog.gptOss_20B
+        #expect(try chosenModel(installed: [])
+            == "/repo/scratch/\(TUFFModelCatalog.default.installDirectoryName)")
+        #expect(try chosenModel(installed: [gemma])
+            == "/repo/scratch/\(gemma.installDirectoryName)")
+        #expect(try chosenModel(installed: [gemma, qwen])
+            == "/repo/scratch/\(qwen.installDirectoryName)")
+        #expect(try chosenModel(installed: [gptOSS, e2b])
+            == "/repo/scratch/\(e2b.installDirectoryName)")
+        #expect(try chosenModel(installed: [gptOSS])
+            == "/repo/scratch/\(gptOSS.installDirectoryName)")
+    }
+
     @Test func loadRefusesASelectionThatIsNotInstalled() {
         #expect(throws: TUFFCommandError.modelNotInstalled(
             "/Users/test/Library/Application Support/TUFF/Models/minimax-m2.7.gturbo")) {

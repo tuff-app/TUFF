@@ -42,27 +42,9 @@ import Testing
     }
 
     /// Opening a saved chat sweeps the empty one that was left behind, and the
-    /// chat being opened stays selected.
-    @Test func openingASavedChatDiscardsTheAbandonedEmptyOne() throws {
-        let (root, store) = makeStore()
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        store.recordCompletedTurn(
-            AppChatTurn(prompt: "first", response: "answer"),
-            attachments: [], modelID: "gemma4-e4b")
-        let saved = try #require(store.selectedConversationID)
-        store.startNewConversation(modelID: "gemma4-e4b")
-        #expect(store.conversations.count == 2)
-
-        store.selectConversation(id: saved)
-
-        #expect(store.conversations.count == 1)
-        #expect(store.selectedConversationID == saved)
-        #expect(store.conversation.count == 1)
-    }
-
-    /// The pruning is written through to disk, not just to the in-memory list.
-    @Test func theDiscardSurvivesAReload() throws {
+    /// chat being opened stays selected. The pruning is written through to
+    /// disk, not just to the in-memory list.
+    @Test func openingASavedChatDiscardsTheAbandonedEmptyOneAndTheDiscardSurvivesAReload() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("tuff-prune-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -74,7 +56,12 @@ import Testing
             attachments: [], modelID: "gemma4-e4b")
         first.startNewConversation(modelID: "gemma4-e4b")
         let saved = try #require(first.conversations.first { !$0.turns.isEmpty }?.id)
+        #expect(first.conversations.count == 2)
         first.selectConversation(id: saved)
+
+        #expect(first.conversations.count == 1)
+        #expect(first.selectedConversationID == saved)
+        #expect(first.conversation.count == 1)
 
         let reloaded = AppConversationStore(repository: repository)
         #expect(reloaded.conversations.count == 1)

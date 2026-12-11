@@ -51,7 +51,7 @@ import Testing
 
     /// Work that is not cancelled still runs and returns its value: forwarding
     /// cancellation must not turn into cancelling everything.
-    @Test func uncancelledWorkReturnsItsValue() async throws {
+    @Test func uncancelledWorkReturnsItsValueAndAFailurePropagates() async throws {
         let ran = Mutex(false)
 
         let value = try await client.runCancellableDetached { () -> Int in
@@ -61,11 +61,9 @@ import Testing
 
         #expect(value == 42)
         #expect(ran.withLock { $0 })
-    }
 
-    /// A failure inside the body reaches the caller unchanged, rather than
-    /// being flattened into a cancellation.
-    @Test func aFailureInTheBodyPropagates() async throws {
+        // A failure inside the body reaches the caller unchanged, rather than
+        // being flattened into a cancellation.
         struct Failure: Error, Equatable {}
 
         await #expect(throws: Failure.self) {

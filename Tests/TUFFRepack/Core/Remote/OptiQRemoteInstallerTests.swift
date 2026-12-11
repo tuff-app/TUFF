@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TUFFRepackCore
+import TUFFTestSupport
 
 @Suite(.serialized) struct OptiQRemoteInstallerTests {
     @Test func rejectsDifferentResolvedCommitBeforeDownloading() async throws {
@@ -54,7 +55,8 @@ import Testing
     }
 
     /// Optional loopback fixture serving the complete pinned checkpoint.
-    @Test func installsPinnedLoopbackCheckpoint() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_OPTIQ_LOCAL_URL", "TUFF_OPTIQ_OUTPUT")))
+    func installsPinnedLoopbackCheckpoint() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let address = env["TUFF_OPTIQ_LOCAL_URL"], let output = env["TUFF_OPTIQ_OUTPUT"] else { return }
         let url = try #require(URL(string: address))

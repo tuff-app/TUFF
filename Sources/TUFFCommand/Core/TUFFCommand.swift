@@ -367,7 +367,15 @@ public enum TUFFCommand {
         let selection = explicitSelection
             ?? environment["TUFF_MODEL"]
             ?? selectedModel
-            ?? TUFFModelCatalog.default.selector
+            ?? TUFFModelCatalog.launchDefault { descriptor in
+                fileExists(installURL(
+                    descriptor: descriptor,
+                    executableURL: executableURL,
+                    currentDirectoryURL: currentDirectoryURL,
+                    applicationSupportURL: applicationSupportURL,
+                    fileExists: fileExists)
+                    .appendingPathComponent("verified-install.json").path)
+            }.selector
         if ["apple", "apple.on-device"].contains(selection) {
             return ResolvedModel(descriptor: nil, url: URL(string: "apple://on-device")!)
         }

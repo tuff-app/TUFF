@@ -61,6 +61,24 @@ public struct ExpertCachePlan: Sendable, Equatable {
 
 public typealias ExpertCachePolicy = TUFFRuntimeDescriptions.ExpertCachePolicy
 
+/// A slot-sized buffer outside every slot pool, which a routed expert is read
+/// into before its layer is planned (`TUFF_EXPERT_LOOKAHEAD=staged`). Adopting
+/// it into a plan swaps it with the slot the plan assigned to that expert, so
+/// afterwards this object holds the buffer that left the slot. Every slot
+/// buffer frees its own memory, so a buffer may move between layers'
+/// streamers of the same slot size. Adapted from turbo-fieldfare PR #187.
+public final class ExpertStagingBuffer: @unchecked Sendable {
+    // Mutated only by `PreadExpertStreamer.adoptStagedExpert`, on the thread
+    // that owns the staged read.
+    public fileprivate(set) var pointer: UnsafeMutableRawPointer
+    public fileprivate(set) var buffer: MTLBuffer
+
+    fileprivate init(pointer: UnsafeMutableRawPointer, buffer: MTLBuffer) {
+        self.pointer = pointer
+        self.buffer = buffer
+    }
+}
+
 /// `pread`-based routed-expert streamer with a fixed per-layer slot cache.
 public final class PreadExpertStreamer: @unchecked Sendable {
     public static let scratchAlignment = 2 * 1024 * 1024
@@ -76,8 +94,10 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     private let readAheadLock = NSLock()
     private var readAheadGeneration = 0
     private var readAheadBytes: UInt64 = 0
-    private let slotPointers: [UnsafeMutableRawPointer]
-    private let slotBuffers: [MTLBuffer]
+    // Swapped only by `adoptStagedExpert`, under `cacheLock`; read under it
+    // too, since a slot's buffer may change between plans.
+    private var slotPointers: [UnsafeMutableRawPointer]
+    private var slotBuffers: [MTLBuffer]
     /// Set when the layer file is mapped instead of copied into slots: one
     /// no-copy buffer per expert over its page-aligned slice of the mapping.
     /// The OS file cache is then the expert cache, and an expert already in
@@ -188,13 +208,7 @@ public final class PreadExpertStreamer: @unchecked Sendable {
                 throw StreamerError.allocFailed(errno: result)
             }
             pointers.append(pointer)
-            nonisolated(unsafe) let capturedPointer = pointer
-            guard let buffer = device.makeBuffer(
-                bytesNoCopy: pointer,
-                length: allocationSize,
-                options: .storageModeShared,
-                deallocator: { _, _ in free(capturedPointer) })
-            else {
+            guard let buffer = Self.wrapSlot(pointer, length: allocationSize, device: device) else {
                 unwind()
                 throw StreamerError.bufferWrapFailed
             }
@@ -214,6 +228,90 @@ public final class PreadExpertStreamer: @unchecked Sendable {
 
     deinit {
         close(fd)
+    }
+
+    /// The buffer owns `pointer` from here on and frees it when released.
+    private static func wrapSlot(_ pointer: UnsafeMutableRawPointer,
+                                 length: Int,
+                                 device: MTLDevice) -> MTLBuffer? {
+        nonisolated(unsafe) let capturedPointer = pointer
+        return device.makeBuffer(
+            bytesNoCopy: pointer,
+            length: length,
+            options: .storageModeShared,
+            deallocator: { _, _ in free(capturedPointer) })
+    }
+
+    /// A buffer allocated exactly like one of this streamer's slots. Nil for
+    /// a mapped layer, which has no slots.
+    public func makeStagingBuffer() throws -> ExpertStagingBuffer? {
+        guard mappedExperts == nil, let device = slotBuffers.first?.device else { return nil }
+        var raw: UnsafeMutableRawPointer?
+        let result = posix_memalign(&raw, Self.scratchAlignment, slotAllocationSize)
+        guard result == 0, let pointer = raw else {
+            throw StreamerError.allocFailed(errno: result)
+        }
+        guard let buffer = Self.wrapSlot(pointer, length: slotAllocationSize, device: device) else {
+            free(pointer)
+            throw StreamerError.bufferWrapFailed
+        }
+        return ExpertStagingBuffer(pointer: pointer, buffer: buffer)
+    }
+
+    /// Whether `staging` can stand in for one of this streamer's slots: a
+    /// slot layer whose slots are the staging buffer's size.
+    public func canAdopt(_ staging: ExpertStagingBuffer) -> Bool {
+        mappedExperts == nil && staging.buffer.length == slotAllocationSize
+    }
+
+    /// Experts currently held in a slot. Reading this changes no cache state.
+    public func residentExperts() -> Set<Int> {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return Set(slotExpert.filter { $0 >= 0 })
+    }
+
+    /// Reads one expert into memory outside the slot pool, normally a staging
+    /// buffer's `pointer` captured before any adoption could swap it. Counted
+    /// as a prefetch read; the cache does not change.
+    public func readStaged(expert: Int, into destination: UnsafeMutableRawPointer) throws {
+        let regionOffset = layout.expertOffset(layer: 0, expert: expert)
+        guard regionOffset + layout.expertStride <= layout.streamSize else {
+            throw StreamerError.offsetOutOfRange(regionOffset)
+        }
+        var bytes: UInt64 = 0
+        var succeeded = false
+        defer {
+            metricsLock.lock()
+            metrics.record(purpose: .prefetch, bytes: bytes, succeeded: succeeded)
+            metricsLock.unlock()
+        }
+        try readFull(
+            into: destination,
+            fileOffset: layout.streamOffset + regionOffset,
+            count: Int(layout.expertStride), bytesRead: &bytes)
+        succeeded = true
+    }
+
+    /// Puts `staging`'s buffer in the slot `plan` assigned to its miss at
+    /// `index`, and leaves the slot's previous buffer in `staging`. Call it
+    /// before the plan's buffers are bound, and execute the plan skipping
+    /// `index`. The previous buffer was last used for the expert the plan
+    /// evicted from that slot, the same condition under which a miss is read
+    /// into it, so no GPU work still reads it.
+    public func adoptStagedExpert(_ staging: ExpertStagingBuffer,
+                                  plan: ExpertCachePlan,
+                                  index: Int) {
+        precondition(plan.usesSlots && mappedExperts == nil,
+                     "only a slot plan can adopt a staged read")
+        precondition(plan.misses.contains(index), "only a planned miss can adopt a staged read")
+        precondition(staging.buffer.length == slotAllocationSize,
+                     "staging buffer size differs from this streamer's slots")
+        let slot = plan.assignedSlots[index]
+        cacheLock.lock()
+        swap(&slotPointers[slot], &staging.pointer)
+        swap(&slotBuffers[slot], &staging.buffer)
+        cacheLock.unlock()
     }
 
     public func loadExpert(layer: Int, expert: Int) throws
@@ -239,6 +337,10 @@ public final class PreadExpertStreamer: @unchecked Sendable {
         guard regionOffset + layout.expertStride <= layout.streamSize else {
             throw StreamerError.offsetOutOfRange(regionOffset)
         }
+        cacheLock.lock()
+        let destination = slotPointers[slot]
+        let slotBuffer = slotBuffers[slot]
+        cacheLock.unlock()
         var bytes: UInt64 = 0
         var succeeded = false
         defer {
@@ -247,11 +349,11 @@ public final class PreadExpertStreamer: @unchecked Sendable {
             metricsLock.unlock()
         }
         try readFull(
-            into: slotPointers[slot],
+            into: destination,
             fileOffset: layout.streamOffset + regionOffset,
             count: Int(layout.expertStride), bytesRead: &bytes)
         succeeded = true
-        return (slotBuffers[slot], 0, layout.expertStride)
+        return (slotBuffer, 0, layout.expertStride)
     }
 
     public func loadExpertsCached(experts: [Int]) throws
@@ -440,12 +542,65 @@ public final class PreadExpertStreamer: @unchecked Sendable {
         return expertCachePlanBuffers(plan)
     }
 
+    /// Reads the plan's misses except `skippingMisses`, whose bytes arrive in
+    /// an adopted staged buffer. `beforeAdmitting` runs after this plan's own
+    /// reads, also when one failed, and before any miss is marked resident:
+    /// it must not return until no staged read still writes a skipped miss's
+    /// buffer. It returns the skipped misses whose staged read failed; those
+    /// are read here into their slot, so the plan never admits bad bytes.
+    public func executeExpertCachePlan(_ plan: ExpertCachePlan,
+                                       skippingMisses: Set<Int>,
+                                       beforeAdmitting: () throws -> Set<Int>) throws
+        -> [(buffer: MTLBuffer, offset: UInt64, size: UInt64)] {
+        precondition(plan.usesSlots && mappedExperts == nil,
+                     "only a slot plan can skip staged misses")
+        precondition(plan.assignedSlots.count == plan.experts.count,
+                     "expert cache plan slot count mismatch")
+        let toRead = plan.misses.filter { !skippingMisses.contains($0) }
+        var readError: Error?
+        do {
+            try loadCacheMisses(toRead, of: plan, purpose: plan.purpose)
+        } catch {
+            readError = error
+        }
+        // Joins the staged writer even when a read failed, so no writer can
+        // outlive this call into a slot the next plan may reuse.
+        let failed = try beforeAdmitting()
+        if let readError { throw readError }
+        let reread = plan.misses.filter { skippingMisses.contains($0) && failed.contains($0) }
+        try loadCacheMisses(reread, of: plan, purpose: plan.purpose)
+
+        cacheLock.lock()
+        for index in plan.misses {
+            slotExpert[plan.assignedSlots[index]] = plan.experts[index]
+            slotUnusedPrefetch[plan.assignedSlots[index]] = plan.purpose == .prefetch
+        }
+        cacheLock.unlock()
+        return expertCachePlanBuffers(plan)
+    }
+
+    private func loadCacheMisses(_ indices: [Int], of plan: ExpertCachePlan,
+                                 purpose: ExpertReadPurpose) throws {
+        if indices.count == 1 {
+            let index = indices[0]
+            _ = try loadExpert(layer: 0, expert: plan.experts[index],
+                               slot: plan.assignedSlots[index], purpose: purpose)
+        } else if indices.count > 1 {
+            try loadCacheMissesConcurrently(plan, indices: indices, purpose: purpose)
+        }
+    }
+
     private func loadCacheMissesConcurrently(_ plan: ExpertCachePlan,
+                                              purpose: ExpertReadPurpose) throws {
+        try loadCacheMissesConcurrently(plan, indices: plan.misses, purpose: purpose)
+    }
+
+    private func loadCacheMissesConcurrently(_ plan: ExpertCachePlan, indices: [Int],
                                               purpose: ExpertReadPurpose) throws {
         let errorLock = NSLock()
         nonisolated(unsafe) var firstError: Error?
-        DispatchQueue.concurrentPerform(iterations: plan.misses.count) { missOffset in
-            let index = plan.misses[missOffset]
+        DispatchQueue.concurrentPerform(iterations: indices.count) { missOffset in
+            let index = indices[missOffset]
             do {
                 _ = try self.loadExpert(
                     layer: 0,
@@ -467,8 +622,11 @@ public final class PreadExpertStreamer: @unchecked Sendable {
         if let mappedExperts {
             return plan.experts.map { (mappedExperts.buffers[$0], UInt64(0), layout.expertStride) }
         }
+        cacheLock.lock()
+        let buffers = slotBuffers
+        cacheLock.unlock()
         return plan.assignedSlots.map { slot in
-            (slotBuffers[slot], UInt64(0), layout.expertStride)
+            (buffers[slot], UInt64(0), layout.expertStride)
         }
     }
 
@@ -695,6 +853,16 @@ public final class PreadExpertStreamer: @unchecked Sendable {
         }
     }
 
+    /// The experts a demand fetch would read now, with `probes` pages probed
+    /// per mapped expert. A mapped layer's answer is a residency probe, so it
+    /// can be stale by the time the GPU reads. Each probe is a `mincore` call,
+    /// about 1 µs on an M2, and verification checks two or three times
+    /// decode's experts per layer.
+    public func uncachedExperts(_ experts: [Int], probes: Int) -> [Int] {
+        guard let mappedExperts else { return uncached(experts) }
+        return experts.filter { !mappedExperts.isResident($0, probes: probes) }
+    }
+
     /// The experts not already in memory: not in a slot, or with a mapped
     /// layer, not in the file cache.
     private func uncached(_ experts: [Int]) -> [Int] {
@@ -846,9 +1014,9 @@ final class MappedExperts: @unchecked Sendable {
         for pointer in scratch { free(pointer) }
     }
 
-    func isResident(_ expert: Int) -> Bool {
+    func isResident(_ expert: Int, probes requested: Int = MappedExperts.residencyProbes) -> Bool {
         guard expert >= 0, expert < expertStarts.count else { return false }
-        let probes = min(Self.residencyProbes, expertPages)
+        let probes = max(1, min(requested, expertPages))
         var state: CChar = 0
         for probe in 0..<probes {
             let page = probe * (expertPages - 1) / max(1, probes - 1)

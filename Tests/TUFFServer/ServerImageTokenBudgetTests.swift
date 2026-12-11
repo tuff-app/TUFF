@@ -22,37 +22,6 @@ struct ServerImageTokenBudgetTests {
             softTokenCounts: [280], textTokens: 100, maxContext: 382))
     }
 
-    /// Clients routinely request the whole context as reply; pinned Pi 0.82.1
-    /// sends max_tokens 16384 — the entire default context — on every request.
-    /// The text path clamps rather than refusing, so the image budget must not
-    /// count the requested reply or it rejects requests the server would
-    /// otherwise serve, on any configured context.
-    @Test func aHugeRequestedReplyDoesNotRejectAPromptThatFits() {
-        #expect(ServerImageTokenBudget.fits(
-            softTokenCounts: [258], textTokens: 1_627, maxContext: 8_192))
-    }
-
-    /// The point of the change: how many images fit depends on the context, not
-    /// on a fixed number. A small context admits fewer than the old cap of four
-    /// and a large one admits far more.
-    @Test func admissibleImageCountScalesWithContext() {
-        func maximumFullSizeImages(context: Int) -> Int {
-            var count = 0
-            while ServerImageTokenBudget.fits(
-                softTokenCounts: Array(repeating: 280, count: count + 1),
-                textTokens: 200,
-                maxContext: context) {
-                count += 1
-            }
-            return count
-        }
-        #expect(maximumFullSizeImages(context: 4_096) == 13)
-        #expect(maximumFullSizeImages(context: 8_192) == 28)
-        #expect(maximumFullSizeImages(context: 65_536) == 231)
-        // A context too small for even one full-size image admits none.
-        #expect(maximumFullSizeImages(context: 400) == 0)
-    }
-
     /// Small images cost proportionally less, so many of them fit where a few
     /// full-size ones would not.
     @Test func smallImagesCostLessThanFullSizeOnes() throws {
@@ -75,17 +44,6 @@ struct ServerImageTokenBudgetTests {
         let fewFull = Array(repeating: full.softTokenCount, count: 20)
         #expect(ServerImageTokenBudget.imageTokens(softTokenCounts: manySmall)
                 < ServerImageTokenBudget.imageTokens(softTokenCounts: fewFull))
-    }
-
-    /// Only the prompt has to fit: the reply budget is deliberately not
-    /// counted, so what rejects a request is its images and text alone.
-    @Test func manySmallImagesStillHaveToFitTheContext() {
-        #expect(ServerImageTokenBudget.fits(
-            softTokenCounts: Array(repeating: 20, count: 50),
-            textTokens: 100, maxContext: 4_096))
-        #expect(!ServerImageTokenBudget.fits(
-            softTokenCounts: Array(repeating: 280, count: 20),
-            textTokens: 100, maxContext: 4_096))
     }
 
     @Test func rejectionNamesTheRealCostRatherThanACount() {

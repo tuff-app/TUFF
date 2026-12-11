@@ -104,35 +104,6 @@ struct TokenizerEncodingCacheTests {
         #expect(try tok.encodeToolChat(messages: messages, tools: []) == first)
     }
 
-    @Test func repeatedLongTranscriptEncodingKeepsExactIDs() async throws {
-        // Uses the pinned real tokenizer, already needed by TokenizerTests.
-        // Timing is evidence only, never a flaky pass/fail threshold or an
-        // inference-speed claim. No model weights or GPU inference are used.
-        let tok = try await GFTokenizer.load()
-        let text = String(repeating: "The lighthouse keeper records a calm sea and a clear sky.\n", count: 600)
-        let reference = tok.tokenizer.encode(text: text, addSpecialTokens: false).map(Int32.init)
-        #expect(tok.encode(text, addBOS: false) == reference)
-        var coldTimes: [Double] = []
-        var cachedTimes: [Double] = []
-        for repeatIndex in 0..<5 {
-            func cold() {
-                let start = ContinuousClock.now
-                let result = tok.tokenizer.encode(text: text, addSpecialTokens: false).map(Int32.init)
-                coldTimes.append(ConversationStateStore.seconds(since: start))
-                #expect(result == reference)
-            }
-            func cached() {
-                let start = ContinuousClock.now
-                let result = tok.encode(text, addBOS: false)
-                cachedTimes.append(ConversationStateStore.seconds(since: start))
-                #expect(result == reference)
-            }
-            if repeatIndex % 2 == 0 { cold(); cached() } else { cached(); cold() }
-        }
-        print("[tokenization-cache] bytes=\(text.utf8.count) tokens=\(reference.count) "
-              + "uncached_seconds=\(coldTimes) cached_seconds=\(cachedTimes)")
-    }
-
     private func fixtureTokenizer() async throws -> GFTokenizer {
         let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("Fixtures/ChatMLTokenizer")

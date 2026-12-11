@@ -76,11 +76,6 @@ public enum AppBenchmarkShare {
         return discussionURL(title: title, body: nil)
     }
 
-    /// Whether the whole post fits in the URL, or has to be pasted.
-    public static func fitsInURL(title: String, body: String) -> Bool {
-        discussionURL(title: title, body: body).absoluteString.contains("body=")
-    }
-
     /// "started warm (fair), on battery, Low Power Mode".
     static func describe(_ conditions: AppBenchmarkConditions) -> String {
         var parts: [String] = []

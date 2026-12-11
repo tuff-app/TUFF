@@ -59,6 +59,8 @@ import TUFFValidationSupport
         let shapes = [(5, 8), (16, 8), (128, 8), (256, 8), (300, 10), (512, 16), (128, 4)]
         var rng = SplitMix64(seed: 0x5E1E_C7ED)
         var compared = 0
+        // Each of the nine input patterns below runs twice per shape.
+        let trials = 18
         for (experts, topK) in shapes {
             let scan = try MoE(context: context, specializedNumExperts: UInt32(experts),
                                topKExperts: topK, routerSelection: .serial)
@@ -68,7 +70,7 @@ import TUFFValidationSupport
             let scales = (0..<experts).map { _ -> UInt16 in
                 UInt16(truncatingIfNeeded: rng.uniform(0.6, 1.4).bitPattern >> 16)
             }
-            for trial in 0..<72 {
+            for trial in 0..<trials {
                 let logits: [Float] = (0..<experts).map { index in
                     switch trial % 9 {
                     // Zeros of both signs tie; the lower index wins.
@@ -105,7 +107,7 @@ import TUFFValidationSupport
                 }
             }
         }
-        #expect(compared == shapes.count * 72 * 2)
+        #expect(compared == shapes.count * trials * 2)
     }
 
     /// Whichever kernel the load-time comparison leaves in place, the result

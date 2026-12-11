@@ -113,7 +113,7 @@ def main():
                 for schedule in ['uninterrupted', 'interrupted']:
                     (args.allow_busy or require_idle_inference())
                     label = workload + '-' + schedule
-                    environment = dict(CFFIXED_USER_HOME=str(home.resolve()), HOME=str(home.resolve()), TMPDIR=str(temp.resolve()) + '/', TFF_LOG_CACHE='1')
+                    environment = dict(CFFIXED_USER_HOME=str(home.resolve()), HOME=str(home.resolve()), TMPDIR=str(temp.resolve()) + '/', TUFF_LOG_CACHE='1')
                     service = Service(service_path, environment, args.output / (label + '.service.log'))
                     history = []
                     previous_prompt = 0

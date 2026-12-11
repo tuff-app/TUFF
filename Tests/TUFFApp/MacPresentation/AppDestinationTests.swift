@@ -2,12 +2,6 @@ import Testing
 @testable import TUFFMacPresentation
 
 @Suite struct AppDestinationTests {
-    @Test func navigationOrderAndLabelsStayStable() {
-        #expect(AppDestination.allCases == [.chat, .models, .benchmarks, .server, .settings])
-        #expect(AppDestination.allCases.map(\.title)
-            == ["Chat", "Models", "Benchmarks", "Server", "Settings"])
-    }
-
     @Test func everyDestinationHasAUniqueSymbolAndIdentifier() {
         let destinations = AppDestination.allCases
 
@@ -28,15 +22,5 @@ import Testing
             <= AppWindowLayout.sidebarIdealWidth)
         #expect(AppWindowLayout.sidebarIdealWidth
             <= AppWindowLayout.sidebarMaximumWidth)
-    }
-
-    @Test func navigationStartsInChatAndSelectsEveryDestination() {
-        var navigation = AppNavigationState()
-        #expect(navigation.destination == .chat)
-
-        for destination in AppDestination.allCases {
-            navigation.select(destination)
-            #expect(navigation.destination == destination)
-        }
     }
 }

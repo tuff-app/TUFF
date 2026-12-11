@@ -37,6 +37,25 @@ Reading most weights for every token can be very slow. Affine MoE models can als
 stage their attention/shared projections; lookahead is disabled while staging.
 GPT-OSS row-access projections currently remain resident.
 
+## Faster replies
+
+A model normally writes one token per pass over its weights. With Faster
+replies, a small prediction head guesses the next few tokens, and the model
+checks all of them in one pass. Every guess up to the first wrong one is kept,
+and the model's own token replaces the wrong one.
+
+- **Where heads come from.** Gemma 4 has drafter models from Google, and Qwen
+  3.8 27B and Qwen 4 35B-A3B ship an MTP layer. TUFF reads the pinned upstream
+  files, converts them on the Mac and stores the result as
+  `<model>.mtp/head.safetensors` beside the model. The code is in
+  [`Sources/TUFFRepack/Core/MTP`](../Sources/TUFFRepack/Core/MTP).
+- **Same output.** The pass that checks guesses computes every row with the
+  same arithmetic as a normal decode step, and sampling is replayed row by
+  row with the same seed. For a fixed seed the reply is byte for byte the same
+  with or without Faster replies. `VerifyExactnessTests` compares every layer.
+- **Only where it pays.** Auto measures how many guesses are kept and what a
+  check costs, and pauses when guessing is slower than plain decoding.
+
 ## Memory planning
 
 Before loading, TUFF estimates everything it will allocate: expert slots, the
@@ -99,13 +118,14 @@ These aren't app settings; they exist so changes can be compared.
 | --- | --- |
 | `TUFF_PHASES=1` | Print expert-cache and timing counters. |
 | `TUFF_EXPERT_LOOKAHEAD=off` | Turn off lookahead. |
-| `TUFF_SMALL_BLOCK_PREFILL=on` | Experimental small-block prefill (Gemma 26B and Flash Next). |
-| `TUFF_SHARED_EXPERT_OVERLAP=on` | Overlap the shared expert with routed reads (same two models). |
+| `TUFF_SPECULATIVE=off` | Never turn speculation on automatically (Faster replies and guesses from the chat). An explicit `--speculative` still applies. |
+| `TUFF_EXPERT_LOOKAHEAD=staged` | Experimental: read only the best predicted expert into a spare buffer, used only if the next layer misses it, so the expert cache behaves as with lookahead off. |
+| `TUFF_SHARED_EXPERT_OVERLAP=on` | Overlap the shared expert with routed reads (Gemma 26B and Flash Next). |
 | `TUFF_KERNEL_GROUPS=combined` | Compile every shader at load, as before 8.0. |
 | `TUFF_LOG_KERNELS=1` | Log which shader groups were compiled. |
 | `TUFF_TOKENIZATION_CACHE=off` | Turn off the tokenization cache. |
 | `TUFF_CONVERSATION_CACHE_MB=N` | Lower the saved-conversation budget. |
-| `TUFF_LOG_CACHE=1` | Log conversation reuse decisions; `TFF_LOG_CACHE` is also accepted. |
+| `TUFF_LOG_CACHE=1` | Log conversation reuse decisions. |
 | `TUFF_SAVED_CHATS=off` | Keep chat state in memory only, never on disk. |
 | `TUFF_SOFTMAX_SPLIT=off` | Run the sampler's softmax as one kernel, as before 11.3. |
 | `TUFF_ROUTER_SELECT=serial` | Pick each layer's experts with the single-thread scan, as before 11.4. |

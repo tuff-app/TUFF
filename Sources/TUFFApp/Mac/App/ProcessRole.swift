@@ -5,13 +5,11 @@ import Foundation
 /// the Background API with `TUFFServer` as its first argument.
 enum ProcessRole: Equatable {
     case app
-    case decodeService
     case server
     case commandLine
 
     init(invokedAs path: String) {
         switch URL(fileURLWithPath: path).lastPathComponent {
-        case "TUFFDecodeService": self = .decodeService
         case "TUFFServer": self = .server
         case "TUFFCLI": self = .commandLine
         default: self = .app

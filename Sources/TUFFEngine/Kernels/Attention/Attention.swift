@@ -297,6 +297,41 @@ final class Attention {
                              sinks: MTLBuffer? = nil,
                              sinksOffset: Int = 0,
                              ringCapacity: UInt32 = 0) {
+        let plan = splitPlan(headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
+                             seqLen: seqLen, kvStart: kvStart, preferGQASWA: preferGQASWA,
+                             ringCapacity: ringCapacity)
+        guard let p1 = commandBuffer.makeComputeCommandEncoder() else { return }
+        encodePartial(p1, plan: plan, q: q, qOffset: qOffset, k: k, kOffset: kOffset,
+                      v: v, vOffset: vOffset,
+                      partials: (mPartial, dPartial, oPartial), partialOffsets: (0, 0, 0),
+                      headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
+                      seqLen: seqLen, kvStart: kvStart, scale: scale)
+        p1.endEncoding()
+
+        guard let p2 = commandBuffer.makeComputeCommandEncoder() else { return }
+        encodeCombine(p2, plan: plan,
+                      partials: (mPartial, dPartial, oPartial), partialOffsets: (0, 0, 0),
+                      out: out, outOffset: outOffset, headDim: headDim, numQHeads: numQHeads,
+                      sinks: sinks, sinksOffset: sinksOffset)
+        p2.endEncoding()
+    }
+
+    /// Pipelines and grid for one split-KV dispatch pair. Decode and the
+    /// row-batched verification path take the same plan for the same length,
+    /// which is what keeps their outputs identical.
+    private struct SplitPlan {
+        let partialPSO: MTLComputePipelineState
+        let partialGroups: Int
+        let partialWidth: Int
+        let combinePSO: MTLComputePipelineState
+        let combineWidth: Int
+        let numChunks: Int
+        let chunkLength: Int
+    }
+
+    private func splitPlan(headDim: UInt32, numQHeads: UInt32, numKVHeads: UInt32,
+                           seqLen: UInt32, kvStart: UInt32, preferGQASWA: Bool,
+                           ringCapacity: UInt32) -> SplitPlan {
         precondition(Int(numQHeads) <= Self.maxQHeads,
                      "numQHeads \(numQHeads) exceeds split-KV scratch (max \(Self.maxQHeads))")
         precondition(Int(headDim) <= Self.maxHeadDim,
@@ -311,7 +346,6 @@ final class Attention {
                                           headDim: headDim)
         let useSWAGQAPartial = geometry.useSWAGroupedPartial
         let nChunks = geometry.numChunks
-        let chunkLen = geometry.chunkLength
         var partialPSO = geometry.useSIMDPerHeadPartial
             ? simdPartialPipeline(headDim: headDim,
                                   numQHeads: numQHeads,
@@ -342,17 +376,34 @@ final class Attention {
             tgWidth = Self.threadsPerGroup
         }
         tgWidth = min(tgWidth, Int(partialPSO.maxTotalThreadsPerThreadgroup))
+        let combinePSO = combinePipeline(headDim: headDim,
+                                         numQHeads: numQHeads,
+                                         numKVHeads: numKVHeads,
+                                         numChunks: nChunks)
+        return SplitPlan(partialPSO: partialPSO, partialGroups: partialGroups,
+                         partialWidth: tgWidth, combinePSO: combinePSO,
+                         combineWidth: min(Self.threadsPerGroup,
+                                           Int(combinePSO.maxTotalThreadsPerThreadgroup)),
+                         numChunks: nChunks, chunkLength: geometry.chunkLength)
+    }
 
-        guard let p1 = commandBuffer.makeComputeCommandEncoder() else { return }
-        p1.setComputePipelineState(partialPSO)
+    private func encodePartial(_ p1: MTLComputeCommandEncoder, plan: SplitPlan,
+                               q: MTLBuffer, qOffset: Int,
+                               k: MTLBuffer, kOffset: Int,
+                               v: MTLBuffer, vOffset: Int,
+                               partials: (m: MTLBuffer, d: MTLBuffer, o: MTLBuffer),
+                               partialOffsets: (m: Int, d: Int, o: Int),
+                               headDim: UInt32, numQHeads: UInt32, numKVHeads: UInt32,
+                               seqLen: UInt32, kvStart: UInt32, scale: Float) {
+        p1.setComputePipelineState(plan.partialPSO)
         p1.setBuffer(q, offset: qOffset, index: 0)
         p1.setBuffer(k, offset: kOffset, index: 1)
         p1.setBuffer(v, offset: vOffset, index: 2)
-        p1.setBuffer(mPartial, offset: 0, index: 3)
-        p1.setBuffer(dPartial, offset: 0, index: 4)
-        p1.setBuffer(oPartial, offset: 0, index: 5)
+        p1.setBuffer(partials.m, offset: partialOffsets.m, index: 3)
+        p1.setBuffer(partials.d, offset: partialOffsets.d, index: 4)
+        p1.setBuffer(partials.o, offset: partialOffsets.o, index: 5)
         var hd = headDim, nq = numQHeads, nkv = numKVHeads, sl = seqLen, ks = kvStart
-        var cl = UInt32(chunkLen), nc = UInt32(nChunks), sc = scale
+        var cl = UInt32(plan.chunkLength), nc = UInt32(plan.numChunks), sc = scale
         p1.setBytes(&hd,  length: MemoryLayout<UInt32>.size, index: 6)
         p1.setBytes(&nq,  length: MemoryLayout<UInt32>.size, index: 7)
         p1.setBytes(&nkv, length: MemoryLayout<UInt32>.size, index: 8)
@@ -361,35 +412,116 @@ final class Attention {
         p1.setBytes(&cl,  length: MemoryLayout<UInt32>.size, index: 11)
         p1.setBytes(&nc,  length: MemoryLayout<UInt32>.size, index: 12)
         p1.setBytes(&sc,  length: MemoryLayout<Float>.size,  index: 13)
-        p1.dispatchThreadgroups(MTLSize(width: partialGroups, height: 1, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1))
-        p1.endEncoding()
+        p1.dispatchThreadgroups(MTLSize(width: plan.partialGroups, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: plan.partialWidth,
+                                                               height: 1, depth: 1))
+    }
 
-        guard let p2 = commandBuffer.makeComputeCommandEncoder() else { return }
-        let combinePSO = combinePipeline(headDim: headDim,
-                                         numQHeads: numQHeads,
-                                         numKVHeads: numKVHeads,
-                                         numChunks: nChunks)
-        p2.setComputePipelineState(combinePSO)
-        p2.setBuffer(mPartial, offset: 0, index: 0)
-        p2.setBuffer(dPartial, offset: 0, index: 1)
-        p2.setBuffer(oPartial, offset: 0, index: 2)
+    private func encodeCombine(_ p2: MTLComputeCommandEncoder, plan: SplitPlan,
+                               partials: (m: MTLBuffer, d: MTLBuffer, o: MTLBuffer),
+                               partialOffsets: (m: Int, d: Int, o: Int),
+                               out: MTLBuffer, outOffset: Int,
+                               headDim: UInt32, numQHeads: UInt32,
+                               sinks: MTLBuffer?, sinksOffset: Int) {
+        p2.setComputePipelineState(plan.combinePSO)
+        p2.setBuffer(partials.m, offset: partialOffsets.m, index: 0)
+        p2.setBuffer(partials.d, offset: partialOffsets.d, index: 1)
+        p2.setBuffer(partials.o, offset: partialOffsets.o, index: 2)
         p2.setBuffer(out, offset: outOffset, index: 3)
-        var hd2 = headDim, nc2 = UInt32(nChunks)
+        var hd2 = headDim, nc2 = UInt32(plan.numChunks)
         p2.setBytes(&hd2, length: MemoryLayout<UInt32>.size, index: 4)
         p2.setBytes(&nc2, length: MemoryLayout<UInt32>.size, index: 5)
         // Bind valid storage even when disabled so Metal validation never sees
         // an unbound pointer. The kernel reads it only when `hasSinks == 1`.
-        p2.setBuffer(sinks ?? mPartial,
-                     offset: sinks == nil ? 0 : sinksOffset,
+        p2.setBuffer(sinks ?? partials.m,
+                     offset: sinks == nil ? partialOffsets.m : sinksOffset,
                      index: 6)
         var hasSinks: UInt32 = sinks == nil ? 0 : 1
         p2.setBytes(&hasSinks, length: MemoryLayout<UInt32>.size, index: 7)
-        let combineTGWidth = min(Self.threadsPerGroup,
-                                 Int(combinePSO.maxTotalThreadsPerThreadgroup))
         p2.dispatchThreadgroups(MTLSize(width: Int(numQHeads), height: 1, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: combineTGWidth, height: 1, depth: 1))
-        p2.endEncoding()
+                                threadsPerThreadgroup: MTLSize(width: plan.combineWidth,
+                                                               height: 1, depth: 1))
+    }
+
+    /// One verification row: its query and output offsets, the length decode
+    /// had when it ran this token, and the ring capacity decode passed then.
+    struct VerifyRow {
+        let qOffset: Int
+        let outOffset: Int
+        let seqLen: UInt32
+        let ringCapacity: UInt32
+    }
+
+    /// Per-row partial scratch for `encodeRows`, grown on demand.
+    private var rowPartials: (m: MTLBuffer, d: MTLBuffer, o: MTLBuffer)?
+
+    /// Decode attention for several query rows over one KV cache, each row
+    /// exactly as `encodeSWA` (`window` set) or `encodeFull` (`window` nil)
+    /// computes it at that row's length: the same plan, kernels and chunking.
+    /// The rows go in one concurrent encoder, every row's pass 1, a barrier,
+    /// then every pass 2, so a block costs two dependent steps rather than
+    /// two per row. Rows have their own partial scratch.
+    func encodeRows(commandBuffer: MTLCommandBuffer,
+                    q: MTLBuffer, k: MTLBuffer, v: MTLBuffer, out: MTLBuffer,
+                    rows: [VerifyRow],
+                    headDim: UInt32, numQHeads: UInt32, numKVHeads: UInt32,
+                    window: UInt32?, scale: Float) throws {
+        precondition(numQHeads % numKVHeads == 0,
+                     "numQHeads must be a multiple of numKVHeads for GQA")
+        guard !rows.isEmpty else { return }
+        let plans = rows.map { row -> (SplitPlan, UInt32) in
+            precondition(row.seqLen > 0, "attention requires at least one KV position")
+            let kvStart: UInt32
+            if let window { kvStart = row.seqLen > window ? row.seqLen - window : 0 } else { kvStart = 0 }
+            return (splitPlan(headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
+                              seqLen: row.seqLen, kvStart: kvStart,
+                              preferGQASWA: window != nil,
+                              ringCapacity: window != nil ? row.ringCapacity : 0), kvStart)
+        }
+        // Offsets in floats: each row's region holds its own chunk count.
+        var offsets: [Int] = []
+        var total = 0
+        for (plan, _) in plans {
+            offsets.append(total)
+            total += Int(numQHeads) * plan.numChunks
+        }
+        let floats = MemoryLayout<Float>.stride
+        if rowPartials == nil || rowPartials!.m.length < total * floats
+            || rowPartials!.o.length < total * Int(headDim) * floats {
+            let capacity = max(total, Self.maxQHeads * Self.maxChunks)
+            guard let m = ctx.device.makeBuffer(length: capacity * floats, options: .storageModePrivate),
+                  let d = ctx.device.makeBuffer(length: capacity * floats, options: .storageModePrivate),
+                  let o = ctx.device.makeBuffer(length: capacity * Self.maxHeadDim * floats,
+                                                options: .storageModePrivate) else {
+                throw MetalError.missingFunction("attention verification row scratch")
+            }
+            rowPartials = (m, d, o)
+        }
+        let partials = rowPartials!
+        SharedComputeEncoding.close(commandBuffer)
+        guard let encoder = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+            throw MetalError.missingFunction("attention verification encoder")
+        }
+        for (index, row) in rows.enumerated() {
+            let base = offsets[index]
+            encodePartial(encoder, plan: plans[index].0, q: q, qOffset: row.qOffset,
+                          k: k, kOffset: 0, v: v, vOffset: 0, partials: partials,
+                          partialOffsets: (base * floats, base * floats,
+                                           base * Int(headDim) * floats),
+                          headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
+                          seqLen: row.seqLen, kvStart: plans[index].1, scale: scale)
+        }
+        encoder.memoryBarrier(scope: .buffers)
+        for (index, row) in rows.enumerated() {
+            let base = offsets[index]
+            encodeCombine(encoder, plan: plans[index].0, partials: partials,
+                          partialOffsets: (base * floats, base * floats,
+                                           base * Int(headDim) * floats),
+                          out: out, outOffset: row.outOffset,
+                          headDim: headDim, numQHeads: numQHeads,
+                          sinks: nil, sinksOffset: 0)
+        }
+        encoder.endEncoding()
     }
 
     /// `1 / sqrt(head_dim)` — the classic transformer scaling. Used as the

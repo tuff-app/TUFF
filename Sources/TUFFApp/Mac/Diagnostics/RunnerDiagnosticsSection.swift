@@ -28,6 +28,15 @@ struct RunnerDiagnosticsSection: View {
                                   "\(diagnostics.toolRounds), \(MetricFormat.seconds(diagnostics.toolSeconds))")
                 }
                 DiagnosticRow("Output tokens", "\(diagnostics.generatedTokens)")
+                if let drafted = diagnostics.draftedTokens, let accepted = diagnostics.acceptedDraftTokens {
+                    DiagnosticRow(
+                        "Faster replies",
+                        diagnostics.speculationPaused == true && drafted == 0
+                            ? "paused, not faster here"
+                            : "\(accepted) of \(drafted) predicted tokens kept"
+                                + (diagnostics.speculationPaused == true ? ", then paused" : ""),
+                        help: "Multi-token prediction guesses upcoming tokens and checks them all at once. Kept tokens arrive without a step of their own; the output is the same either way.")
+                }
                 DiagnosticRow("Stop", diagnostics.stopReason.rawValue)
 
                 groupLabel("Performance")

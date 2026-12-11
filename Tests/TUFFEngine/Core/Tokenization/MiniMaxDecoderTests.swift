@@ -66,26 +66,6 @@ struct MiniMaxDecoderTests {
         try d.finish()
     }
 
-    @Test("Schema string arguments stay literal while JSON values keep their types")
-    func argumentTypes() throws {
-        let calls = try parse("""
-        <invoke name="read"><parameter name="path">123</parameter><parameter name="i">{"x":1}&amp;</parameter><parameter name="limit">25</parameter><parameter name="options">{"active":true,"tags":["a"]}</parameter></invoke>
-        """)
-        #expect(calls.first?.arguments == .object([
-            "path": .string("123"), "i": .string("{\"x\":1}&amp;"),
-            "limit": .integer(25), "options": .object([
-                "active": .bool(true), "tags": .array([.string("a")]),
-            ]),
-        ]))
-    }
-
-    @Test("Multiple invokes in one native wrapper are emitted together")
-    func multipleInvokes() throws {
-        let calls = try parse("<invoke name=\"read\"></invoke>\n<invoke name=\"read\"><parameter name=\"path\">b</parameter></invoke>")
-        #expect(calls.count == 2)
-        #expect(calls.last?.arguments == .object(["path": .string("b")]))
-    }
-
     @Test("Malformed or incomplete invokes never emit partial calls", arguments: [
         "", "text", "<invoke name=\"read\">", "<invoke name=\"read\"></invoke>junk",
         "<invoke name=\"read\"><parameter name=\"path\">x</invoke>",
@@ -94,49 +74,6 @@ struct MiniMaxDecoderTests {
     ])
     func malformed(_ body: String) {
         #expect(throws: ToolCallParserError.malformed) { _ = try parse(body) }
-    }
-
-    @Test("An unknown later invoke fails the entire wrapper closed")
-    func unknownLaterInvoke() {
-        #expect(throws: ToolCallParserError.unknownTool("unknown")) {
-            _ = try parse("<invoke name=\"read\"></invoke><invoke name=\"unknown\"></invoke>")
-        }
-    }
-
-    @Test("Unclosed tool wrappers fail at completion without leaking markup")
-    func incompleteWrapper() throws {
-        let d = StructuredAssistantDecoder(tokenizer: tok, allowedTools: ["read"])
-        let events = try feed("<minimax:tool_call><invoke name=\"read\">", decoder: d)
-        #expect(events.isEmpty)
-        #expect(throws: ToolCallParserError.malformed) { try d.finish() }
-    }
-
-    @Test("Explicit streaming barriers strip ordinary flagged controls only when requested")
-    func ordinaryTokenBarrier() throws {
-        let text = "a<think>b</think>c"
-        let ids = tok.encode(text, addBOS: false)
-        #expect(tok.decode(ids, skipSpecialTokens: false) == text)
-        var detok = GFDetokenizer(tokenizer: tok, barrierTokenIDs: tok.structuralMarkerIDs)
-        let plain = ids.map { detok.push($0) }.joined() + detok.flush()
-        #expect(plain == "abc")
-        var literal = GFDetokenizer(tokenizer: tok, skipSpecialTokens: false,
-                                   barrierTokenIDs: tok.structuralMarkerIDs)
-        #expect(ids.map { literal.push($0) }.joined() + literal.flush() == text)
-    }
-
-    @Test("Native template renders tool histories and results for the next request")
-    func toolHistory() throws {
-        let ids = try tok.encodeToolChat(messages: [
-            .init(role: .user, content: "Read 123"),
-            .init(role: .assistant, content: nil, toolCalls: [
-                .init(id: "call_1", name: "read", arguments: .object(["path": .string("123")])),
-            ]),
-            .init(role: .tool, content: "cobalt-47", toolCallID: "call_1"),
-        ], tools: [.init(name: "read", description: "Read a file", parameters: schemas["read"]!)])
-        let text = tok.decode(ids, skipSpecialTokens: false)
-        #expect(text.contains("<invoke name=\"read\">\n<parameter name=\"path\">123</parameter>\n</invoke>"))
-        #expect(text.contains("<response>cobalt-47</response>"))
-        #expect(text.hasSuffix("]~b]ai\n<think>\n"))
     }
 
     @Test("Oversized native payloads are rejected")

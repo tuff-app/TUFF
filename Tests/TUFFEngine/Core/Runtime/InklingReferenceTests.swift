@@ -3,6 +3,7 @@ import Metal
 import Testing
 import TUFFValidationSupport
 @testable import TUFFEngine
+import TUFFTestSupport
 
 /// The runner against the NumPy reference (`Scripts/inkling_reference.py`),
 /// which itself matches the publisher's implementation on a tiny checkpoint.
@@ -27,7 +28,7 @@ import TUFFValidationSupport
     /// logits within half a unit of the reference after the softcap. Once the
     /// way a current Mac runs (batched prompt block, fused decode) and once
     /// with the per-row kernels throughout.
-    @Test(arguments: [true, false])
+    @Test(.enabled(if: laneProvides("TUFF_INKLING_OUTPUT")), arguments: [true, false])
     func pinnedChatGreedyReference(fast: Bool) async throws {
         guard let path = ProcessInfo.processInfo.environment["TUFF_INKLING_OUTPUT"] else { return }
         let reference = try Self.reference()
@@ -61,7 +62,8 @@ import TUFFValidationSupport
 
     /// A sequence that is captured, replaced and restored continues exactly
     /// as it would have, and a rewind to a checkpoint replays the same tokens.
-    @Test func stateRestoresAndRewinds() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_INKLING_OUTPUT")))
+    func stateRestoresAndRewinds() async throws {
         guard let path = ProcessInfo.processInfo.environment["TUFF_INKLING_OUTPUT"] else { return }
         let reference = try Self.reference()
         let context = try MetalContext()
@@ -105,7 +107,8 @@ import TUFFValidationSupport
 
     /// A block stopped part way leaves the sequence at the block's first
     /// position, and the same tokens read again give the reference's answer.
-    @Test func cancelledBlockLeavesTheSequenceUsable() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_INKLING_OUTPUT")))
+    func cancelledBlockLeavesTheSequenceUsable() async throws {
         guard let path = ProcessInfo.processInfo.environment["TUFF_INKLING_OUTPUT"] else { return }
         let reference = try Self.reference()
         let (context, model, logits) = try Self.loaded(path)
@@ -166,7 +169,8 @@ import TUFFValidationSupport
     /// and with it everything downstream, so they are held to the decision at
     /// a position with a clear winner. The prompt spans three blocks, and
     /// every sequence then decodes.
-    @Test func blocksMatchTokenByToken() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_INKLING_OUTPUT")))
+    func blocksMatchTokenByToken() async throws {
         guard let path = ProcessInfo.processInfo.environment["TUFF_INKLING_OUTPUT"] else { return }
         let (context, model, logits) = try Self.loaded(path)
         let passage = try Self.windowReference().input_ids.map(Int32.init)
@@ -241,7 +245,8 @@ import TUFFValidationSupport
     /// that is seen too long, dropped too soon or read from the wrong slot
     /// shows at once. Later layers inherit expert choices that rounding can
     /// flip, and their states are not comparable digit for digit.
-    @Test func keysLeaveTheSlidingWindowLikeTheReference() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_INKLING_OUTPUT")))
+    func keysLeaveTheSlidingWindowLikeTheReference() async throws {
         guard let path = ProcessInfo.processInfo.environment["TUFF_INKLING_OUTPUT"] else { return }
         let reference = try Self.windowReference()
         let (context, model, logits) = try Self.loaded(path)

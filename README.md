@@ -95,11 +95,13 @@ TUFF updates itself. If an update stops it from opening, see
 | Inkling 2 Mini Q4 | 16.7 GB | 16 GB | No |
 
 Models are grouped under **MoE**, **Dense** and **Legacy**. Each section can be
-collapsed. MiniMax, both GPT-OSS models, Bonsai 2 27B, Qwen 3.6 35B-A3B and
-Qwen 3.8 Flash Next stay available under Legacy. Bonsai 2.5 27B replaces
-Bonsai 2 27B: same size and speed, stronger at coding and tool use. Qwen 4
-35B-A3B replaces Qwen 3.6 35B-A3B and is the released version of the
-architecture Flash Next previewed.
+collapsed. Qwen 4 35B-A3B is the default model. The four Ornith 1.5 models,
+Flint 40B, MiniMax, both GPT-OSS models, Bonsai 2 27B, Qwen 3.6 35B-A3B and
+Qwen 3.8 Flash Next stay available under Legacy. Legacy models keep working,
+but speed work goes to the others. Bonsai 2.5 27B replaces Bonsai 2 27B: same
+size and speed, stronger at coding and tool use. Qwen 4 35B-A3B replaces
+Qwen 3.6 35B-A3B and is the released version of the architecture Flash Next
+previewed.
 
 The app downloads an inference engine when you install its first model. Models
 with compatible architectures share that engine. Auto chooses context, expert
@@ -107,6 +109,12 @@ cache and resident layers together. A dense model that does not fit can stream
 layers from disk, but that can be slow. These are calculated choices; TUFF learns
 from comparable runs in the app and avoids configurations that caused paging.
 [Memory and engine details](docs/LOCAL_9.0.md).
+
+Most current models can also use **Faster replies**, an optional add-on that
+predicts several tokens at once. The replies are the same as without it. Each
+model's card in Models shows its size, with Download and Remove. TUFF builds
+the add-on on your Mac from the model maker's published files and turns it on
+only where it helps on your Mac. You can turn it off in Settings.
 
 [Gemma Heretic](https://huggingface.co/mlx-community/gemma-4-26B-A4B-it-heretic-4bit)
 is an optional abliterated derivative, converted by mlx-community from

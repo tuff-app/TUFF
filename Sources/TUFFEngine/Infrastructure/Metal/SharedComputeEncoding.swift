@@ -28,6 +28,13 @@ public enum SharedComputeEncoding {
         state.mark(commandBuffer)
     }
 
+    /// Ends the shared encoder of `commandBuffer`, if one is open, so the
+    /// caller can open another kind of encoder (a concurrent one). The next
+    /// serial request opens a new shared encoder.
+    public static func close(_ commandBuffer: MTLCommandBuffer) {
+        guard enabled else { return }
+        state.close(ObjectIdentifier(commandBuffer))
+    }
     private static let state = State()
 
     private final class State: @unchecked Sendable {
@@ -132,6 +139,8 @@ public enum SharedComputeEncoding {
             }
             method_setImplementation(end, imp_implementationWithBlock(endBlock))
         }
+
+        func close(_ id: ObjectIdentifier) { closeOpenEncoder(of: id) }
 
         private func closeOpenEncoder(of id: ObjectIdentifier) {
             lock.lock()

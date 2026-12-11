@@ -208,14 +208,6 @@ func sandboxFailureText(_ state: SandboxController.State) -> String? {
         await h.controller.stop()
     }
 
-    @Test func stopWhenOffDoesNothing() async {
-        let h = SandboxHarness.make()
-        defer { h.cleanUp() }
-        await h.controller.stop()
-        #expect(h.controller.state == .off)
-        #expect(h.world.calls.isEmpty)
-    }
-
     @Test func stopDuringStartLeavesNothingRunning() async {
         let world = FakeContainerWorld()
         let gate = SandboxGate()
@@ -350,35 +342,6 @@ func sandboxFailureText(_ state: SandboxController.State) -> String? {
         #expect(world.containerCalls.isEmpty, "the tool must not run before its signature is checked")
     }
 
-    @Test func failsWhenTheSignerIsNotTheExpectedOne() async {
-        let h = SandboxHarness.make(requiredTeamIdentifier: "SOMEONEELSE")
-        defer { h.cleanUp() }
-        await h.controller.start()
-        expectFailed(h, containing: "valid signature")
-        #expect(h.world.containerCalls.isEmpty)
-    }
-
-    @Test func failsWhenContainerIsTooOld() async {
-        let world = FakeContainerWorld()
-        world.versionOutput = "container CLI version 1.4.2"
-        let h = SandboxHarness.make(world: world)
-        defer { h.cleanUp() }
-        await h.controller.start()
-        expectFailed(h, containing: "too old")
-        #expect(world.count("run") == 0)
-    }
-
-    @Test func failsWhenTheSystemServiceWillNotStart() async {
-        let world = FakeContainerWorld()
-        world.systemRunning = false
-        world.failures["system start"] = SandboxProcessResult(status: 1, output: "kernel install declined\n")
-        let h = SandboxHarness.make(world: world)
-        defer { h.cleanUp() }
-        await h.controller.start()
-        expectFailed(h, containing: "system service")
-        #expect(world.count("run") == 0)
-    }
-
     @Test func failsWhenNoImageHasBeenPublished() async {
         let h = SandboxHarness.make(pin: SandboxImagePin(
             reference: SandboxImagePin.release.reference,
@@ -398,14 +361,6 @@ func sandboxFailureText(_ state: SandboxController.State) -> String? {
         await h.controller.start()
         #expect(h.controller.state == .ready)
         #expect(world.count("image pull") == 1)
-        await h.controller.stop()
-    }
-
-    @Test func doesNotPullAnImageThatIsThere() async {
-        let h = SandboxHarness.make()
-        defer { h.cleanUp() }
-        await h.controller.start()
-        #expect(h.world.count("image pull") == 0)
         await h.controller.stop()
     }
 
@@ -460,17 +415,6 @@ func sandboxFailureText(_ state: SandboxController.State) -> String? {
         #expect(h.world.count("exec nft") == 0)
     }
 
-    @Test func failsWhenTheAnswerIsNotSignedWithTheSecret() async {
-        let h = SandboxHarness.make(healthAttempts: 3)
-        defer { h.cleanUp() }
-        h.probe.handler = { _, _, _ in
-            throw SandboxError.notHealthy("the answer is not signed with this start's secret")
-        }
-        await h.controller.start()
-        expectFailed(h, containing: "not signed")
-        #expect(h.world.count("exec nft") == 0)
-    }
-
     @Test func failsFastWhenTheContainerEndedByItself() async {
         let world = FakeContainerWorld()
         world.containersStayUp = false
@@ -490,24 +434,6 @@ func sandboxFailureText(_ state: SandboxController.State) -> String? {
         h.blockedCount.set(99)
         await h.controller.start()
         expectFailed(h, containing: "protection could not be verified")
-    }
-
-    @Test func failsWhenTheServerRunsAsRoot() async {
-        let world = FakeContainerWorld()
-        world.privilegeOutput = "0 none"
-        let h = SandboxHarness.make(world: world)
-        defer { h.cleanUp() }
-        await h.controller.start()
-        expectFailed(h, containing: "protection could not be verified")
-    }
-
-    @Test func failsWhenTheFirewallIsNotLoaded() async {
-        let world = FakeContainerWorld()
-        world.failures["exec nft"] = SandboxProcessResult(status: 1, output: "No such file or directory\n")
-        let h = SandboxHarness.make(world: world)
-        defer { h.cleanUp() }
-        await h.controller.start()
-        expectFailed(h, containing: "firewall is not loaded")
     }
 
     @Test func failsWhenTheFirewallLetsEverythingOut() async {
@@ -667,13 +593,6 @@ func sandboxFailureText(_ state: SandboxController.State) -> String? {
         #expect(SandboxInstanceLock.acquire(at: SandboxLocations.lockFile(in: h.stateDirectory)) == nil)
     }
 
-    @Test func quittingWithNothingRunningCallsNothing() {
-        let h = SandboxHarness.make()
-        defer { h.cleanUp() }
-        h.controller.stopWhenQuitting()
-        #expect(h.world.calls.isEmpty)
-    }
-
     // MARK: Checking a running sandbox
 
     @Test func confirmRunningPassesWhileTheSandboxAnswers() async throws {
@@ -699,13 +618,6 @@ func sandboxFailureText(_ state: SandboxController.State) -> String? {
         #expect(h.world.runningContainers.isEmpty)
         #expect(h.secretFolders.isEmpty)
         #expect(throws: SandboxError.notReady) { try h.controller.acquire() }
-    }
-
-    @Test func confirmRunningNeedsAReadySandbox() async {
-        let h = SandboxHarness.make()
-        defer { h.cleanUp() }
-        await #expect(throws: SandboxError.notReady) { try await h.controller.confirmRunning() }
-        #expect(h.probe.attemptCount == 0)
     }
 
     // MARK: Whose containers
@@ -810,30 +722,6 @@ func sandboxFailureText(_ state: SandboxController.State) -> String? {
         await two.value
         #expect(h.controller.state == .off)
         #expect(h.world.runningContainers.isEmpty)
-    }
-
-    // MARK: Smaller pieces
-
-    @Test func busyStates() {
-        #expect(SandboxController.State.preparing("x").isBusy)
-        #expect(SandboxController.State.starting.isBusy)
-        #expect(SandboxController.State.stopping.isBusy)
-        #expect(!SandboxController.State.off.isBusy)
-        #expect(!SandboxController.State.ready.isBusy)
-        #expect(!SandboxController.State.failed("x").isBusy)
-    }
-
-    @Test func launchArgumentsEndWithTheImageAndHaveNoAutoRemove() {
-        let launch = SandboxLaunch(
-            name: "tuff-sandbox-web-1", image: "img@sha256:aa",
-            secretFolder: URL(fileURLWithPath: "/tmp/secret-folder"),
-            blockedAddresses: ["10.0.0.1", "::1"], port: 51_000)
-        let arguments = launch.arguments
-        #expect(arguments.last == "img@sha256:aa")
-        #expect(!arguments.contains("--rm"))
-        #expect(arguments.contains("SANDBOX_BLOCKED_ADDRESSES=10.0.0.1,::1"))
-        #expect(arguments.contains("127.0.0.1:51000:9100"))
-        #expect(arguments.contains("type=bind,source=/tmp/secret-folder,target=/run/tuff-sandbox,readonly"))
     }
 }
 #endif

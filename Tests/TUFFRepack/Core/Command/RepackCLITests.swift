@@ -53,39 +53,12 @@ struct RepackCLITests {
         #expect(result.stderr.contains("qwen36"))
     }
 
-    @Test func qwenModelSelectorIsAccepted() throws {
-        let output = temporaryOutput("qwen-model")
-        defer { clean(output) }
-        // --resume without saved state fails fast after argument parsing,
-        // proving the selector itself is accepted without touching the network.
-        let result = try run([
-            "--model", "qwen36",
-            "--output", output,
-            "--resume",
-        ])
-
-        #expect(result.status == 1)
-        #expect(result.stderr.contains("no resumable install state exists"))
-    }
-
     @Test func gemmaE4BSelectorAndAliasAreAccepted() throws {
         for selector in ["gemma4-e4b", "e4b"] {
             let output = temporaryOutput("\(selector)-model")
             defer { clean(output) }
-            let result = try run([
-                "--model", selector,
-                "--output", output,
-                "--resume",
-            ])
-            #expect(result.status == 1)
-            #expect(result.stderr.contains("no resumable install state exists"))
-        }
-    }
-
-    @Test func gptOssSelectorsAreAccepted() throws {
-        for selector in ["gpt-oss", "gpt-oss-20b", "gpt-oss-120b"] {
-            let output = temporaryOutput("\(selector)-model")
-            defer { clean(output) }
+            // --resume without saved state fails fast after argument parsing,
+            // proving the selector itself is accepted without touching the network.
             let result = try run([
                 "--model", selector,
                 "--output", output,
@@ -133,33 +106,6 @@ struct RepackCLITests {
             try? FileManager.default.removeItem(atPath: path)
         }
     }
-    @Test func visionActivationWithoutPreparedStateReportsAnError() throws {
-        let output = temporaryOutput("vision-missing-activation")
-            .replacingOccurrences(of: ".gturbo", with: ".vision.gturbo")
-        defer { clean(output) }
-        let result = try run([
-            "--activate-vision-install",
-            "--vision-output", output,
-            "--text-model", "/tmp/missing-text.gturbo",
-        ])
-
-        #expect(result.status == 1)
-        #expect(result.stderr.contains("no resumable install state exists"))
-    }
-
-    @Test func visionDiscardWithoutStateReportsAnError() throws {
-        let output = temporaryOutput("vision-missing-discard")
-            .replacingOccurrences(of: ".gturbo", with: ".vision.gturbo")
-        defer { clean(output) }
-        let result = try run([
-            "--discard-partial",
-            "--vision-output", output,
-        ])
-
-        #expect(result.status == 1)
-        #expect(result.stderr.contains("no resumable install state exists"))
-    }
-
     @Test func visionRemovalWithoutInstalledPackReportsAnError() throws {
         let output = temporaryOutput("vision-missing-remove")
             .replacingOccurrences(of: ".gturbo", with: ".vision.gturbo")

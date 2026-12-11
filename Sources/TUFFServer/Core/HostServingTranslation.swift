@@ -361,11 +361,16 @@ struct HostServingEventTranslator {
         if event.decodeSeconds > 0 { timings["host_decode"] = event.decodeSeconds }
         // The decode path reports no reasoning-token split, so the usage
         // omits `completion_tokens_details` rather than estimating it.
-        return ServerCompletion(
+        var completion = ServerCompletion(
             content: content, reasoning: reasoning, toolCalls: calls, finishReason: reason,
             usage: OpenAIUsage(promptTokens: prompt, completionTokens: event.tokenCount,
                                totalTokens: prompt + event.tokenCount,
                                cachedTokens: event.cachedPromptTokens ?? 0),
             timingSeconds: timings)
+        if let drafted = event.draftedTokens, let accepted = event.acceptedDraftTokens {
+            completion.speculation = ["drafted_tokens": drafted, "accepted_tokens": accepted,
+                                      "paused": event.speculationPaused == true ? 1 : 0]
+        }
+        return completion
     }
 }

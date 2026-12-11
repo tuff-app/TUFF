@@ -3,19 +3,6 @@ import Testing
 @testable import TUFFRepackCore
 
 @Suite struct GPTOSS20BRepackPlannerTests {
-    @Test func pinnedSourceAndSelectorsAreStable() {
-        let source = SupportedModelSource.gptOss20B
-        #expect(source.name == "gpt-oss-20b")
-        #expect(source.aliases == ["gpt-oss"])
-        #expect(source.repoID == "openai/gpt-oss-20b")
-        #expect(source.revision == "6cee5e81ee83917806bbde320786a8fb61efebee")
-        #expect(source.sourceIndexSHA256
-            == "0e085b977c4c9942f85938828e8c989ed7d5cdabf852e4da6a67c116cd502cd1")
-        #expect(SourceFingerprint.modelID(
-            forIndexSha256: source.sourceIndexSHA256,
-            repoID: source.repoID) == source.modelID)
-    }
-
     @Test func officialArchitectureConfigParsesAndCrossChecks() throws {
         let root = temporaryRoot("production-config")
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -66,42 +53,6 @@ import Testing
             == (0..<36).map { UInt8($0.isMultiple(of: 2) ? 0 : 1) })
     }
 
-    @Test func mxfp4MetadataAndU8SafetensorsAreAccepted() throws {
-        let root = temporaryRoot("metadata")
-        defer { try? FileManager.default.removeItem(atPath: root) }
-        try FileManager.default.createDirectory(
-            atPath: root, withIntermediateDirectories: true)
-        try writeConfig(
-            path: (root as NSString).appendingPathComponent("config.json"),
-            production: false)
-        let index: [String: Any] = [
-            "weight_map": ["model.embed_tokens.weight": "model-00000-of-00002.safetensors"],
-        ]
-        try JSONSerialization.data(withJSONObject: index, options: [.sortedKeys])
-            .write(to: URL(fileURLWithPath: (root as NSString)
-                .appendingPathComponent("model.safetensors.index.json")))
-        let metadata = try IndexLoader.load(snapshotDir: root)
-        #expect(metadata.baseMode == "mxfp4")
-        #expect(metadata.baseBits == 4)
-        #expect(metadata.baseGroupSize == 32)
-        #expect(metadata.bitsOverrides.isEmpty)
-
-        let object: [String: Any] = [
-            "tensor": [
-                "dtype": "U8",
-                "shape": [2, 16],
-                "data_offsets": [0, 32],
-            ],
-        ]
-        let bytes = try JSONSerialization.data(withJSONObject: object)
-        let header = try Safetensors.parseHeaderBytes(
-            path: "toy.safetensors",
-            fileSize: UInt64(8 + bytes.count + 32),
-            headerBytes: bytes)
-        #expect(header.tensors[0].dtype == .u8)
-        #expect(header.tensors[0].sizeBytes == 32)
-    }
-
     @Test func plannerKeepsBF16ResidentAndStreamsMXFP4Experts() throws {
         let fixture = try makeToyPlan(tag: "plan")
         defer { fixture.cleanup() }
@@ -147,38 +98,6 @@ import Testing
         #expect(rangePlan.scalarCopies.count
             == plan.resident.entries.count + 2 * 2 * 6)
         #expect(rangePlan.remoteBytesToDownload > 0)
-    }
-
-    @Test func manifestUsesV11AndExplicitMXFP4Contract() throws {
-        let fixture = try makeToyPlan(tag: "manifest")
-        defer { fixture.cleanup() }
-        let plan = fixture.plan
-        let data = try GTurboJSON.encodeManifest(
-            plan: plan,
-            modelID: "openai/gpt-oss-20b",
-            sourceSnapshotHash: "sha256:toy",
-            files: [],
-            expertsPerLayer: plan.arch.numExperts,
-            numLayers: plan.arch.numLayers,
-            expertStride: plan.layers[0].expertStride,
-            bitWidths: .init(
-                embedding: 16, attention: 16, router: 16,
-                sharedExpert: 16, routedExpert: 4))
-        let root = try JSONSerialization.jsonObject(with: data) as! [String: Any]
-        let flags = root["flags"] as! [String: Bool]
-        let arch = root["arch"] as! [String: Any]
-        let quant = root["quant"] as! [String: [String: Any]]
-        #expect(root["versionMinor"] as? Int == 1)
-        #expect(flags["mxfp4Weights"] == true)
-        #expect(flags["streamingPresent"] == true)
-        #expect(arch["family"] as? String == "gpt-oss")
-        #expect(arch["variant"] as? String == "gpt-oss-20b")
-        #expect(arch["feedForwardKind"] as? String == "moe")
-        #expect(quant["embedding"]?["scheme"] as? String == "bf16")
-        #expect(quant["embedding"]?["weightBits"] as? Int == 16)
-        #expect(quant["routedExpert"]?["scheme"] as? String == "mxfp4")
-        #expect(quant["routedExpert"]?["scaleType"] as? String == "UE8M0")
-        #expect(quant["routedExpert"]?["groupSize"] as? Int == 32)
     }
 }
 

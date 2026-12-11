@@ -9,7 +9,6 @@ import TUFFValidationSupport
     /// and K spanning several 64-wide tiles.
     @Test(arguments: [
         (4, 32, 70, 45, 192),
-        (4, 64, 70, 45, 192),
         (8, 64, 70, 45, 192),
         (8, 32, 1, 33, 128),
         (4, 32, 129, 96, 640),
@@ -111,17 +110,18 @@ import TUFFValidationSupport
     }
 
     /// Row counts around the 128-row blocks the wide tile serves, including
-    /// the short and ragged blocks prefill and routed experts produce.
-    private static let parityRows = [1, 2, 31, 32, 127, 128, 130, 255, 256, 383]
+    /// the ragged blocks prefill and routed experts produce. Below 128 rows
+    /// the wide tile is not used and both runs take the same path, so one
+    /// short count is enough.
+    private static let parityRows = [1, 128, 130, 255, 256, 383]
 
     /// The wide tile must reproduce the 64 x 32 tile bit for bit at the
-    /// shapes the models run: Ornith 9B's dense FFN, GDN and attention
-    /// projections, Gemma 4 12B's INT8 FFN and INT4 attention, and group-32
-    /// layouts at Qwen 3.8 Flash Next's width.
+    /// shapes the models run. One or two shapes per weight layout: a wide
+    /// FFN down projection and an attention projection for INT4 group 64,
+    /// Gemma 4 12B's INT8 FFN and INT4 attention, and both group-32 layouts.
     @Test(arguments: [
-        (4, 64, 12288, 4096), (4, 64, 4096, 12288), (4, 64, 8192, 4096),
-        (4, 64, 4096, 4096), (4, 64, 1024, 4096),
-        (8, 64, 15360, 3840), (8, 64, 3840, 15360), (4, 64, 4096, 3840),
+        (4, 64, 4096, 12288), (4, 64, 1024, 4096),
+        (8, 64, 15360, 3840), (4, 64, 4096, 3840),
         (4, 32, 4096, 2048), (8, 32, 2048, 512),
         // N that does not fill the last 16-column tile.
         (4, 64, 1034, 1024), (8, 64, 72, 512),

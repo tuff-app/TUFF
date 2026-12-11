@@ -1,7 +1,4 @@
 @_exported import TUFFRuntimeDescriptions
-public typealias RuntimeHeadPath = TUFFRuntimeDescriptions.RuntimeHeadPath
-public typealias RuntimePrefillPolicy = TUFFRuntimeDescriptions.RuntimePrefillPolicy
 public typealias RuntimePrefillAttentionPath = TUFFRuntimeDescriptions.RuntimePrefillAttentionPath
-public typealias RuntimeExpertCachePolicy = TUFFRuntimeDescriptions.RuntimeExpertCachePolicy
 public typealias RuntimeConfigurationError = TUFFRuntimeDescriptions.RuntimeConfigurationError
 public typealias RuntimeConfiguration = TUFFRuntimeDescriptions.RuntimeConfiguration

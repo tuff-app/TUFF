@@ -227,11 +227,6 @@ public final class KVCacheManager {
         return capacityTokens[layer]
     }
 
-    /// Total bytes of the K buffer for `layer`.
-    public func bufferLength(layer: Int) -> Int {
-        return capacityTokens[layer] * strides[layer]
-    }
-
     /// Write target for this layer's K projection at `position`.
     public func kSlot(layer: Int, position: Int) -> (buffer: MTLBuffer, offset: Int) {
         precondition(kinds[layer] != .linear, "linear layers have no KV slots")
@@ -275,10 +270,6 @@ public final class KVCacheManager {
         return KVView(buffer: kBuffers[layer], offset: 0, stride: strides[layer],
                       validTokenCount: validTokenCount, startSlot: ringStartSlot(layer: layer,
                                                                                  validTokenCount: validTokenCount))
-    }
-
-    public func valueView(layer: Int) -> KVView {
-        valueView(layer: layer, validTokenCount: position)
     }
 
     func keyBuffer(layer: Int, validTokenCount: Int) -> MTLBuffer {

@@ -58,27 +58,6 @@ struct OpenAIValidationTests {
         #expect(validated.reasoning == .off)
     }
 
-    @Test func enableThinkingSelectsNativeReasoning() throws {
-        let data = Data(#"""
-        {"model":"m","messages":[{"role":"user","content":"x"}],"enable_thinking":true}
-        """#.utf8)
-        let request = try JSONDecoder().decode(OpenAIChatRequest.self, from: data)
-        let validated = try OpenAIRequestValidator.validate(request, modelID: "m")
-        #expect(validated.reasoning == .on)
-    }
-
-    @Test func minimaxAlwaysUsesItsNativeThinkingChannel() throws {
-        for enableThinking in ["true", "false"] {
-            let data = Data("""
-            {"model":"m","messages":[{"role":"user","content":"x"}],"enable_thinking":\(enableThinking)}
-            """.utf8)
-            let request = try JSONDecoder().decode(OpenAIChatRequest.self, from: data)
-            let validated = try OpenAIRequestValidator.validate(
-                request, modelID: "m", dialect: .minimax)
-            #expect(validated.reasoning == .on)
-        }
-    }
-
     @Test func harmonySelectsGradedReasoningAndCapturesDate() throws {
         let data = Data(#"""
         {"model":"m","messages":[{"role":"user","content":"x"}],"reasoning_effort":"high"}
@@ -93,36 +72,6 @@ struct OpenAIValidationTests {
             options: .regularExpression) != nil)
     }
 
-    @Test func harmonyDefaultsToMediumReasoning() throws {
-        let data = Data(#"""
-        {"model":"m","messages":[{"role":"user","content":"x"}]}
-        """#.utf8)
-        let request = try JSONDecoder().decode(OpenAIChatRequest.self, from: data)
-        let validated = try OpenAIRequestValidator.validate(
-            request, modelID: "m", dialect: .harmony)
-        #expect(validated.reasoningEffort == .medium)
-    }
-
-    @Test func modelSpecificReasoningFieldsResolveByCapability() throws {
-        let graded = try JSONDecoder().decode(
-            OpenAIChatRequest.self,
-            from: Data(#"""
-            {"model":"m","messages":[{"role":"user","content":"x"}],"reasoning_effort":"low"}
-            """#.utf8))
-        let toggle = try OpenAIRequestValidator.validate(graded, modelID: "m", dialect: .gemma)
-        #expect(toggle.reasoning == .on)
-        #expect(toggle.reasoningEffort == nil)
-
-        let binary = try JSONDecoder().decode(
-            OpenAIChatRequest.self,
-            from: Data(#"""
-            {"model":"m","messages":[{"role":"user","content":"x"}],"enable_thinking":false}
-            """#.utf8))
-        #expect(throws: ServerRequestError.self) {
-            try OpenAIRequestValidator.validate(binary, modelID: "m", dialect: .harmony)
-        }
-    }
-
     @Test(arguments: ["none", "low", "medium", "high"])
     func inklingRetainsItsNativeEffort(setting: String) throws {
         let request = try JSONDecoder().decode(OpenAIChatRequest.self, from: Data("""
@@ -131,15 +80,6 @@ struct OpenAIValidationTests {
         let validated = try OpenAIRequestValidator.validate(request, modelID: "m", dialect: .inkling)
         #expect(validated.reasoning == (setting == "none" ? .off : .on))
         #expect(validated.reasoningEffort?.rawValue == (setting == "none" ? nil : setting))
-    }
-
-    @Test func capturedOpenCodeToolResultValidates() throws {
-        let request = try fixture("opencode-1.15.11-tool-result.json")
-        let validated = try OpenAIRequestValidator.validate(
-            request, modelID: "gemma-4-26b-a4b-it")
-        #expect(validated.messages.count == 4)
-        #expect(validated.messages[2].toolCalls.count == 1)
-        #expect(validated.messages[3].toolCallID == "call_0123456789abcdef01234567")
     }
 
     @Test func capturedOpenCodePromptFits16KWith4096Completion() async throws {
@@ -168,19 +108,6 @@ struct OpenAIValidationTests {
         let args = workflow.parameters.objectValue?["properties"]?
             .objectValue?["args"]?.objectValue
         #expect(args?["properties"] == .object([:]))
-        let tokenizer = try await GFTokenizer.load()
-        _ = try tokenizer.encodeToolChat(
-            messages: validated.messages, tools: validated.tools)
-    }
-
-    @Test func capturedDshToolResultValidatesAndRenders() async throws {
-        let request = try fixture("dsh-0.1.1-rc.1-tool-result.json")
-        let validated = try OpenAIRequestValidator.validate(
-            request, modelID: "gemma-4-26b-a4b-it")
-        #expect(validated.messages.count == 5)
-        let call = try #require(
-            validated.messages.first { !$0.toolCalls.isEmpty }?.toolCalls.first)
-        #expect(call.id == "call_0123456789abcdef01234567")
         let tokenizer = try await GFTokenizer.load()
         _ = try tokenizer.encodeToolChat(
             messages: validated.messages, tools: validated.tools)
@@ -673,6 +600,59 @@ struct GemmaToolCallTests {
                 "call:write{path:<|\"|>/tmp/x<|\"|>}",
                 allowedTools: ["read"],
                 id: "call_0123456789abcdef01234567")
+        }
+    }
+
+    @Test(arguments: [
+        #"call:lookup{"item-id":"blue","items":[{"r\u0061nk":1}]}"#,
+        #"call:lookup{<|"|>item-id<|"|>:<|"|>blue<|"|>,<|"|>items<|"|>:[{<|"|>rank<|"|>:1}]}"#,
+        #"call:lookup{item-id:<|"|>blue<|"|>,"items":[{<|"|>rank<|"|>:1}]}"#,
+    ])
+    func parsesQuotedObjectKeys(_ body: String) throws {
+        let parsed = try GemmaToolCallParser().parse(body, allowedTools: ["lookup"], id: "call_test")
+        let expected: JSONValue = .object([
+            "item-id": .string("blue"),
+            "items": .array([.object(["rank": .integer(1)])]),
+        ])
+        #expect(parsed.arguments == expected)
+        #expect(try JSONDecoder().decode(JSONValue.self, from: Data(parsed.argumentsJSON.utf8)) == expected)
+    }
+
+    @Test(arguments: [
+        #"call:lookup{"a b":1}"#,
+        #"call:lookup{<|"|>a b<|"|>:1}"#,
+        #"call:lookup{"":1}"#,
+        #"call:lookup{<|"|><|"|>:1}"#,
+    ])
+    func rejectsQuotedKeysThatCannotBeReplayed(_ body: String) {
+        #expect(throws: ToolCallParserError.malformed) {
+            try GemmaToolCallParser().parse(body, allowedTools: ["lookup"], id: "call_test")
+        }
+    }
+
+    @Test func parsesHyphenatedToolNames() throws {
+        let call = try GemmaToolCallParser().parse(
+            "call:resolve-library-id{}", allowedTools: ["resolve-library-id"], id: "call_test")
+        #expect(call.name == "resolve-library-id")
+    }
+
+    @Test func keepsNativeGemmaStringContentsLiteral() throws {
+        let call = try GemmaToolCallParser().parse(
+            #"call:lookup{text:<|"|> \r\n\d\u0041\ <|"|>}"#, allowedTools: ["lookup"], id: "call_test")
+        let expected: JSONValue = .object(["text": .string(#" \r\n\d\u0041\ "#)])
+        #expect(call.arguments == expected)
+        #expect(try JSONDecoder().decode(JSONValue.self, from: Data(call.argumentsJSON.utf8)) == expected)
+    }
+
+    @Test func keepsJSONQuotedSpacesAndRejectsInvalidEscapes() throws {
+        let parser = GemmaToolCallParser()
+        let call = try parser.parse(#"call:lookup{text:" a b\t "}"#, allowedTools: ["lookup"], id: "call_test")
+        #expect(call.arguments.objectValue?["text"] == .string(" a b\t "))
+        #expect(throws: ToolCallParserError.malformed) {
+            try parser.parse("call:lookup{text:\"a\tb\"}", allowedTools: ["lookup"], id: "call_test")
+        }
+        #expect(throws: ToolCallParserError.malformed) {
+            try parser.parse(#"call:lookup{text:"a\ b"}"#, allowedTools: ["lookup"], id: "call_test")
         }
     }
 

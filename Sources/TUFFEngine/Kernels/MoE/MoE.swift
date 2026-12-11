@@ -90,6 +90,18 @@ final class MoE {
         /// The ranked kernel without the comparison; the parity tests use it.
         case ranked
     }
+    /// The specialized router pipelines' constants, for the rows variants.
+    private let routerRowsConstants: [MetalFunctionConstant]
+    private let routerRowsContext: MetalContext
+    private lazy var routerRowsPSOs: (gemv: MTLComputePipelineState, select: MTLComputePipelineState)? = {
+        guard let gemv = try? routerRowsContext.pipeline(
+                  "router_gemv_gemma4_r4_rows", constants: routerRowsConstants,
+                  maxTotalThreadsPerThreadgroup: 512),
+              let select = try? routerRowsContext.pipeline(
+                  "router_topk_select_k8_ranked_rows", constants: routerRowsConstants),
+              select.maxTotalThreadsPerThreadgroup >= Self.maxStreamedExperts else { return nil }
+        return (gemv, select)
+    }()
     private let routerSelectMiniMaxK8PSO: MTLComputePipelineState
     private let routerSelectMiniMaxK8SpecializedPSO: MTLComputePipelineState
     private let routerLogits: MTLBuffer
@@ -169,6 +181,8 @@ final class MoE {
             MetalFunctionConstant(index: 42, value: .uint32(UInt32(topKExperts))),
             MetalFunctionConstant(index: 43, value: .bool(true)),
         ] + expertCountConstants
+        self.routerRowsConstants = routerConstants
+        self.routerRowsContext = context
         let routerName = "router_gemv_gemma4_r4"
         self.routerGemvPSO = try context.pipeline(
             routerName,
@@ -268,14 +282,16 @@ final class MoE {
                                            perExpertScale: MTLBuffer,
                                            perExpertScaleOffset: Int,
                                            outIndices: MTLBuffer,
+                                           outIndicesOffset: Int = 0,
                                            outWeights: MTLBuffer,
+                                           outWeightsOffset: Int = 0,
                                            numExperts: UInt32) {
         var expertCount = numExperts
         encoder.setComputePipelineState(pso)
         encoder.setBuffer(logits, offset: 0, index: 0)
         encoder.setBuffer(perExpertScale, offset: perExpertScaleOffset, index: 1)
-        encoder.setBuffer(outIndices, offset: 0, index: 2)
-        encoder.setBuffer(outWeights, offset: 0, index: 3)
+        encoder.setBuffer(outIndices, offset: outIndicesOffset, index: 2)
+        encoder.setBuffer(outWeights, offset: outWeightsOffset, index: 3)
         encoder.setBytes(&expertCount, length: MemoryLayout<UInt32>.stride, index: 4)
         // The ranked kernel uses every thread of its one group; the scan
         // only the first.
@@ -446,15 +462,69 @@ final class MoE {
         return true
     }
 
+    /// The offsets let speculative verification run decode's router on one
+    /// row of a block at a time; decode leaves them at zero.
+    /// `encodeRouterGemma4` for `rowCount` rows of `hidden` (`d` apart) in
+    /// two dispatches, writing row `r`'s experts and weights at `r * topK`.
+    /// `logits` holds `rowCount * numExperts` floats. Only where decode runs
+    /// the specialized ranked pipelines, whose per-row code these share;
+    /// returns false otherwise.
+    func encodeRouterGemma4Rows(commandBuffer: MTLCommandBuffer,
+                                weights: MTLBuffer, weightsOffset: Int,
+                                scales: MTLBuffer, scalesOffset: Int,
+                                biases: MTLBuffer, biasesOffset: Int,
+                                hidden: MTLBuffer,
+                                effectiveScale: MTLBuffer,
+                                perExpertScale: MTLBuffer, perExpertScaleOffset: Int,
+                                logits: MTLBuffer,
+                                outIndices: MTLBuffer, outWeights: MTLBuffer,
+                                numExperts: UInt32, d: UInt32, topK: UInt32,
+                                rowCount: Int) -> Bool {
+        guard numExperts == realDecodeNumExperts, d == realDecodeD, topK == realDecodeTopK,
+              routerSelectK8RankedSpecializedPSO != nil,
+              logits.length >= rowCount * Int(numExperts) * MemoryLayout<Float>.stride,
+              let pipelines = routerRowsPSOs,
+              let gemv = commandBuffer.makeComputeCommandEncoder() else { return false }
+        var expertCount = numExperts
+        var dimension = d
+        gemv.setComputePipelineState(pipelines.gemv)
+        gemv.setBuffer(weights, offset: weightsOffset, index: 0)
+        gemv.setBuffer(scales, offset: scalesOffset, index: 1)
+        gemv.setBuffer(biases, offset: biasesOffset, index: 2)
+        gemv.setBuffer(hidden, offset: 0, index: 3)
+        gemv.setBuffer(effectiveScale, offset: 0, index: 4)
+        gemv.setBuffer(logits, offset: 0, index: 5)
+        gemv.setBytes(&expertCount, length: 4, index: 6)
+        gemv.setBytes(&dimension, length: 4, index: 7)
+        gemv.dispatchThreadgroups(
+            MTLSize(width: (Int(numExperts) + 3) / 4, height: rowCount, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        gemv.endEncoding()
+        guard let select = commandBuffer.makeComputeCommandEncoder() else { return false }
+        select.setComputePipelineState(pipelines.select)
+        select.setBuffer(logits, offset: 0, index: 0)
+        select.setBuffer(perExpertScale, offset: perExpertScaleOffset, index: 1)
+        select.setBuffer(outIndices, offset: 0, index: 2)
+        select.setBuffer(outWeights, offset: 0, index: 3)
+        select.setBytes(&expertCount, length: 4, index: 4)
+        // The one-row encoder's width.
+        let threads = min(routerSelectK8RankedSpecializedPSO!.maxTotalThreadsPerThreadgroup, 256)
+        precondition(threads <= pipelines.select.maxTotalThreadsPerThreadgroup)
+        select.dispatchThreadgroups(MTLSize(width: rowCount, height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+        select.endEncoding()
+        return true
+    }
+
     func encodeRouterGemma4(commandBuffer: MTLCommandBuffer,
                                    weights: MTLBuffer, weightsOffset: Int = 0,
                                    scales: MTLBuffer, scalesOffset: Int = 0,
                                    biases: MTLBuffer, biasesOffset: Int = 0,
-                                   hidden: MTLBuffer,
+                                   hidden: MTLBuffer, hiddenOffset: Int = 0,
                                    effectiveScale: MTLBuffer, effectiveScaleOffset: Int = 0,
                                    perExpertScale: MTLBuffer, perExpertScaleOffset: Int = 0,
-                                   outIndices: MTLBuffer,
-                                   outWeights: MTLBuffer,
+                                   outIndices: MTLBuffer, outIndicesOffset: Int = 0,
+                                   outWeights: MTLBuffer, outWeightsOffset: Int = 0,
                                    numExperts: UInt32,
                                    d: UInt32,
                                    topK: UInt32) {
@@ -474,7 +544,7 @@ final class MoE {
             encoder.setBuffer(weights, offset: weightsOffset, index: 0)
             encoder.setBuffer(scales, offset: scalesOffset, index: 1)
             encoder.setBuffer(biases, offset: biasesOffset, index: 2)
-            encoder.setBuffer(hidden, offset: 0, index: 3)
+            encoder.setBuffer(hidden, offset: hiddenOffset, index: 3)
             encoder.setBuffer(effectiveScale, offset: effectiveScaleOffset, index: 4)
             encoder.setBuffer(routerLogits, offset: 0, index: 5)
             encoder.setBytes(&expertCount, length: MemoryLayout<UInt32>.stride, index: 6)
@@ -494,7 +564,9 @@ final class MoE {
                 ranked: ranked != nil,
                 logits: routerLogits,
                 perExpertScale: perExpertScale, perExpertScaleOffset: perExpertScaleOffset,
-                outIndices: outIndices, outWeights: outWeights, numExperts: numExperts)
+                outIndices: outIndices, outIndicesOffset: outIndicesOffset,
+                outWeights: outWeights, outWeightsOffset: outWeightsOffset,
+                numExperts: numExperts)
             encoder.endEncoding()
         }
     }
@@ -577,6 +649,7 @@ final class MoE {
         routedBlobs: [MTLBuffer],
         routedOffsets: MoEExpertOffsets,
         x: MTLBuffer,
+        xOffset: Int = 0,
         acts: MTLBuffer,
         d: UInt32,
         f: UInt32,
@@ -596,7 +669,7 @@ final class MoE {
         for buffer in routedBlobs { encoder.useResource(buffer, usage: .read) }
         var offsets = routedOffsets
         encoder.setBytes(&offsets, length: MemoryLayout<MoEExpertOffsets>.stride, index: 1)
-        encoder.setBuffer(x, offset: 0, index: 2)
+        encoder.setBuffer(x, offset: xOffset, index: 2)
         encoder.setBuffer(acts, offset: 0, index: 3)
         encoder.setBytes(&dimension, length: MemoryLayout<UInt32>.stride, index: 4)
         encoder.setBytes(&intermediate, length: MemoryLayout<UInt32>.stride, index: 5)
@@ -664,8 +737,11 @@ final class MoE {
         routedOffsets: MoEExpertOffsets,
         acts: MTLBuffer,
         routingWeights: MTLBuffer,
+        routingWeightsOffset: Int = 0,
         residual: MTLBuffer,
+        residualOffset: Int = 0,
         y: MTLBuffer,
+        yOffset: Int = 0,
         d: UInt32,
         f: UInt32,
         topK: UInt32,
@@ -684,9 +760,9 @@ final class MoE {
         var offsets = routedOffsets
         encoder.setBytes(&offsets, length: MemoryLayout<MoEExpertOffsets>.stride, index: 1)
         encoder.setBuffer(acts, offset: 0, index: 2)
-        encoder.setBuffer(routingWeights, offset: 0, index: 3)
-        encoder.setBuffer(residual, offset: 0, index: 4)
-        encoder.setBuffer(y, offset: 0, index: 5)
+        encoder.setBuffer(routingWeights, offset: routingWeightsOffset, index: 3)
+        encoder.setBuffer(residual, offset: residualOffset, index: 4)
+        encoder.setBuffer(y, offset: yOffset, index: 5)
         encoder.setBytes(&dimension, length: MemoryLayout<UInt32>.stride, index: 6)
         encoder.setBytes(&intermediate, length: MemoryLayout<UInt32>.stride, index: 7)
         var widths = bitWidths

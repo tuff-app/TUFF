@@ -99,22 +99,6 @@ import TUFFValidationSupport
             ("swa-current-key-at-4095", 4095, 1, 1, 256, 16, 8),
             ("full-origin", 0, 1, 0, 512, 16, 2),
             ("full-short-gqa", 3, 1, 0, 512, 16, 2),
-        ]
-
-        for (index, c) in cases.enumerated() {
-            let fixture = Self.makeFixture(start: c.start,
-                                           chunk: c.chunk,
-                                           window: c.window,
-                                           seed: 0xA730 + UInt64(index),
-                                           headDim: c.headDim,
-                                           qHeads: c.qHeads,
-                                           kvHeads: c.kvHeads)
-            try Self.runAndCompare(fixture, label: c.label)
-        }
-    }
-
-    @Test func prefillAttentionTiledProductionBoundarySmoke() throws {
-        let cases: [(label: String, start: Int, chunk: Int, window: Int, headDim: Int, qHeads: Int, kvHeads: Int)] = [
             ("swa-production-window-1024", 1023, 4, 1024, 256, 16, 8),
             ("full-production-gqa", 31, 8, 0, 512, 16, 2),
         ]
@@ -123,7 +107,7 @@ import TUFFValidationSupport
             let fixture = Self.makeFixture(start: c.start,
                                            chunk: c.chunk,
                                            window: c.window,
-                                           seed: 0xA840 + UInt64(index),
+                                           seed: 0xA730 + UInt64(index),
                                            headDim: c.headDim,
                                            qHeads: c.qHeads,
                                            kvHeads: c.kvHeads)
@@ -150,13 +134,10 @@ import TUFFValidationSupport
          PrefillTensorOpsVariant(headsPerGroup: 4, headDim: 256)),
     ]
 
-    @Test(arguments: [
-        1,
-        63, 64, 65,
-        127, 128, 129,
-        255, 256, 257,
-        1_023, 1_024, 1_025,
-    ])
+    // One key, each side of the first 64-key tile edge, one short of a later
+    // edge, and a long exact multiple. The model-shape test below adds a
+    // multi-tile count that is one past an edge.
+    @Test(arguments: [1, 63, 64, 65, 255, 1_024])
     func tensorOps2DFullAttentionMatchesReferenceAtTileBoundaries(_ visibleKeys: Int) throws {
         let context = try MetalContext()
         let attention = try PrefillAttention(context: context)
@@ -188,8 +169,9 @@ import TUFFValidationSupport
                 "TensorOps 2D rel=\(rel) maxAbs=\(maxAbs) keys=\(visibleKeys)")
     }
 
-    /// Every model shape, a multi-token chunk (causal inside the chunk) that
-    /// crosses a 64-key tile, against the CPU reference.
+    /// Every model shape against the CPU reference: a multi-token chunk at the
+    /// origin, and one that crosses a 64-key tile edge several tiles in
+    /// (causal inside the chunk).
     @Test(arguments: 0..<6)
     func tensorOpsMatchesReferenceForEveryTUFFModelShape(_ index: Int) throws {
         let shape = Self.tensorOpsModelShapes[index]
@@ -197,7 +179,7 @@ import TUFFValidationSupport
         let attention = try PrefillAttention(context: context)
         guard attention.tensorOpsAvailable(shape.variant) else { return }
 
-        for (start, chunk) in [(0, 5), (61, 7), (190, 3)] {
+        for (start, chunk) in [(0, 5), (190, 3)] {
             var fixture = Self.makeFixture(start: start,
                                            chunk: chunk,
                                            window: 0,
@@ -267,7 +249,6 @@ import TUFFValidationSupport
     @Test(arguments: [
         // label, headDim, qHeads, kvHeads, start, chunk, window, ring
         ("gemma26b-sliding-inside-window", 256, 16, 8, 40, 9, 1_024, 0),
-        ("gemma26b-sliding-clipped", 256, 16, 8, 1_100, 11, 1_024, 0),
         ("gemma26b-sliding-ring-wrap", 256, 16, 8, 1_300, 13, 1_024, 1_152),
         ("gemma-e2b-sliding-clipped", 256, 8, 1, 700, 7, 512, 0),
         ("gemma-e4b-sliding-ring-wrap", 256, 8, 2, 900, 6, 512, 640),
@@ -489,7 +470,7 @@ import TUFFValidationSupport
         #expect(fields[12] == params.bidirectionalBlockEnd)
     }
 
-    @Test func slidingAttentionMakesImageBlockBidirectionalWithinWindow() throws {
+    @Test func imageBlockIsBidirectionalOnSlidingLayersAndCausalOnFullLayers() throws {
         var fixture = Self.makeFixture(start: 4, chunk: 6, window: 5, seed: 0xA621)
         fixture.bidirectionalBlock = 5..<9
 
@@ -499,19 +480,17 @@ import TUFFValidationSupport
         let rel = RelError.compute(actual: actual, reference: reference)
         #expect(maxAbs <= 2e-2, "image block maxAbs=\(maxAbs) rel=\(rel)")
         #expect(rel <= 2e-2, "image block rel=\(rel) maxAbs=\(maxAbs)")
-    }
 
-    @Test func fullAttentionRemainsCausalForImageBlock() throws {
-        var fixture = Self.makeFixture(start: 4, chunk: 6, window: 0, seed: 0xA622)
-        fixture.bidirectionalBlock = 5..<9
-
-        let actual = try Self.runKernel(fixture)
-        fixture.bidirectionalBlock = nil
-        let reference = Self.reference(fixture)
-        let maxAbs = RelError.maxAbsDiff(actual, reference)
-        let rel = RelError.compute(actual: actual, reference: reference)
-        #expect(maxAbs <= 2e-2, "full image mask maxAbs=\(maxAbs) rel=\(rel)")
-        #expect(rel <= 2e-2, "full image mask rel=\(rel) maxAbs=\(maxAbs)")
+        // A full-attention layer stays causal for the same image block.
+        var full = Self.makeFixture(start: 4, chunk: 6, window: 0, seed: 0xA622)
+        full.bidirectionalBlock = 5..<9
+        let fullActual = try Self.runKernel(full)
+        full.bidirectionalBlock = nil
+        let fullReference = Self.reference(full)
+        let fullMaxAbs = RelError.maxAbsDiff(fullActual, fullReference)
+        let fullRel = RelError.compute(actual: fullActual, reference: fullReference)
+        #expect(fullMaxAbs <= 2e-2, "full image mask maxAbs=\(fullMaxAbs) rel=\(fullRel)")
+        #expect(fullRel <= 2e-2, "full image mask rel=\(fullRel) maxAbs=\(fullMaxAbs)")
     }
 
     private static func runAndCompare(_ fixture: Fixture, label: String) throws {
@@ -630,15 +609,17 @@ import TUFFValidationSupport
                     scores.append(score * fixture.scale)
                 }
                 let maxScore = scores.max() ?? -.infinity
+                // The same values in the same order as before, computed once
+                // per head instead of once per output element.
+                let weights = scores.map { Foundation.exp($0 - maxScore) }
                 var denom: Float = 0
-                for score in scores {
-                    denom += Foundation.exp(score - maxScore)
+                for w in weights {
+                    denom += w
                 }
                 for d in 0..<fixture.headDim {
                     var acc: Float = 0
                     for (i, key) in (first..<last).enumerated() {
-                        let w = Foundation.exp(scores[i] - maxScore)
-                        acc += w * fixture.v[key * fixture.kvStride + kvh * fixture.headDim + d]
+                        acc += weights[i] * fixture.v[key * fixture.kvStride + kvh * fixture.headDim + d]
                     }
                     out[(t * fixture.qHeads + qh) * fixture.headDim + d] = denom > 0 ? acc / denom : 0
                 }

@@ -82,6 +82,12 @@ public struct AppDiagnostics: Equatable, Sendable {
     public var droppedTurns: Int = 0
     /// Prompt tokens reused from retained state rather than prefilled.
     public var cachedPromptTokens: Int?
+    /// Multi-token prediction for this reply: tokens drafted and kept, and
+    /// whether Auto paused it because it did not pay. Nil when the reply
+    /// ran without speculation.
+    public var draftedTokens: Int?
+    public var acceptedDraftTokens: Int?
+    public var speculationPaused: Bool?
     /// Where the reused state came from: the conversation the runner already
     /// held, a retained snapshot, or none.
     public var conversationCacheSource: String?

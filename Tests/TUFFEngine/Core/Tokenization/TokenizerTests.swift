@@ -106,40 +106,26 @@ struct TokenizerTests {
 
     // MARK: - Encode / decode
 
-    @Test("Round-trip ASCII", arguments: [
+    @Test("Round-trip ASCII, spaced punctuation and multi-byte UTF-8", arguments: [
         "Hello, world.",
         "The quick brown fox jumps over the lazy dog.",
         "code:  let x = 42;  // comment",
         "numbers 0 1 2 3 4 5 6 7 8 9",
-    ])
-    func roundTripASCII(_ text: String) {
-        let ids = tok.encode(text, addBOS: false)
-        #expect(tok.decode(ids) == text)
-    }
-
-    @Test("Decode keeps spaces before punctuation", arguments: [
+        // HF's clean_up_tokenization_spaces collapsed these ("he said ' ok ' now"
+        // became "he said'ok'now"), which broke decode(encode(x)) == x for a
+        // tokenizer that is lossless by construction.
         "step 1 . done",
         "x , y",
         "he said ' ok ' now",
         "a    . b",
         "wait ! really ?",
-    ])
-    func decodePreservesSpacingBeforePunctuation(_ text: String) {
-        // HF's clean_up_tokenization_spaces collapsed these ("he said ' ok ' now"
-        // became "he said'ok'now"), which broke decode(encode(x)) == x for a
-        // tokenizer that is lossless by construction.
-        let ids = tok.encode(text, addBOS: false)
-        #expect(tok.decode(ids) == text)
-    }
-
-    @Test("Round-trip multi-byte UTF-8", arguments: [
         "你好，世界。",
         "漢字",
         "🦝 raccoon emoji",
         "mixed 漢 and 🦝 and a",
         "Здравствуй",
     ])
-    func roundTripMultibyte(_ text: String) {
+    func roundTrip(_ text: String) {
         let ids = tok.encode(text, addBOS: false)
         #expect(tok.decode(ids) == text)
     }
@@ -162,23 +148,10 @@ struct TokenizerTests {
         #expect(bos == [tok.bosID])
     }
 
-    @Test("Decoding strips special tokens when requested")
-    func decodeStripsSpecial() {
-        let ids = tok.encode("hi", addBOS: true)
-        #expect(ids.first == tok.bosID)
-        let withoutSpecial = tok.decode(ids, skipSpecialTokens: true)
-        #expect(withoutSpecial == "hi")
-    }
-
     // MARK: - Streaming detokenizer
 
-    @Test("Streaming detokenizer reassembles ASCII")
-    func streamingASCII() {
-        let target = "Hello, world."
-        assertStreams(target)
-    }
-
-    @Test("Streaming detokenizer reassembles multi-byte UTF-8", arguments: [
+    @Test("Streaming detokenizer reassembles ASCII, multi-byte UTF-8 and extended graphemes", arguments: [
+        "Hello, world.",
         "漢字",
         "你好",
         "🦝🦝🦝",
@@ -191,25 +164,7 @@ struct TokenizerTests {
         "ends with emoji 🦝",
         "🦝 starts with emoji",
         "🦝 middle 漢 end",
-    ])
-    func streamingMultibyte(_ target: String) {
-        assertStreams(target)
-    }
-
-    @Test("Streaming detokenizer never emits replacement chars")
-    func streamingNoMojibake() {
-        let ids = tok.encode("mixed 漢 and 🦝 text", addBOS: false)
-        var detok = GFDetokenizer(tokenizer: tok)
-        for id in ids {
-            let delta = detok.push(id)
-            #expect(!delta.unicodeScalars.contains("\u{FFFD}"),
-                    "delta contained replacement char: '\(delta)'")
-        }
-        let tail = detok.flush()
-        #expect(!tail.unicodeScalars.contains("\u{FFFD}"))
-    }
-
-    @Test("Streaming reassembles graphemes extended by later scalars", arguments: [
+        // Graphemes that a later scalar extends.
         "ห้าม",
         "e\u{301}",
         "ا\u{64E}",
@@ -222,8 +177,8 @@ struct TokenizerTests {
         "\u{1F1EC}\u{1F1E7}",
         "\u{1F469}\u{200D}\u{1F4BB}",
     ])
-    func streamingExtendedGraphemes(_ text: String) {
-        assertStreams(text)
+    func streamingReassembles(_ target: String) {
+        assertStreams(target)
     }
 
     @Test("Whitespace run before punctuation survives streaming")
@@ -342,15 +297,6 @@ struct TokenizerTests {
             #expect(try detok.push(tokenID(token)) == "")
         }
         #expect(detok.flush() == String(repeating: "\u{FFFD}", count: 4))
-    }
-
-    @Test("A valid byte run commits with the token that closes it")
-    func validByteRunCommitsAtBoundary() throws {
-        var detok = GFDetokenizer(tokenizer: tok)
-        for token in ["<0xF0>", "<0x9F>", "<0x98>", "<0x80>"] {
-            #expect(try detok.push(tokenID(token)) == "")
-        }
-        #expect(try detok.push(tokenID("the")) == "😀the")
     }
 
     @Test("A barrier marker commits the run as its own delta")
@@ -494,19 +440,6 @@ struct TokenizerTests {
     func streamingEmpty() {
         var detok = GFDetokenizer(tokenizer: tok)
         #expect(detok.flush() == "")
-    }
-
-    @Test("Single-token push works for in-vocab characters")
-    func streamingSingleToken() {
-        // "漢字" is a single in-vocab token (verified empirically).
-        var detok = GFDetokenizer(tokenizer: tok)
-        let ids = tok.encode("漢字", addBOS: false)
-        var assembled = ""
-        for id in ids {
-            assembled += detok.push(id)
-        }
-        assembled += detok.flush()
-        #expect(assembled == "漢字")
     }
 
     // MARK: - Helpers

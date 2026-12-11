@@ -19,9 +19,15 @@ import TUFFValidationSupport
         var packed: [UInt8] = []
         var scales: [UInt16] = []
         var biases: [UInt16] = []
-        for _ in 0..<m {
-            let row = Quantization.quantizeInt4Affine(
+        // Quantizing every row on the CPU was most of this test's time. A
+        // pool of distinct rows repeated with a prime period keeps
+        // neighbouring rows and power-of-two row blocks different.
+        let pool = (0..<min(m, 61)).map { _ in
+            Quantization.quantizeInt4Affine(
                 (0..<n).map { _ in rng.uniform(-0.5, 0.5) }, groupSize: groupSize)
+        }
+        for index in 0..<m {
+            let row = pool[index % pool.count]
             packed += row.packed
             scales += row.scales
             biases += row.biases

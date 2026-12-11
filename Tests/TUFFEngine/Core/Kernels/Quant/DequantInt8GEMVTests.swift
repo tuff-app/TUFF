@@ -81,9 +81,11 @@ import TUFFValidationSupport
         #expect(rel < Tolerance.fp16Reduction, "lm_head sub-shape rel=\(rel)")
     }
 
-    @Test(arguments: [128, 256, 1024] as [Int],
-                     OffByMultiples.multiplesOfGroup.filter { $0 <= 512 })
-    func gemv_sweep(m: Int, n: Int) throws {
+    /// Narrow widths from one group to eight. The two tests above cover the
+    /// production width and the larger row count.
+    @Test(arguments: [(128, 64), (256, 128), (128, 320), (256, 512)] as [(Int, Int)])
+    func gemv_sweep(shape: (Int, Int)) throws {
+        let (m, n) = shape
         let rel = try Self.runAndCompare(m: m, n: n, seed: UInt64(m * 1000 + n))
         #expect(rel < Tolerance.fp16Reduction, "M=\(m) N=\(n) rel=\(rel)")
     }

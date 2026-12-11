@@ -165,7 +165,13 @@ typealias MacModelSettings = AppModelSettingsProfile
 struct MacAppSettings: Codable, Equatable, Sendable {
     static let fileName = "mac-app-settings.json"
     static let currentVersion = 7
-    static let defaultProfileKey = TUFFModelCatalog.default.id.rawValue
+    static let minimumMigratableVersion = 7
+    /// Where a settings file too old to migrate is kept.
+    static let preMigrationBackupName = "mac-app-settings.before-9.0.json"
+    /// Settings written before per-model profiles existed belonged to Gemma 4
+    /// 26B-A4B, the default model at the time. The key stays on that model so
+    /// those files keep loading into the profile they described.
+    static let defaultProfileKey = TUFFModelID.gemma4_26B_A4B.rawValue
 
     var version: Int = currentVersion
     var modelProfiles: [String: AppModelSettingsProfile]
@@ -176,6 +182,10 @@ struct MacAppSettings: Codable, Equatable, Sendable {
     /// Reveal a streaming answer at a steady pace instead of in the batches
     /// the engine sends. Display only; the answer and its timing are unchanged.
     var smoothStreaming: Bool = true
+    /// Lets supported models speculate on greedy replies: multi-token
+    /// prediction or prompt lookup. Same output either way; off runs
+    /// plain decode. Also read by the local server at request time.
+    var fasterReplies: Bool = true
     var appearanceMode: AppAppearanceMode = .system
     /// The desktop shows through behind the chat, blurred.
     var translucentWindow: Bool = true
@@ -206,49 +216,6 @@ struct MacAppSettings: Codable, Equatable, Sendable {
     var codingFolderID: String? = nil
     var searchProvider: AppSearchProviderKind = .duckDuckGo
 
-    // Source compatibility for the v1 app and focused tests. These map only to
-    // Gemma's stable profile; app code uses `profile(for:)` explicitly.
-    var contextTokens: Int {
-        get { profile(for: Self.defaultProfileKey).contextTokens }
-        set { updateDefaultProfile { $0.contextTokens = newValue } }
-    }
-    var expertCacheSlots: Int {
-        get { profile(for: Self.defaultProfileKey).expertCacheSlots }
-        set { updateDefaultProfile { $0.expertCacheSlots = newValue } }
-    }
-    var temperature: Double {
-        get { profile(for: Self.defaultProfileKey).temperature }
-        set { updateDefaultProfile { $0.temperature = newValue } }
-    }
-    var topKEnabled: Bool {
-        get { profile(for: Self.defaultProfileKey).topKEnabled }
-        set { updateDefaultProfile { $0.topKEnabled = newValue } }
-    }
-    var topK: Int {
-        get { profile(for: Self.defaultProfileKey).topK }
-        set { updateDefaultProfile { $0.topK = newValue } }
-    }
-    var topPEnabled: Bool {
-        get { profile(for: Self.defaultProfileKey).topPEnabled }
-        set { updateDefaultProfile { $0.topPEnabled = newValue } }
-    }
-    var topP: Double {
-        get { profile(for: Self.defaultProfileKey).topP }
-        set { updateDefaultProfile { $0.topP = newValue } }
-    }
-    var prefillEnabled: Bool {
-        get { profile(for: Self.defaultProfileKey).prefillEnabled }
-        set { updateDefaultProfile { $0.prefillEnabled = newValue } }
-    }
-    var visionResidencyPolicy: VisionResidencyPolicy {
-        get { profile(for: Self.defaultProfileKey).visionResidencyPolicy }
-        set { updateDefaultProfile { $0.visionResidencyPolicy = newValue } }
-    }
-    var rdadvisePolicy: AppRDAdvicePolicy {
-        get { profile(for: Self.defaultProfileKey).rdadvisePolicy }
-        set { updateDefaultProfile { $0.rdadvisePolicy = newValue } }
-    }
-
     static func normalizedWindowTransparency(_ value: Double) -> Double {
         guard value.isFinite else { return 0.7 }
         return (min(1, max(0, value)) * 10).rounded() / 10
@@ -262,6 +229,7 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         case sentPromptBehavior
         case loadModelOnLaunch
         case smoothStreaming
+        case fasterReplies
         case appearanceMode
         case translucentWindow
         case windowTransparency
@@ -276,26 +244,6 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         case fileSearchEnabled
         case codingWriteEnabled, codingReviewEnabled, codingCommandEnabled, codingNetworkEnabled, codingFolderID
         case searchProvider
-    }
-
-    private enum LegacyCodingKeys: String, CodingKey {
-        case version
-        case contextTokens
-        case expertCacheSlots
-        case temperature
-        case topKEnabled
-        case topK
-        case topPEnabled
-        case topP
-        case prefillEnabled
-        case newlineShortcut
-        case showPromptExamples
-        case sentPromptBehavior
-        case visionResidencyPolicy
-        case rdadvisePolicy
-        case loadModelOnLaunch
-        case accentColorMode
-        case customAccentColorHex
     }
 
     init(version: Int = currentVersion,
@@ -345,84 +293,56 @@ struct MacAppSettings: Codable, Equatable, Sendable {
     }
 
     init(from decoder: Decoder) throws {
-        let stamp = try decoder.container(keyedBy: LegacyCodingKeys.self)
-        version = try stamp.decode(Int.self, forKey: .version)
-        if version >= 3 {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            modelProfiles = try container.decode(
-                [String: AppModelSettingsProfile].self, forKey: .modelProfiles)
-            newlineShortcut = try container.decodeIfPresent(
-                AppNewlineShortcut.self, forKey: .newlineShortcut) ?? .shiftReturn
-            showPromptExamples = try container.decodeIfPresent(
-                Bool.self, forKey: .showPromptExamples) ?? false
-            sentPromptBehavior = try container.decodeIfPresent(
-                AppSentPromptBehavior.self, forKey: .sentPromptBehavior) ?? .clear
-            loadModelOnLaunch = try container.decodeIfPresent(
-                Bool.self, forKey: .loadModelOnLaunch) ?? false
-            smoothStreaming = try container.decodeIfPresent(
-                Bool.self, forKey: .smoothStreaming) ?? true
-            appearanceMode = try container.decodeIfPresent(
-                AppAppearanceMode.self, forKey: .appearanceMode) ?? .system
-            translucentWindow = try container.decodeIfPresent(
-                Bool.self, forKey: .translucentWindow) ?? true
-            windowTransparency = Self.normalizedWindowTransparency(
-                try container.decodeIfPresent(Double.self, forKey: .windowTransparency)
-                    ?? (translucentWindow ? 0.7 : 0))
-            translucentWindow = windowTransparency > 0
-            accentColorMode = try container.decodeIfPresent(
-                AppAccentColorMode.self, forKey: .accentColorMode) ?? .appDefault
-            customAccentColorHex = try container.decodeIfPresent(
-                String.self, forKey: .customAccentColorHex)
-                ?? AppHexColor.defaultPurple.hexString
-            bypassModelRestrictions = try container.decodeIfPresent(
-                Bool.self, forKey: .bypassModelRestrictions) ?? false
-            zoomLevel = try container.decodeIfPresent(
-                AppZoomLevel.self, forKey: .zoomLevel) ?? .default
-            pauseWebSearchWhenOffline = try container.decodeIfPresent(
-                Bool.self, forKey: .pauseWebSearchWhenOffline) ?? false
-            runWebInSandbox = try container.decodeIfPresent(
-                Bool.self, forKey: .runWebInSandbox) ?? false
-            runFilesInSandbox = try container.decodeIfPresent(
-                Bool.self, forKey: .runFilesInSandbox) ?? false
-            webSearchEnabled = try container.decodeIfPresent(
-                Bool.self, forKey: .webSearchEnabled) ?? false
-            fileSearchEnabled = try container.decodeIfPresent(
-                Bool.self, forKey: .fileSearchEnabled) ?? false
-            codingWriteEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingWriteEnabled) ?? false
-            codingReviewEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingReviewEnabled) ?? false
-            codingCommandEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingCommandEnabled) ?? false
-            codingNetworkEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingNetworkEnabled) ?? false
-            codingFolderID = try container.decodeIfPresent(String.self, forKey: .codingFolderID)
-            searchProvider = (try? container.decodeIfPresent(
-                AppSearchProviderKind.self, forKey: .searchProvider)) ?? .duckDuckGo
-            return
-        }
-
-        modelProfiles = [Self.defaultProfileKey: AppModelSettingsProfile(
-            contextTokens: try stamp.decode(Int.self, forKey: .contextTokens),
-            expertCacheSlots: try stamp.decode(Int.self, forKey: .expertCacheSlots),
-            temperature: try stamp.decode(Double.self, forKey: .temperature),
-            topKEnabled: try stamp.decode(Bool.self, forKey: .topKEnabled),
-            topK: try stamp.decode(Int.self, forKey: .topK),
-            topPEnabled: try stamp.decode(Bool.self, forKey: .topPEnabled),
-            topP: try stamp.decode(Double.self, forKey: .topP),
-            prefillEnabled: try stamp.decode(Bool.self, forKey: .prefillEnabled),
-            visionResidencyPolicy: try stamp.decodeIfPresent(
-                VisionResidencyPolicy.self, forKey: .visionResidencyPolicy) ?? .onDemand,
-            rdadvisePolicy: try stamp.decodeIfPresent(
-                AppRDAdvicePolicy.self, forKey: .rdadvisePolicy) ?? .off)]
-        newlineShortcut = try stamp.decodeIfPresent(
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(Int.self, forKey: .version)
+        modelProfiles = try container.decode(
+            [String: AppModelSettingsProfile].self, forKey: .modelProfiles)
+        newlineShortcut = try container.decodeIfPresent(
             AppNewlineShortcut.self, forKey: .newlineShortcut) ?? .shiftReturn
-        showPromptExamples = try stamp.decodeIfPresent(
+        showPromptExamples = try container.decodeIfPresent(
             Bool.self, forKey: .showPromptExamples) ?? false
-        sentPromptBehavior = try stamp.decodeIfPresent(
+        sentPromptBehavior = try container.decodeIfPresent(
             AppSentPromptBehavior.self, forKey: .sentPromptBehavior) ?? .clear
-        loadModelOnLaunch = try stamp.decodeIfPresent(
+        loadModelOnLaunch = try container.decodeIfPresent(
             Bool.self, forKey: .loadModelOnLaunch) ?? false
-        accentColorMode = try stamp.decodeIfPresent(
+        smoothStreaming = try container.decodeIfPresent(
+            Bool.self, forKey: .smoothStreaming) ?? true
+        fasterReplies = try container.decodeIfPresent(
+            Bool.self, forKey: .fasterReplies) ?? true
+        appearanceMode = try container.decodeIfPresent(
+            AppAppearanceMode.self, forKey: .appearanceMode) ?? .system
+        translucentWindow = try container.decodeIfPresent(
+            Bool.self, forKey: .translucentWindow) ?? true
+        windowTransparency = Self.normalizedWindowTransparency(
+            try container.decodeIfPresent(Double.self, forKey: .windowTransparency)
+                ?? (translucentWindow ? 0.7 : 0))
+        translucentWindow = windowTransparency > 0
+        accentColorMode = try container.decodeIfPresent(
             AppAccentColorMode.self, forKey: .accentColorMode) ?? .appDefault
-        customAccentColorHex = try stamp.decodeIfPresent(
-            String.self, forKey: .customAccentColorHex) ?? AppHexColor.defaultPurple.hexString
+        customAccentColorHex = try container.decodeIfPresent(
+            String.self, forKey: .customAccentColorHex)
+            ?? AppHexColor.defaultPurple.hexString
+        bypassModelRestrictions = try container.decodeIfPresent(
+            Bool.self, forKey: .bypassModelRestrictions) ?? false
+        zoomLevel = try container.decodeIfPresent(
+            AppZoomLevel.self, forKey: .zoomLevel) ?? .default
+        pauseWebSearchWhenOffline = try container.decodeIfPresent(
+            Bool.self, forKey: .pauseWebSearchWhenOffline) ?? false
+        runWebInSandbox = try container.decodeIfPresent(
+            Bool.self, forKey: .runWebInSandbox) ?? false
+        runFilesInSandbox = try container.decodeIfPresent(
+            Bool.self, forKey: .runFilesInSandbox) ?? false
+        webSearchEnabled = try container.decodeIfPresent(
+            Bool.self, forKey: .webSearchEnabled) ?? false
+        fileSearchEnabled = try container.decodeIfPresent(
+            Bool.self, forKey: .fileSearchEnabled) ?? false
+        codingWriteEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingWriteEnabled) ?? false
+        codingReviewEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingReviewEnabled) ?? false
+        codingCommandEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingCommandEnabled) ?? false
+        codingNetworkEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingNetworkEnabled) ?? false
+        codingFolderID = try container.decodeIfPresent(String.self, forKey: .codingFolderID)
+        searchProvider = (try? container.decodeIfPresent(
+            AppSearchProviderKind.self, forKey: .searchProvider)) ?? .duckDuckGo
     }
 
     func profile(for key: String) -> AppModelSettingsProfile {
@@ -439,14 +359,6 @@ struct MacAppSettings: Codable, Equatable, Sendable {
             && modelProfiles.keys.allSatisfy { !$0.isEmpty }
             && modelProfiles.values.allSatisfy { $0.isValid() }
             && AppHexColor(hexString: customAccentColorHex) != nil
-    }
-
-    private mutating func updateDefaultProfile(
-        _ update: (inout AppModelSettingsProfile) -> Void
-    ) {
-        var value = profile(for: Self.defaultProfileKey)
-        update(&value)
-        modelProfiles[Self.defaultProfileKey] = value
     }
 }
 
@@ -479,6 +391,21 @@ enum MacAppSettingsFileStore {
             .appendingPathComponent(MacAppSettings.fileName, isDirectory: false)
     }
 
+    /// Moves a settings file too old to migrate to the backup name. An
+    /// earlier backup is replaced only if it is a file or a link, never a
+    /// folder. Returns whether the file was moved.
+    private static func keepTooOldFile(_ fileURL: URL, fileManager: FileManager) -> Bool {
+        let backup = fileURL.deletingLastPathComponent()
+            .appendingPathComponent(MacAppSettings.preMigrationBackupName, isDirectory: false)
+        var info = stat()
+        if lstat(backup.path, &info) == 0 {
+            let type = info.st_mode & S_IFMT
+            guard type == S_IFREG || type == S_IFLNK,
+                  (try? fileManager.removeItem(at: backup)) != nil else { return false }
+        }
+        return (try? fileManager.moveItem(at: fileURL, to: backup)) != nil
+    }
+
     static func loadOrCreate(forModelDirectory modelDirectory: URL,
                              profileKey: String = MacAppSettings.defaultProfileKey,
                              fileManager: FileManager = .default) -> MacAppSettings {
@@ -502,41 +429,21 @@ enum MacAppSettingsFileStore {
                         profileKey: .defaults(for: profileKey)
                     ])
                 }
+                // Files older than version 7 predate 9.0.0 and are no longer
+                // migrated. They are kept beside the new file, so nothing the
+                // user wrote (such as a system prompt) is lost.
+                // If the file cannot be kept, it is left in place and this
+                // launch runs on defaults, as for a newer version.
+                guard stamp.version >= MacAppSettings.minimumMigratableVersion else {
+                    guard keepTooOldFile(fileURL, fileManager: fileManager) else {
+                        return MacAppSettings(modelProfiles: [
+                            profileKey: .defaults(for: profileKey)
+                        ])
+                    }
+                    throw InvalidSettings()
+                }
                 var settings = try JSONDecoder().decode(MacAppSettings.self, from: data)
-                let needsLegacyProfileMigration = settings.version < 3
                 let needsMigration = settings.version < MacAppSettings.currentVersion
-                if needsLegacyProfileMigration {
-                    // v1/v2 had one global runtime profile. Move it to the model
-                    // active during the first v3 launch, preserving every
-                    // deliberate value and leaving other models on defaults.
-                    let legacy = settings.profile(for: MacAppSettings.defaultProfileKey)
-                    settings.modelProfiles = [profileKey: legacy]
-                }
-                if settings.version < 4 {
-                    for key in Array(settings.modelProfiles.keys) {
-                        guard var profile = settings.modelProfiles[key],
-                              profile.prefillEnabled,
-                              profile.expertCacheSlots
-                                < RuntimeConfiguration
-                                    .minimumExpertCacheSlotsForChunkedPrefill else {
-                            continue
-                        }
-                        profile.prefillEnabled = false
-                        settings.modelProfiles[key] = profile
-                    }
-                }
-                if settings.version < 5 {
-                    for key in Array(settings.modelProfiles.keys) {
-                        guard var profile = settings.modelProfiles[key],
-                              profile.systemPrompt.isEmpty,
-                              let id = TUFFModelID(rawValue: key),
-                              let descriptor = TUFFModelCatalog.model(id: id) else {
-                            continue
-                        }
-                        profile.systemPrompt = descriptor.defaultSystemPrompt
-                        settings.modelProfiles[key] = profile
-                    }
-                }
                 if needsMigration {
                     settings.version = MacAppSettings.currentVersion
                 }
@@ -580,4 +487,19 @@ enum MacAppSettingsFileStore {
 
     private struct InvalidSettings: Error {}
     struct NewerSettingsOnDisk: Error { let version: Int }
+}
+
+/// The app's "Faster replies" switch, for processes that do not own the
+/// settings: the local server reads it at request time, since it serves on the
+/// app's behalf. A missing or unreadable file means on, the default.
+public enum AppFasterRepliesSetting {
+    private struct Stamp: Decodable { var fasterReplies: Bool? }
+
+    public static func isEnabled(modelsDirectory: URL) -> Bool {
+        let url = modelsDirectory.standardizedFileURL
+            .appendingPathComponent(MacAppSettings.fileName, isDirectory: false)
+        guard let data = try? Data(contentsOf: url),
+              let stamp = try? JSONDecoder().decode(Stamp.self, from: data) else { return true }
+        return stamp.fasterReplies ?? true
+    }
 }

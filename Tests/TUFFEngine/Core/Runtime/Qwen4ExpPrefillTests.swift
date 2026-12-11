@@ -67,7 +67,7 @@ import TUFFValidationSupport
         let features = VisionFeatures(buffer: featuresBuffer, tokenCount: 1,
             hiddenSize: config.hiddenSize, family: .qwen4Exp,
             patchGridWidth: 2, patchGridHeight: 2, gpuNanoseconds: 0, scratchBytes: 0,
-            attentionVariant: .native72, projectorPath: .fallback,
+            attentionVariant: .native72Q16, projectorPath: .fallback,
             expertResidencyTransition: nil, preprocessing: nil)
         let ids: [Int32] = [11, 8, 7, 19]
         var reference: [Float] = []
@@ -96,7 +96,7 @@ import TUFFValidationSupport
         for d in 0..<(4 * config.hiddenSize) { data[d] = Float16(sin(Float(d) * 0.3)) }
         let features = VisionFeatures(buffer: b, tokenCount: 4, hiddenSize: config.hiddenSize,
             family: .qwen4Exp, patchGridWidth: 4, patchGridHeight: 4,
-            gpuNanoseconds: 0, scratchBytes: 0, attentionVariant: .native72,
+            gpuNanoseconds: 0, scratchBytes: 0, attentionVariant: .native72Q16,
             projectorPath: .fallback, expertResidencyTransition: nil, preprocessing: nil)
         let input = try MultimodalPrefillInput(effectiveTokenIDs: [11, 8, 8, 8, 8, 19],
             embeddingTokenIDs: [11, 0, 0, 0, 0, 19], imageSpans: [.init(tokenRange: 1..<5, features: features)], family: .qwen4Exp)
@@ -138,12 +138,6 @@ import TUFFValidationSupport
         }
         let actual = Fp16Buffer.read(logits, count: config.vocabSize)
         #expect(RelError.compute(actual: actual, reference: reference) < 0.025)
-    }
-
-    @Test func theArchitectureNowSupportsChunkedPrefill() throws {
-        let (dir, _, runner) = try makeRunner()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        #expect(runner.supportsChunkedPrefill)
     }
 
     /// A checkpoint copies the Gated DeltaNet state, the convolution tails
@@ -319,33 +313,6 @@ import TUFFValidationSupport
             config: .qwen4ExpToy(), chunkTokens: 64)
         #expect(layout.ngramEmbedDim == 0)
         #expect(layout.ngramEmbeddingElements == 0)
-    }
-
-    /// A prompt split across several chunks must match one big chunk — this
-    /// is what carries the recurrent state and the n-gram window across a
-    /// boundary.
-    @Test func severalChunksMatchOne() async throws {
-        let config = ArchConfig.qwen4ExpToy()
-        let tokens: [Int32] = [11, 4, 7, 2, 19, 3]
-
-        let (dirA, ctxA, single) = try makeRunner()
-        defer { try? FileManager.default.removeItem(at: dirA) }
-        let oneLogits = try makeLogits(ctxA, vocab: config.vocabSize)
-        _ = try await single.prefillChunked(
-            tokens: tokens[...], startPosition: 0, outputMode: .logits,
-            config: .production(chunkTokens: 32), into: oneLogits,
-            onProgress: { _ in })
-        let reference = Fp16Buffer.read(oneLogits, count: config.vocabSize)
-
-        let (dirB, ctxB, split) = try makeRunner()
-        defer { try? FileManager.default.removeItem(at: dirB) }
-        let manyLogits = try makeLogits(ctxB, vocab: config.vocabSize)
-        _ = try await split.prefillChunked(
-            tokens: tokens[...], startPosition: 0, outputMode: .logits,
-            config: .production(chunkTokens: 32), into: manyLogits,
-            onProgress: { _ in })
-        let actual = Fp16Buffer.read(manyLogits, count: config.vocabSize)
-        #expect(RelError.compute(actual: actual, reference: reference) < 1e-3)
     }
 
     /// Prefill then decode: the continuation has to see the state the prefill

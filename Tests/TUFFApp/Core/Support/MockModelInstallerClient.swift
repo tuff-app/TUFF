@@ -40,7 +40,7 @@ final class MockModelInstallerClient: AppModelInstallerClient, Sendable {
          requirement: AppModelInstallRequirement = AppModelInstallRequirement(
             requiredBytes: 1,
             availableBytes: UInt64.max),
-         descriptor: AppModelInstallDescriptor = .default,
+         descriptor: AppModelInstallDescriptor = .gemma4_26B_A4B,
          holdOpen: Bool = false,
          delayCancellationAcknowledgement: Bool = false) {
         self.events = events

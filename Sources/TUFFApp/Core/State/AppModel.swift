@@ -254,6 +254,17 @@ public final class AppModel {
             persistSettings()
         }
     }
+    /// Speculation (prompt lookup, and multi-token prediction once a model has
+    /// its add-on).
+    /// Off sends every request as plain decode.
+    public var fasterReplies: Bool {
+        get { settingsStore.fasterReplies }
+        set {
+            guard settingsStore.fasterReplies != newValue else { return }
+            settingsStore.fasterReplies = newValue
+            persistSettings()
+        }
+    }
     public var showPromptExamples: Bool {
         get { settingsStore.showPromptExamples }
         set {
@@ -287,13 +298,6 @@ public final class AppModel {
             guard settingsStore.windowTransparency != value else { return }
             settingsStore.windowTransparency = value
             persistSettings()
-        }
-    }
-    public var translucentWindow: Bool {
-        get { windowTransparency > 0 }
-        set {
-            if !newValue { windowTransparency = 0 }
-            else if windowTransparency == 0 { windowTransparency = 0.7 }
         }
     }
     public var appearanceMode: AppAppearanceMode {
@@ -486,6 +490,12 @@ public final class AppModel {
     private var handlingAnswerConversationID: UUID?
     private var loadTask: Task<Void, Never>?
     private var visionInstallTask: Task<Void, Never>?
+    private let mtpInstaller: (any AppMTPHeadInstallerClient)?
+    /// The multi-token prediction head being installed, and for which model.
+    public private(set) var mtpInstallState: AppModelInstallState = .idle
+    public private(set) var mtpInstallTargetModelID: String?
+    private var mtpInstallTask: Task<Void, Never>?
+    private var mtpInstallGeneration: UInt64 = 0
     private var unloadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
     /// The highest load-phase sequence already applied. Each `onState` callback
@@ -543,7 +553,8 @@ public final class AppModel {
                 toolStore: AppToolStore? = nil,
                 providerStore: AppRemoteProviderStore? = nil,
                 networkStatus: AppNetworkStatus? = nil,
-                deletionCleanup: AppModelDeletionCleanup? = nil) {
+                deletionCleanup: AppModelDeletionCleanup? = nil,
+                mtpInstaller: (any AppMTPHeadInstallerClient)? = nil) {
         let directory = (modelDirectory ?? AppModelLocation.defaultURL()).standardizedFileURL
         let installETAClock = SuspendingClock()
         let settingsProfileKey = installer.descriptor.settingsProfileKey
@@ -584,6 +595,9 @@ public final class AppModel {
         self.deviceCapabilities = deviceCapabilities
         self.client = client
         self.visionInstaller = visionInstaller
+        // Tests that build an AppModel never reach the network unless they
+        // pass an installer of their own.
+        self.mtpInstaller = mtpInstaller ?? (settingsPersistenceEnabled ? RepackMTPHeadInstallerClient() : nil)
         self.deletionCleanup = deletionCleanup ?? (settingsPersistenceEnabled ? .standard : .none)
         self.memorySampler = memorySampler
         self.attachmentStore = attachmentStore
@@ -628,6 +642,7 @@ public final class AppModel {
         self.settingsStore.sentPromptBehavior = settings.sentPromptBehavior
         self.settingsStore.loadModelOnLaunch = settings.loadModelOnLaunch
         self.settingsStore.smoothStreaming = settings.smoothStreaming
+        self.settingsStore.fasterReplies = settings.fasterReplies
         self.settingsStore.appearanceMode = settings.appearanceMode
         self.settingsStore.windowTransparency = settings.windowTransparency
         self.settingsStore.accentColorMode = settings.accentColorMode
@@ -715,11 +730,8 @@ public final class AppModel {
         }
         applySelectedConversationModelBinding()
         // Staged images of runs that were killed before they could clean up;
-        // nothing else ever removes them. The v2 root is swept too, or the
-        // rename would strand every copy an older build staged.
+        // nothing else ever removes them.
         AppImageAttachmentStore.sweepAbandoned()
-        AppImageAttachmentStore.sweepAbandoned(
-            in: AppImageAttachmentStore.legacyRoot)
         refreshVisionInstallReadiness()
         #if os(macOS)
         if client is any AppSessionInferenceClient {
@@ -800,13 +812,6 @@ public final class AppModel {
 
     // MARK: - Remote models
 
-    /// Every model offered by the providers the user added, in their order.
-    public var remoteModelChoices: [(provider: RemoteProvider, model: RemoteModelID)] {
-        providerStore.providers.flatMap { provider in
-            provider.models.map { (provider, provider.modelID($0)) }
-        }
-    }
-
     /// Chat with a model at a provider. The chat carries on as it is: its
     /// history, images and tool rounds go to the provider with the next
     /// message.
@@ -879,10 +884,6 @@ public final class AppModel {
         selectedModelID = coordinator.id
         applySelectedModelDirectory(coordinator.directoryURL)
     }
-
-    /// Whether any model in the catalog is downloading right now — the
-    /// selected one or not.
-    public var isInstallingAnyModel: Bool { installs.contains { $0.isInstalling } }
 
     public func canSelectModel(_ coordinator: ModelInstallCoordinator) -> Bool {
         // With a shared serving pool, other chats keep generating on their own
@@ -1225,25 +1226,11 @@ public final class AppModel {
 
     public var installReadiness: AppModelInstallReadiness { selectedInstall.readiness }
 
-    public var installationStatus: AppModelInstallationStatus {
-        selectedInstall.installationStatus
-    }
-
-    public var installETAPresentation: DownloadETAPresentation {
-        selectedInstall.etaPresentation
-    }
-
-    public var installETAText: String? { selectedInstall.etaText }
-
     public var isModelInstalled: Bool { selectedInstall.isInstalled }
 
     public var requiresModelInstallation: Bool { usesLocalRuntime && !isModelInstalled }
 
     public var installDescriptor: AppModelInstallDescriptor { selectedDescriptor }
-
-    public var installRequirement: AppModelInstallRequirement? {
-        installReadiness.requirement
-    }
 
     public var isInstallingModel: Bool { installState.isInstalling }
 
@@ -1393,13 +1380,6 @@ public final class AppModel {
         visionInstallTargetModelID == coordinator.id
     }
 
-    /// Selected-model surfaces must not relabel another catalog row's active
-    /// transfer as though it belonged to the model currently in use.
-    public var selectedModelOwnsVisionInstallState: Bool {
-        visionInstallTargetModelID == nil
-            || visionInstallTargetModelID == selectedModelID
-    }
-
     public func visionDownloadButtonLabel(
         for coordinator: ModelInstallCoordinator
     ) -> String {
@@ -1517,69 +1497,6 @@ public final class AppModel {
         }
     }
 
-    public var installDownloadedBytes: UInt64? {
-        guard case .copyingPayload(let reused, let downloaded, let total) = installState else {
-            return nil
-        }
-        return min(reused.addingReportingOverflow(downloaded).partialValue, total)
-    }
-
-    public var installTotalBytes: UInt64? {
-        guard case .copyingPayload(_, _, let total) = installState else {
-            return nil
-        }
-        return total
-    }
-
-    public var installReusedBytes: UInt64? {
-        guard case .copyingPayload(let reused, _, _) = installState else {
-            return nil
-        }
-        return reused
-    }
-
-    public var installDownloadedThisRunBytes: UInt64? {
-        guard case .copyingPayload(_, let downloaded, _) = installState else {
-            return nil
-        }
-        return downloaded
-    }
-
-    public var installProgressFraction: Double? {
-        guard case .copyingPayload(let reused, let downloaded, let total) = installState,
-              total > 0 else {
-            return nil
-        }
-        let addition = reused.addingReportingOverflow(downloaded)
-        let done = addition.overflow ? UInt64.max : addition.partialValue
-        return min(max(Double(done) / Double(total), 0), 1)
-    }
-
-    public var installPhaseLabel: String {
-        switch installState {
-        case .idle: return "Model required"
-        case .checking: return "Checking installation"
-        case .downloadingMetadata: return "Downloading metadata"
-        case .planning: return "Planning installation"
-        case .reservingOutput: return "Reserving storage"
-        case .copyingPayload: return "Downloading model"
-        case .hashingOutput(let file): return "Verifying \(file)"
-        case .finalizing: return "Finalizing installation"
-        case .activating:
-            guard let fraction = visionActivationProgress else {
-                return "Activating image support"
-            }
-            return "Verifying image support \(Int(fraction * 100))%"
-        case .cancelling: return "Cancelling"
-        case .discarding: return "Discarding download"
-        case .cancelled: return "Download paused"
-        case .readyToActivate: return "Ready to activate"
-        case .recoverable: return "Saved download needs attention"
-        case .installed: return "Model installed"
-        case .failed: return "Installation failed"
-        }
-    }
-
     public var canRun: Bool {
         if isAppleSelected {
             return selectedAppleAvailability.canGenerate && !isRunning && !loadState.isLoading && !isAddingImages
@@ -1654,9 +1571,6 @@ public final class AppModel {
             || !outputThinkingText.isEmpty
     }
 
-    /// Completed turns the next prompt will carry as context.
-    public var conversationTurnCount: Int { conversation.count }
-
     public var outputResponsePlainText: String {
         // A continued run generates only the remainder, so the part that was
         // already written is carried here. Without it the finished turn would
@@ -1667,10 +1581,6 @@ public final class AppModel {
             ? generationTranscriptMailbox?.completeText : nil
         return conversationStore.outputAssistantPrefix + (liveTranscript ?? outputText)
     }
-
-    /// The already-written part of the answer this run is carrying on. Empty
-    /// for every ordinary run.
-    private var activeAssistantPrefix: String { conversationStore.outputAssistantPrefix }
 
     public var outputConversationPlainText: String {
         let response = outputResponsePlainText
@@ -2012,6 +1922,8 @@ public final class AppModel {
     public func prepareEnginesAtLaunch() {
         guard settingsPersistenceEnabled else { return }
         let directories = installs.filter(\.isInstalled).map(\.directoryURL)
+        let modelFolders = Set(installs.map { $0.directoryURL.deletingLastPathComponent().standardizedFileURL })
+        let modelDirectories = Set(installs.map(\.directoryURL))
         Task.detached(priority: .utility) {
             var prepared: Set<String> = []
             for directory in directories {
@@ -2026,6 +1938,9 @@ public final class AppModel {
             // After the current engines are in place: versions that an update
             // replaced, that no model is bound to and nothing is running.
             await (try? InferenceEngineEnvironment.controller())?.removeSupersededPackages()
+            // Image packs and heads whose model is gone.
+            AppOrphanedAddOns.remove(in: modelFolders, protecting: modelDirectories,
+                                     unchangedSince: Date().addingTimeInterval(-86_400))
         }
     }
 
@@ -2042,10 +1957,6 @@ public final class AppModel {
         return !isAppleSelected && selectedDescriptor.supportsImageInput
             && isVisionRuntimeSupported && isVisionPackInstalled
     }
-
-    /// Image support is part of this build. Hardware support and companion-pack
-    /// availability are separate so the inspector can explain either absence.
-    public var visionRuntimeEnabled: Bool { usesLocalRuntime && selectedDescriptor.supportsImageInput }
 
     /// Room left for the prompt when working out how many images fit. The
     /// runtime still rejects a combination that does not fit, so this only has
@@ -2167,10 +2078,6 @@ public final class AppModel {
         "At most \(capacity) image\(capacity == 1 ? "" : "s") fit in the "
             + "\(context / 1_024)K context this session is running with. Raise "
             + "Context in Memory and reload the model to send more."
-    }
-
-    public func reportImageAttachmentError(_ error: Error) {
-        imageAttachmentError = String(describing: error)
     }
 
     public func reportImageAttachmentError(_ message: String) {
@@ -2400,17 +2307,6 @@ public final class AppModel {
         selectedInstall.cancel()
     }
 
-    public var hasPartialModelDownload: Bool { selectedInstall.hasPartialDownload }
-
-    public var canDiscardModelDownload: Bool {
-        selectedInstall.canDiscard && !isRunning
-    }
-
-    public func discardModelDownload() {
-        guard !isRunning else { return }
-        selectedInstall.discard()
-    }
-
     /// Re-probe every catalog model, so a download that finished in another
     /// model's coordinator and a model installed outside the app both show up.
 
@@ -2430,10 +2326,6 @@ public final class AppModel {
             || FileManager.default.fileExists(atPath: paths.checkpointFile)
     }
 
-    public var canDiscardVisionPackDownload: Bool {
-        canDiscardVisionPackDownload(for: selectedInstall)
-    }
-
     public var canRemoveVisionPack: Bool {
         canRemoveVisionPack(for: selectedInstall)
     }
@@ -2450,10 +2342,6 @@ public final class AppModel {
     ) -> Bool {
         hasVisionPackDirectory(for: coordinator)
             && canMutateVisionPack(for: coordinator)
-    }
-
-    public var hasVisionPackDirectory: Bool {
-        hasVisionPackDirectory(for: selectedInstall)
     }
 
     public func hasVisionPackDirectory(
@@ -2567,10 +2455,6 @@ public final class AppModel {
         refreshVisionInstallReadiness()
     }
 
-    public func discardVisionPackDownload() {
-        discardVisionPackDownload(for: selectedInstall)
-    }
-
     public func discardVisionPackDownload(
         for coordinator: ModelInstallCoordinator
     ) {
@@ -2635,6 +2519,8 @@ public final class AppModel {
                     + "Delete it when its requests have finished.")
                 return
             }
+            // A head still downloading for this model holds its folder.
+            await self?.stopMTPHeadInstall(for: coordinator)
             do {
                 if self?.hasVisionPackDirectory(for: coordinator) == true {
                     try await visionInstaller.removeInstalled(
@@ -2988,6 +2874,7 @@ public final class AppModel {
             settingsStore.sentPromptBehavior = settings.sentPromptBehavior
             settingsStore.loadModelOnLaunch = settings.loadModelOnLaunch
             settingsStore.smoothStreaming = settings.smoothStreaming
+            settingsStore.fasterReplies = settings.fasterReplies
             settingsStore.appearanceMode = settings.appearanceMode
             settingsStore.windowTransparency = settings.windowTransparency
             settingsStore.accentColorMode = settings.accentColorMode
@@ -3137,8 +3024,9 @@ public final class AppModel {
         settings.sentPromptBehavior = sentPromptBehavior
         settings.loadModelOnLaunch = loadModelOnLaunch
         settings.smoothStreaming = smoothStreaming
+        settings.fasterReplies = fasterReplies
         settings.appearanceMode = appearanceMode
-        settings.translucentWindow = translucentWindow
+        settings.translucentWindow = windowTransparency > 0
         settings.windowTransparency = windowTransparency
         settings.accentColorMode = accentColorMode
         settings.customAccentColorHex = customAccentColorHex
@@ -3301,17 +3189,6 @@ public final class AppModel {
             // made both numbers report the same thing.
             liveResidentBytes = memorySampler.occupiedSample()
         }
-    }
-
-    /// Resident bytes for display, on the same terms as
-    /// `currentProcessMemoryBytes`.
-    public var currentProcessResidentBytes: UInt64? {
-        guard loadState.isReady || isRunning else { return nil }
-        if let liveResidentBytes { return liveResidentBytes }
-        if let reporter = client as? any AppInferenceMemoryReporting {
-            return reporter.currentInferenceResidentBytes
-        }
-        return memorySampler.occupiedSample()
     }
 
     public func clearOutput() {
@@ -3903,7 +3780,7 @@ public final class AppModel {
                 tools: AppToolCatalog.definitions(for: capabilities),
                 conversationKey: conversationStore.selectedConversationID?.uuidString)
         }
-        let request = AppGenerationRequest(
+        var request = AppGenerationRequest(
             modelDirectory: URL(fileURLWithPath: modelPathText),
             // Attached files become prompt text here, at the one point where
             // the model's view of the message is built. Everything above this
@@ -3933,6 +3810,7 @@ public final class AppModel {
             tools: AppToolCatalog.definitions(for: capabilities),
             conversationKey: conversationStore.selectedConversationID?.uuidString,
             preservesFullHistory: automaticMemory)
+        request.automaticSpeculation = fasterReplies
         try request.validate(requireModelDirectory: true)
         return request
     }
@@ -4100,11 +3978,6 @@ public final class AppModel {
         if run.conversationID == conversationStore.selectedConversationID { error = appError }
         recordAnswer()
         finishTerminalRun()
-    }
-
-    private func finishStreamFailure(_ appError: AppInferenceError) {
-        materializeServiceTranscript()
-        finishWithError(appError)
     }
 
     private func finishTerminalRun() {
@@ -4361,11 +4234,6 @@ public final class AppModel {
         }
     }
 
-    public var codingWriteEnabled: Bool {
-        get { codingEditMode != .readOnly }
-        set { codingEditMode = newValue ? .immediate : .readOnly }
-    }
-
     #if os(macOS)
     private var workspaceReviews: [UUID: AppWorkspaceReview] = [:]
 
@@ -4435,6 +4303,7 @@ public final class AppModel {
 
     public var outputToolActivities: [AppToolActivity] { conversationStore.outputToolActivities }
     public var outputToolRounds: [AppToolRound] { conversationStore.outputToolRounds }
+    public var outputCurrentToolActivities: [AppToolActivity] { conversationStore.outputCurrentToolActivities }
     public var outputSources: [AppSource] { conversationStore.outputSources }
 
     func apply(answer event: AppAnswerEvent, for conversationID: UUID) {
@@ -4453,7 +4322,10 @@ public final class AppModel {
             if conversationStore.selectedConversationID == conversationID {
                 phase = .prefill
             }
+            // Reasoning is shown where it happened, so each generation's
+            // starts empty; earlier rounds keep theirs.
             handlingAnswerRun?.currentGenerationThinking = ""
+            outputThinkingText = ""
             if round > 0 {
                 // The text before the calls belongs to the round now.
                 outputText = ""
@@ -4465,7 +4337,10 @@ public final class AppModel {
             handlingAnswerRun?.phase = .tools
             if conversationStore.selectedConversationID == conversationID { phase = .tools }
             var activities = conversationStore.outputToolActivities
-            if let index = activities.firstIndex(where: { $0.id == activity.id }) {
+            // Only the round in progress: a provider may reuse call ids
+            // across rounds.
+            let current = conversationStore.outputFinishedToolActivityCount
+            if let index = activities[current...].firstIndex(where: { $0.id == activity.id }) {
                 activities[index] = activity
             } else {
                 activities.append(activity)
@@ -4473,8 +4348,12 @@ public final class AppModel {
             conversationStore.outputToolActivities = activities
         case .toolRoundFinished(let round, let sources):
             conversationStore.outputToolRounds.append(round)
+            conversationStore.outputFinishedToolActivityCount = conversationStore.outputToolActivities.count
             conversationStore.outputSources = sources
             outputText = ""
+            // The round holds its reasoning now; the answer after it is new.
+            outputThinkingText = ""
+            handlingAnswerRun?.currentGenerationThinking = ""
         case .retryingMalformedToolCall:
             outputText = ""
             conversationStore.outputToolActivities.append(AppToolActivity(
@@ -4512,5 +4391,150 @@ public final class AppModel {
     private func clearUnloadTask(generation: UInt64) {
         guard generation == unloadGeneration else { return }
         unloadTask = nil
+    }
+}
+
+// MARK: - Multi-token prediction head
+
+extension AppModel {
+    /// Where the model's head stands on disk. Unavailable for a model without
+    /// one, or when this AppModel has no head installer (tests).
+    public func mtpHeadStatus(for coordinator: ModelInstallCoordinator) -> MTPHeadInstallStatus {
+        guard let mtpInstaller, coordinator.isInstalled else { return .unavailable }
+        return mtpInstaller.status(descriptor: coordinator.descriptor,
+                                   modelDirectory: coordinator.directoryURL)
+    }
+
+    public func isMTPHeadInstallTarget(_ coordinator: ModelInstallCoordinator) -> Bool {
+        mtpInstallTargetModelID == coordinator.id
+    }
+
+    public var isInstallingMTPHead: Bool { mtpInstallState.isInstalling }
+
+    public var mtpInstallProgressFraction: Double? {
+        guard case .copyingPayload(let reused, let downloaded, let total) = mtpInstallState,
+              total > 0 else { return nil }
+        return min(1, Double(reused + downloaded) / Double(total))
+    }
+
+    /// The model card's add-on row, for every model with a head.
+    public func showsMTPHeadRow(for coordinator: ModelInstallCoordinator) -> Bool {
+        if isMTPHeadInstallTarget(coordinator), mtpInstallState != .idle { return true }
+        return mtpHeadStatus(for: coordinator) != .unavailable
+    }
+
+    public func canInstallMTPHead(for coordinator: ModelInstallCoordinator) -> Bool {
+        let status = mtpHeadStatus(for: coordinator)
+        return (status == .missing || status == .partial) && !isInstallingMTPHead
+            && !coordinator.isInstalling && !deletingModelIDs.contains(coordinator.id)
+    }
+
+    /// Remove covers an installed head and a paused download. A running
+    /// model keeps the head it already read; the next load runs without it.
+    public func canRemoveMTPHead(for coordinator: ModelInstallCoordinator) -> Bool {
+        let status = mtpHeadStatus(for: coordinator)
+        return (status == .installed || status == .partial) && !isInstallingMTPHead
+            && !coordinator.isInstalling && !deletingModelIDs.contains(coordinator.id)
+    }
+
+    public func removeMTPHead(for coordinator: ModelInstallCoordinator) {
+        guard let mtpInstaller, canRemoveMTPHead(for: coordinator) else { return }
+        mtpInstallTask?.cancel()
+        mtpInstallGeneration &+= 1
+        let generation = mtpInstallGeneration
+        mtpInstallTargetModelID = coordinator.id
+        mtpInstallState = .discarding
+        let directory = coordinator.directoryURL
+        mtpInstallTask = Task { [weak self] in
+            do {
+                try await mtpInstaller.remove(modelDirectory: directory)
+                guard let self, generation == self.mtpInstallGeneration else { return }
+                self.mtpInstallTask = nil
+                self.mtpInstallState = .idle
+                self.mtpInstallTargetModelID = nil
+            } catch {
+                self?.finishMTPInstall(generation: generation, error: error)
+            }
+        }
+    }
+
+    public func installMTPHead(for coordinator: ModelInstallCoordinator) {
+        guard let mtpInstaller, canInstallMTPHead(for: coordinator) else { return }
+        mtpInstallTask?.cancel()
+        mtpInstallGeneration &+= 1
+        let generation = mtpInstallGeneration
+        mtpInstallTargetModelID = coordinator.id
+        mtpInstallState = .checking
+        let stream = mtpInstaller.install(descriptor: coordinator.descriptor,
+                                          modelDirectory: coordinator.directoryURL)
+        mtpInstallTask = Task { [weak self, mtpInstaller] in
+            do {
+                for try await event in stream {
+                    guard let self, generation == self.mtpInstallGeneration else { break }
+                    self.applyMTPInstallEvent(event)
+                }
+                // The stream ends as soon as this task is cancelled, while the
+                // installer may still hold the folder. Wait for it, so Remove,
+                // Resume or deleting the model never find it busy.
+                await mtpInstaller.waitUntilStopped()
+                // A cancelled stream just ends; report it as cancelled.
+                try Task.checkCancellation()
+                self?.finishMTPInstall(generation: generation, error: nil)
+            } catch {
+                await mtpInstaller.waitUntilStopped()
+                self?.finishMTPInstall(generation: generation, error: error)
+            }
+        }
+    }
+
+    public func cancelMTPHeadInstall() {
+        guard isInstallingMTPHead else { return }
+        mtpInstallState = .cancelling
+        mtpInstaller?.cancel()
+        mtpInstallTask?.cancel()
+    }
+
+    /// Stops a head download for `coordinator` and waits for it to let go of
+    /// the folder, before the model is deleted.
+    func stopMTPHeadInstall(for coordinator: ModelInstallCoordinator) async {
+        guard isMTPHeadInstallTarget(coordinator), let task = mtpInstallTask else { return }
+        mtpInstaller?.cancel()
+        task.cancel()
+        await task.value
+    }
+
+    private func applyMTPInstallEvent(_ event: AppModelInstallEvent) {
+        switch event {
+        case .checking: mtpInstallState = .checking
+        case .downloadingMetadata: mtpInstallState = .downloadingMetadata
+        case .planning: mtpInstallState = .planning
+        case .reservingOutput: mtpInstallState = .reservingOutput
+        case .copyingPayload(let reused, let downloaded, let total):
+            mtpInstallState = .copyingPayload(reusedBytes: reused, downloadedThisRunBytes: downloaded,
+                                              totalBytes: total)
+        case .hashingOutput(let file): mtpInstallState = .hashingOutput(file)
+        case .finalizing: mtpInstallState = .finalizing
+        case .readyToActivate: break
+        case .installed: mtpInstallState = .idle
+        }
+    }
+
+    private func finishMTPInstall(generation: UInt64, error: Error?) {
+        guard generation == mtpInstallGeneration else { return }
+        mtpInstallTask = nil
+        switch error {
+        case nil:
+            mtpInstallState = .idle
+            mtpInstallTargetModelID = nil
+        case is CancellationError:
+            mtpInstallState = .cancelled
+        default:
+            mtpInstallState = .failed("\(error!)")
+        }
+        if mtpInstallState == .cancelled, let id = mtpInstallTargetModelID,
+           installs.first(where: { $0.id == id }).map(mtpHeadStatus(for:)) != .partial {
+            mtpInstallState = .idle
+            mtpInstallTargetModelID = nil
+        }
     }
 }

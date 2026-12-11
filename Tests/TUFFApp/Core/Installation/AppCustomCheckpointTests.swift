@@ -12,18 +12,18 @@ import TUFFModelMetadata
     }
     @Test func customIdentityKeepsTheSharedArchitectureButSeparatesProfiles() throws {
         let custom = record().descriptor
-        #expect(custom.modelVariant == AppModelInstallDescriptor.default.modelVariant)
+        #expect(custom.modelVariant == AppModelInstallDescriptor.gemma4_26B_A4B.modelVariant)
         #expect(custom.planningCatalogID == .gemma4_26B_A4B)
         #expect(custom.catalogID == nil)
-        #expect(custom.apiModelID != AppModelInstallDescriptor.default.apiModelID)
-        #expect(custom.settingsProfileKey != AppModelInstallDescriptor.default.settingsProfileKey)
-        #expect(custom.id != AppModelInstallDescriptor.default.id)
+        #expect(custom.apiModelID != AppModelInstallDescriptor.gemma4_26B_A4B.apiModelID)
+        #expect(custom.settingsProfileKey != AppModelInstallDescriptor.gemma4_26B_A4B.settingsProfileKey)
+        #expect(custom.id != AppModelInstallDescriptor.gemma4_26B_A4B.id)
         #expect(custom.shortName == "My fine tune")
         #expect(custom.usesExpertCache)
         #expect(!custom.supportsImageInput)
         #expect(custom.imageCompanion == nil)
         #expect(AppAutomaticMemoryPlanner.predictedLayout(for: custom) == nil)
-        let layout = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: .default))
+        let layout = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: .gemma4_26B_A4B))
         #expect(AppAutomaticMemoryPlanner.plan(for: custom,
             on: .init(unifiedMemoryBytes: 16 << 30, macOSMajorVersion: 26, appleSiliconGeneration: 2),
             layoutSummary: layout) != nil)
@@ -43,7 +43,7 @@ import TUFFModelMetadata
     @Test func customProbeRejectsAChangedManifest() throws {
         let root = try makeCompleteModelInstall("custom-changed")
         defer { try? FileManager.default.removeItem(at: root) }
-        let base = AppModelInstallDescriptor.default
+        let base = AppModelInstallDescriptor.gemma4_26B_A4B
         let custom = AppModelInstallDescriptor(displayName: "Custom", repoID: "local/custom", revision: "local",
             sourceIndexSHA256: base.sourceIndexSHA256, approximateDownloadBytes: 0, installedBytes: 0,
             rangeStagingBytes: 0, reserveBytes: 0,

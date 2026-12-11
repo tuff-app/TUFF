@@ -133,12 +133,6 @@ public final class ServingHostRuntime: @unchecked Sendable {
         return server.retireIfIdle()
     }
 
-    /// Evicts only idle model handles; active requests keep their leases.
-    @discardableResult
-    public func evictIdleModels() async -> [String] {
-        await coordinator.evictIdleModels()
-    }
-
     // MARK: - Client side
 
     public struct Attachment: @unchecked Sendable {

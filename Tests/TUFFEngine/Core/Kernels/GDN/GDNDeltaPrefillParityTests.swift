@@ -78,6 +78,18 @@ import TUFFValidationSupport
                 Float16(rng.uniform(lo, hi))
             }))
         }
+        // Per-row inputs repeat a pool of 61 distinct random rows. Making
+        // every row random on the CPU was most of this test's time, and the
+        // carried state still makes every output row different.
+        func rowHalves(_ rows: Int, _ width: Int, _ lo: Float, _ hi: Float) throws -> MTLBuffer {
+            let pool = (0..<(min(rows, 61) * width)).map { _ in Float16(rng.uniform(lo, hi)) }
+            var values = [Float16]()
+            values.reserveCapacity(rows * width)
+            while values.count < rows * width {
+                values.append(contentsOf: pool.prefix(rows * width - values.count))
+            }
+            return try #require(Fp16Buffer.make(device, halves: values))
+        }
         func bf16(_ count: Int, _ lo: Float, _ hi: Float) throws -> MTLBuffer {
             let bits = (0..<count).map { _ in Quantization.bf16Bits(rng.uniform(lo, hi)) }
             return try #require(device.makeBuffer(bytes: bits, length: bits.count * 2,
@@ -93,11 +105,11 @@ import TUFFValidationSupport
             return buffer
         }
 
-        let qkv = try halves(maxRows * C, -2, 2)
-        let z = try halves(maxRows * valueDim, -3, 3)
+        let qkv = try rowHalves(maxRows, C, -2, 2)
+        let z = try rowHalves(maxRows, valueDim, -3, 3)
         // a spans the softplus shortcut at 20; b spans both sigmoid tails.
-        let a = try halves(maxRows * Hv, -6, 24)
-        let b = try halves(maxRows * Hv, -8, 8)
+        let a = try rowHalves(maxRows, Hv, -6, 24)
+        let b = try rowHalves(maxRows, Hv, -8, 8)
         let convW = try bf16(C * taps, -0.6, 0.6)
         let aLog = try bf16(Hv, -3, 2)
         let dtBias = try bf16(Hv, -3, 3)

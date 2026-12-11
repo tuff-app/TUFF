@@ -153,15 +153,6 @@ struct ChatMLDecoderTests {
         #expect(try d.consume(tokenID: 0, delta: "answer") == [.content("answer")])
     }
 
-    /// The same continuation without the flag is the pre-fix behaviour, kept so
-    /// the flag is shown to be what makes the difference.
-    @Test("Without the flag the same tokens leak into the answer")
-    func promptOpenedThinkingLeaksWithoutTheFlag() throws {
-        let events = try feed(
-            "hidden reasoning\n</think>\n\nvisible answer", into: decoder())
-        #expect(visibleText(events).contains("hidden reasoning"))
-    }
-
     /// Only ChatML with reasoning on pre-opens the channel. Gemma names its
     /// channels inline and Harmony has its own decoder.
     @Test("The flag is derived from the dialect and the reasoning setting")

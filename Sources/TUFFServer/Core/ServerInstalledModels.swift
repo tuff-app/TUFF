@@ -128,38 +128,6 @@ public struct ServerInstalledModels: Sendable {
         return "ready"
     }
 
-    /// The text working set plus retained-conversation budget. Vision memory
-    /// is reserved only for image work by the helper, so merely installing an
-    /// image pack must not reserve the entire device budget here.
-    public func estimatedBytes(for descriptor: TUFFModelDescriptor) -> UInt64 {
-        if let plan = automaticPlan(for: descriptor) {
-            return plan.estimatedWorkingSetBytes
-        }
-        let plan = inferencePlan(for: descriptor)
-        let estimate = descriptor.estimatedInferenceWorkingSetBytes(
-            contextTokens: plan.contextTokens,
-            expertCacheSlots: plan.expertCacheSlots,
-            prefillChunkTokens: descriptor.recommendedPrefillChunkTokens(on: device))
-        let total = estimate.addingReportingOverflow(
-            UInt64(retainedConversationBytes(for: descriptor)))
-        return total.overflow ? .max : total.partialValue
-    }
-
-    /// Retained conversation state this model's session may keep.
-    public func retainedConversationBytes(for descriptor: TUFFModelDescriptor) -> Int {
-        if let automatic = automaticPlan(for: descriptor) {
-            return automatic.retainedConversationBytes ?? Int(ConversationRetentionBudget.defaultCapBytes)
-        }
-        let plan = inferencePlan(for: descriptor)
-        return descriptor.retainedConversationBudgetBytes(
-            contextTokens: plan.contextTokens,
-            expertCacheSlots: plan.expertCacheSlots,
-            prefillChunkTokens: automaticPlan(for: descriptor)?.prefillChunkTokens
-                ?? descriptor.recommendedPrefillChunkTokens(on: device),
-            device: device,
-            imagePackInstalled: false)
-    }
-
     /// Auto's plan when there is one. Without a layout, tool inventories still
     /// need more than the short qualification prompts: grow to 16K (or 8K),
     /// and enable batched prefill where affordable, using the same allocation

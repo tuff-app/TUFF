@@ -33,27 +33,6 @@ public struct GenerationConfig: Codable, Sendable, Equatable {
         self.ignoreEOS = ignoreEOS
     }
 
-    /// Compatibility overload retained for clients built against the
-    /// pre-speculation initializer.
-    public init(maxNewTokens: Int,
-                temperature: Float,
-                topK: Int?,
-                topP: Float?,
-                repetitionPenalty: Float,
-                seed: UInt64?,
-                stopStrings: [String],
-                extraStopTokens: Set<Int32>) {
-        self.init(maxNewTokens: maxNewTokens,
-                  temperature: temperature,
-                  topK: topK,
-                  topP: topP,
-                  repetitionPenalty: repetitionPenalty,
-                  seed: seed,
-                  stopStrings: stopStrings,
-                  extraStopTokens: extraStopTokens,
-                  speculative: .off)
-    }
-
     public func validate() throws {
         guard maxNewTokens > 0 else {
             throw GeneratorError.invalidGenerationConfig(

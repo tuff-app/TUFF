@@ -25,73 +25,36 @@ import TUFFEngine
         #expect(request.isPureGreedy)
     }
 
-    @Test func emptyPromptRejected() {
-        let request = AppGenerationRequest(modelDirectory: existingDirectory, prompt: "   ")
-        #expect(throws: AppInferenceError.self) {
-            try request.validate()
-        }
-    }
-
-    @Test func invalidMaxTokensRejected() {
-        let request = AppGenerationRequest(modelDirectory: existingDirectory,
-                                           prompt: "hello", maxNewTokens: 0)
-        #expect(throws: AppInferenceError.self) {
-            try request.validate()
-        }
-    }
-
-    @Test func invalidSlotCountRejected() {
-        var options = AppRuntimeOptions()
-        options.expertCacheSlots = 7
-        let request = AppGenerationRequest(modelDirectory: existingDirectory,
-                                           prompt: "hello", runtimeOptions: options)
-        #expect(throws: AppInferenceError.self) {
-            try request.validate()
-        }
-    }
-
-    @Test func repetitionPenaltyBelowOneRejected() {
-        let request = AppGenerationRequest(modelDirectory: existingDirectory,
-                                           prompt: "hello", repetitionPenalty: 0.9)
-        #expect(throws: AppInferenceError.self) {
-            try request.validate()
-        }
-    }
-
-    @Test func invalidTopKRejected() {
-        for topK in [0, 257] {
-            let request = AppGenerationRequest(modelDirectory: existingDirectory,
-                                               prompt: "hello", topK: topK)
-            #expect(throws: AppInferenceError.self) {
+    @Test func eachInvalidFieldIsRejected() {
+        var badSlots = AppRuntimeOptions()
+        badSlots.expertCacheSlots = 7
+        let invalid: [(String, AppGenerationRequest)] = [
+            ("empty prompt", AppGenerationRequest(modelDirectory: existingDirectory, prompt: "   ")),
+            ("max tokens", AppGenerationRequest(modelDirectory: existingDirectory,
+                                                prompt: "hello", maxNewTokens: 0)),
+            ("slot count", AppGenerationRequest(modelDirectory: existingDirectory,
+                                                prompt: "hello", runtimeOptions: badSlots)),
+            ("repetition penalty", AppGenerationRequest(modelDirectory: existingDirectory,
+                                                        prompt: "hello", repetitionPenalty: 0.9)),
+            ("top-K 0", AppGenerationRequest(modelDirectory: existingDirectory,
+                                             prompt: "hello", topK: 0)),
+            ("top-K 257", AppGenerationRequest(modelDirectory: existingDirectory,
+                                               prompt: "hello", topK: 257)),
+            ("top-P", AppGenerationRequest(modelDirectory: existingDirectory,
+                                           prompt: "hello", topP: 1.1)),
+            ("top-P without top-K", AppGenerationRequest(modelDirectory: existingDirectory,
+                                                         prompt: "hello", topK: nil, topP: 0.95)),
+            ("missing model directory", AppGenerationRequest(
+                modelDirectory: URL(fileURLWithPath: "/nonexistent/model.gturbo"),
+                prompt: "hello")),
+        ]
+        for (label, request) in invalid {
+            #expect(throws: AppInferenceError.self, Comment(rawValue: label)) {
                 try request.validate()
             }
         }
     }
 
-    @Test func invalidTopPRejected() {
-        let request = AppGenerationRequest(modelDirectory: existingDirectory,
-                                           prompt: "hello", topP: 1.1)
-        #expect(throws: AppInferenceError.self) {
-            try request.validate()
-        }
-    }
-
-    @Test func stochasticTopPRequiresTopK() {
-        let request = AppGenerationRequest(modelDirectory: existingDirectory,
-                                           prompt: "hello", topK: nil, topP: 0.95)
-        #expect(throws: AppInferenceError.self) {
-            try request.validate()
-        }
-    }
-
-    @Test func missingModelDirectoryRejected() {
-        let request = AppGenerationRequest(
-            modelDirectory: URL(fileURLWithPath: "/nonexistent/model.gturbo"),
-            prompt: "hello")
-        #expect(throws: AppInferenceError.self) {
-            try request.validate()
-        }
-    }
     @Test func duplicateAndMalformedImageDescriptorsAreRejected() {
         let id = UUID()
         let attachment = AppImageAttachment(

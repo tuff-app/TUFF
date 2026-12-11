@@ -136,14 +136,17 @@ extension GenerationConfig {
         temperature == 0 && repetitionPenalty == 1
     }
 
-    /// The app and server turn on Auto speculation for greedy requests.
-    /// It never changes the output, and the controller pauses it when it
-    /// does not pay. Benchmark requests (`ignoreEOS`) keep plain decode so
-    /// their numbers stay comparable; `TUFF_SPECULATIVE=off` disables it.
+    /// The app and server turn on Auto speculation for every request. It
+    /// never changes the output: a greedy request compares argmax tokens,
+    /// and a sampled one replays its sampler over each verified row with the
+    /// same seed and history plain decode uses. The controller pauses it
+    /// when it does not pay. Benchmark requests (`ignoreEOS`) keep plain
+    /// decode so their numbers stay comparable; `TUFF_SPECULATIVE=off`
+    /// disables it.
     public func withAutomaticSpeculation(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> GenerationConfig {
-        guard speculative.mode == .off, isPureGreedy, ignoreEOS != true,
+        guard speculative.mode == .off, ignoreEOS != true,
               environment["TUFF_SPECULATIVE"] != "off" else { return self }
         var config = self
         config.speculative = SpeculativeDecodeConfig(mode: .auto, draftTokens: 4)
@@ -208,6 +211,30 @@ public func runRawCompletion(producer: any LogitProducer,
 
     let fusedRunner = producer as? any GreedyHeadReporting
     fusedRunner?.selectHead(pureGreedy: config.isPureGreedy)
+    // A model with its own multi-token prediction head drafts with it. This
+    // runs after the head is chosen: a greedy request verifies with the
+    // greedy head, a sampled one with the logits rows. The head is loaded
+    // before the prompt, so the prompt's last hidden rows are kept for it.
+    // `TUFF_MTP=off` keeps prompt lookup.
+    let sampledSpeculation = !config.isPureGreedy
+    var draftProducer = draftProducer
+    let mtpVerifier = producer as? any SpeculativeVerificationRunner
+    if draftProducer != nil, multimodalInput == nil,
+       sampledSpeculation
+           ? mtpVerifier?.supportsSampledSpeculativeVerification == true
+           : mtpVerifier?.supportsSpeculativeVerification == true,
+       ProcessInfo.processInfo.environment["TUFF_MTP"] != "off",
+       let mtpRunner = producer as? any MTPDraftingRunner,
+       mtpRunner.prepareMTPDrafting() {
+        draftProducer = MTPDraftTokenProducer(runner: mtpRunner)
+    }
+    let speculativeTrace = ProcessInfo.processInfo.environment["TUFF_SPEC_TRACE"] == "1"
+    let mtpBoundaryRunner = draftProducer?.defersBoundaryToken == true
+        ? producer as? any MTPDraftingRunner : nil
+    var mtpPolicy = MTPBlockPolicy(
+        mode: config.speculative.mode, maximumBlock: 6,
+        memory: mtpBoundaryRunner?.mtpPolicyMemory)
+    defer { mtpBoundaryRunner?.mtpPolicyMemory = mtpPolicy.memory }
     let fusedGreedy = fusedRunner?.usesFusedGreedyHead == true
     guard !fusedGreedy || config.isPureGreedy else {
         throw PrefillError.unsupportedPrefillSeed(
@@ -401,11 +428,15 @@ public func runRawCompletion(producer: any LogitProducer,
     let targetCostReporter = producer as? any SpeculativeTargetCostReporting
     var fusedTokenReady = false
     let speculativeVerifier = producer as? any SpeculativeVerificationRunner
+    // A greedy request checks drafts against the target's argmax. A sampled
+    // one draws from every verified row with the sampler plain decode uses,
+    // so it needs rows of logits instead.
     let speculativeEnabled = config.speculative.isEnabled
-        && config.isPureGreedy
         && multimodalInput == nil
         && draftProducer != nil
-        && speculativeVerifier?.supportsSpeculativeVerification == true
+        && (sampledSpeculation
+            ? speculativeVerifier?.supportsSampledSpeculativeVerification == true
+            : speculativeVerifier?.supportsSpeculativeVerification == true)
         && (config.speculative.mode != .auto
             || speculativeVerifier?.automaticSpeculationCanPay == true)
     let speculativeUnavailableForAuto = config.speculative.mode == .auto
@@ -413,10 +444,38 @@ public func runRawCompletion(producer: any LogitProducer,
     var speculativeController = SpeculativeDecodeController(
         config: config.speculative)
     let speculativeDecoder = SpeculativeDecoder(
-        maximumBlockTokens: speculativeController.maximumBlockTokens)
+        maximumBlockTokens: mtpBoundaryRunner != nil
+            ? mtpPolicy.maximumBlock : speculativeController.maximumBlockTokens)
     if speculativeEnabled {
         draftProducer?.reset()
     }
+    // Each verified row's logits, and the token drawn from each, for a
+    // sampled request. Shared, because a repetition penalty edits a row on
+    // the CPU before it is drawn from, as it edits decode's logits.
+    let rowLogitsBytes = scratch.sampler.vocab * MemoryLayout<Float16>.stride
+    let sampledRowLogits: MTLBuffer?
+    let sampledRowTokens: MTLBuffer?
+    if speculativeEnabled, sampledSpeculation {
+        guard let logits = context.device.makeBuffer(
+                length: speculativeDecoder.maximumBlockTokens * rowLogitsBytes,
+                options: .storageModeShared),
+              let tokens = context.device.makeBuffer(
+                length: speculativeDecoder.maximumBlockTokens * MemoryLayout<UInt32>.stride,
+                options: .storageModeShared) else {
+            throw ModelError.residentBufferWrapFailed
+        }
+        logits.label = "speculative row logits"
+        sampledRowLogits = logits
+        sampledRowTokens = tokens
+    } else {
+        sampledRowLogits = nil
+        sampledRowTokens = nil
+    }
+    /// A sampled request's next token, already drawn but not yet emitted:
+    /// the correction or bonus token of an MTP round, or the boundary drawn
+    /// before drafting. Drawing a second time from the same logits would
+    /// apply the repetition penalty twice, so it is kept here instead.
+    var pendingSampledToken: Int32?
 
     // The end of the prompt, before the first generated token touches the KV.
     if checkpointPositions.last == promptIds.count { takeCheckpoint() }
@@ -560,19 +619,68 @@ public func runRawCompletion(producer: any LogitProducer,
         }
     }
 
+    /// Draws one token from each verified row in `rows`, as plain decode
+    /// would draw it after `block[0...row]`: that history, and the sampler
+    /// position of the token it predicts. `block[0]` is the pending token,
+    /// number `generated`. One command buffer for the rows.
+    func drawVerifiedRows(_ block: [Int32], rows: Range<Int>) throws -> [Int32] {
+        guard let sampledRowLogits, let sampledRowTokens,
+              let commandBuffer = context.queue.makeCommandBuffer() else {
+            throw ModelError.residentBufferWrapFailed
+        }
+        commandBuffer.label = "speculative row samples"
+        let drawStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        defer {
+            if speculativeTrace {
+                FileHandle.standardError.write(Data(String(
+                    format: "[spec draws] rows=%d %.2fms\n", rows.count,
+                    Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - drawStart) / 1e6).utf8))
+            }
+        }
+        var rowHistory = history + block[0..<rows.lowerBound]
+        for row in rows {
+            rowHistory.append(block[row])
+            scratch.sampler.sample(commandBuffer: commandBuffer,
+                                   logits: sampledRowLogits,
+                                   logitsOffset: row * rowLogitsBytes,
+                                   probs: scratch.probs,
+                                   history: rowHistory, config: config,
+                                   position: generated + 1 + row,
+                                   outToken: sampledRowTokens,
+                                   outTokenOffset: row * MemoryLayout<UInt32>.stride)
+        }
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        try checkCommandBufferError(commandBuffer)
+        let drawn = sampledRowTokens.contents().bindMemory(to: UInt32.self,
+                                                           capacity: rows.upperBound)
+        return rows.map { Int32(bitPattern: drawn[$0]) }
+    }
+
     generationLoop: while true {
         try Task.checkCancellation()
 
         if speculativeEnabled,
-           speculativeController.isEnabled,
+           mtpBoundaryRunner != nil ? mtpPolicy.isEnabled : speculativeController.isEnabled,
            generated < config.maxNewTokens,
            let draftProducer,
            let speculativeVerifier {
             let remaining = config.maxNewTokens - generated
-            let blockTokens = speculativeController.blockSize(
-                remainingTokens: remaining)
+            let blockTokens = mtpBoundaryRunner != nil
+                ? min(mtpPolicy.block, remaining)
+                : speculativeController.blockSize(remainingTokens: remaining)
             guard blockTokens > 0 else { continue }
+            let mtpProducer = draftProducer as? MTPDraftTokenProducer
+            mtpProducer?.lookupLimit = min(mtpPolicy.maximumBlock, remaining)
             let draftStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            if sampledSpeculation {
+                // The token plain decode draws next. An MTP head drafts after
+                // it, and a lookup draft must start with it.
+                if pendingSampledToken == nil {
+                    pendingSampledToken = try nextScalarToken()
+                }
+                mtpBoundaryRunner?.setSpeculativeBoundaryToken(pendingSampledToken!)
+            }
             let proposal = try await draftProducer.propose(
                 history: history,
                 maxTokens: blockTokens,
@@ -595,8 +703,9 @@ public func runRawCompletion(producer: any LogitProducer,
                     speculativeMaximumBlockTokens, proposal.count)
 
                 let boundaryCheckStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-                let boundaryToken = try await speculativeVerifier
-                    .speculativeBoundaryToken()
+                let boundaryToken = sampledSpeculation
+                    ? pendingSampledToken
+                    : try await speculativeVerifier.speculativeBoundaryToken()
                 speculativeFastBoundaryCheckWallNanos &+=
                     clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - boundaryCheckStart
                 if boundaryToken != nil {
@@ -613,6 +722,7 @@ public func runRawCompletion(producer: any LogitProducer,
                     speculativeFastBoundaryRejects += 1
                     speculativeRejectedTokens += proposal.count
                     speculativeCorrectionTokens += 1
+                    pendingSampledToken = nil
 
                     if try !emitToken(boundaryToken) {
                         speculativeController.record(
@@ -638,11 +748,25 @@ public func runRawCompletion(producer: any LogitProducer,
                 let roundStartPosition = position
                 let plan: SpeculativeRoundPlan
                 do {
-                    plan = try await speculativeDecoder.verifyGreedyRound(
-                        proposal: proposal,
-                        startPosition: roundStartPosition,
-                        verifier: speculativeVerifier,
-                        into: scratch.logits)
+                    if sampledSpeculation, let boundaryToken, let sampledRowLogits {
+                        plan = try await speculativeDecoder.verifySampledRound(
+                            proposal: proposal,
+                            boundaryToken: boundaryToken,
+                            startPosition: roundStartPosition,
+                            verifier: speculativeVerifier,
+                            rowLogits: sampledRowLogits) { rows in
+                            try drawVerifiedRows(proposal.tokenIDs, rows: rows)
+                        }
+                        // The block's first token is the pending one; it is
+                        // emitted below with the accepted drafts.
+                        pendingSampledToken = nil
+                    } else {
+                        plan = try await speculativeDecoder.verifyGreedyRound(
+                            proposal: proposal,
+                            startPosition: roundStartPosition,
+                            verifier: speculativeVerifier,
+                            into: scratch.logits)
+                    }
                 } catch {
                     // A cancellation or malformed verifier result must not
                     // strand a speculative tail in the target cache.
@@ -697,6 +821,33 @@ public func runRawCompletion(producer: any LogitProducer,
                     // On mismatch this is the target correction. When every draft
                     // token matched it is the one-token bonus prediction.
                     let nextToken = plan.decision.nextTargetToken
+                    if speculativeTrace {
+                        FileHandle.standardError.write(Data(String(
+                            format: "[spec round] k=%d accepted=%d draft=%.2fms verify=%.2fms commit=%.2fms\n",
+                            proposal.count, plan.decision.acceptedDraftCount,
+                            Double(draftWallNanos) / 1e6,
+                            Double(plan.verification.metrics.wallNanos) / 1e6,
+                            Double(commitWallNanos) / 1e6).utf8))
+                    }
+                    if let mtpBoundaryRunner {
+                        // The next block starts with it, so it is emitted and
+                        // committed there, after its own check.
+                        mtpBoundaryRunner.setSpeculativeBoundaryToken(nextToken)
+                        if sampledSpeculation { pendingSampledToken = nextToken }
+                        if let mtpProducer, mtpProducer.lastProposalFromLookup {
+                            // Lookup rounds say nothing about the head's
+                            // acceptance or its block size.
+                            mtpProducer.noteLookupRound(drafts: proposal.count - 1,
+                                                        accepted: max(0, committedCandidateCount - 1))
+                            continue
+                        }
+                        mtpPolicy.recordRound(
+                            block: proposal.count,
+                            nanos: draftWallNanos &+ plan.verification.metrics.wallNanos
+                                &+ commitWallNanos,
+                            committed: committedCandidateCount)
+                        continue
+                    }
                     if try !emitToken(nextToken) {
                         // The correction/bonus token is visible but is the
                         // uncommitted boundary for EOS, stop, cancellation,
@@ -730,12 +881,30 @@ public func runRawCompletion(producer: any LogitProducer,
             speculativeFallbackDecodes += 1
         }
 
-        let tokenID = try nextScalarToken()
+        // A sampled step's cost includes its draw, which a round pays for
+        // each of its rows too. With the sampler fused into the step it is
+        // already in the advance.
+        let drawStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let tokenID: Int32
+        if let pending = pendingSampledToken {
+            tokenID = pending
+            pendingSampledToken = nil
+        } else {
+            tokenID = try nextScalarToken()
+        }
+        let drawNanos = sampledSpeculation
+            ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - drawStart : 0
         guard try emitToken(tokenID) else { break }
-        _ = try await advanceAfterCommittedToken(tokenID)
+        let scalarAdvance = try await advanceAfterCommittedToken(tokenID)
+        if mtpBoundaryRunner != nil {
+            mtpPolicy.recordScalar(nanos: scalarAdvance.wallNanos &+ drawNanos)
+            if speculativeTrace {
+                FileHandle.standardError.write(Data(String(
+                    format: "[scalar step] %.2fms\n", Double(scalarAdvance.wallNanos) / 1e6).utf8))
+            }
+        }
         speculativeController.recordScalarToken()
     }
-
     var result = RawDecodeResult(prefillTokens: promptIds.count,
                            cachedPromptTokens: cachedPromptTokens,
                            computedPrefillTokens: computedPrefillTokens,
@@ -779,7 +948,8 @@ public func runRawCompletion(producer: any LogitProducer,
                                draftWallNanos: speculativeDraftWallNanos,
                                normalFallbackDecodes: speculativeFallbackDecodes,
                                adaptiveDisabled: speculativeUnavailableForAuto
-                                   || speculativeController.pauses > 0))
+                                   || speculativeController.pauses > 0
+                                   || mtpPolicy.pauses > 0))
     result.prefixCheckpoints = prefixCheckpoints
     result.prefillPhases = prefillPhases
     result.stateSnapshot = stateSnapshot

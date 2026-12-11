@@ -196,36 +196,7 @@ struct ConversationStateTests {
     }
 
     @MainActor
-    @Test func aFinishedExchangeBecomesHistory() async throws {
-        let (model, directory) = try await loadedModel("finished")
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        try await ask(model, "First question")
-
-        #expect(model.conversation.count == 1)
-        // Required, not expected: an empty conversation here is a failure to
-        // report, not an index to trap on and take the rest of the run down.
-        let turn = try #require(model.conversation.first)
-        #expect(turn.prompt == "First question")
-        #expect(!turn.response.isEmpty)
-    }
-
-    @MainActor
-    @Test func theNextRequestCarriesTheConversation() async throws {
-        let (model, directory) = try await loadedModel("carries")
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        try await ask(model, "First question")
-        model.promptText = "Follow-up"
-        let request = try model.makeRequest()
-
-        #expect(request.prompt == "Follow-up")
-        #expect(request.history.count == 1)
-        #expect(request.history[0].prompt == "First question")
-    }
-
-    @MainActor
-    @Test func historyAccumulatesAcrossTurns() async throws {
+    @Test func historyAccumulatesAndTheNextRequestCarriesIt() async throws {
         let (model, directory) = try await loadedModel("accumulates")
         defer { try? FileManager.default.removeItem(at: directory) }
 
@@ -234,7 +205,13 @@ struct ConversationStateTests {
         try await ask(model, "Three")
 
         #expect(model.conversation.map(\.prompt) == ["One", "Two", "Three"])
-        #expect(model.conversationTurnCount == 3)
+        #expect(model.conversation.allSatisfy { !$0.response.isEmpty })
+
+        // The next request carries the whole conversation.
+        model.promptText = "Follow-up"
+        let request = try model.makeRequest()
+        #expect(request.prompt == "Follow-up")
+        #expect(request.history.map(\.prompt) == ["One", "Two", "Three"])
     }
 
     @MainActor
@@ -276,6 +253,8 @@ struct ConversationStateTests {
         let turn = try #require(model.conversation.first)
         #expect(turn.prompt == "Cancel me")
         #expect(!turn.response.isEmpty)
+        #expect(!model.hasLiveMessage,
+                "the stopped exchange was drawn twice: as history and as live")
         // And it is context for what comes next, exactly as a finished turn is.
         model.promptText = "Go on"
         #expect(try model.makeRequest().history.count == 1)

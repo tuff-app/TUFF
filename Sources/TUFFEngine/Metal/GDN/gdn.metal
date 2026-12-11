@@ -215,6 +215,37 @@ kernel void gdn_conv_mix_prefill(
     out[t * C + ch] = half(gdn_silu(acc));
 }
 
+// gdn_conv_mix_prefill with gdn_conv_mix_decode's order: the current row's
+// tap first, then the history taps oldest first. A speculative verification
+// row then equals the decode step for that token bit for bit.
+kernel void gdn_conv_mix_prefill_decode_order(
+    device const half*  tail     [[buffer(0)]],   // [K-1, C] state entering chunk
+    device const half*  qkv      [[buffer(1)]],   // [T, C] raw rows
+    device const bfloat* conv_w  [[buffer(2)]],   // [C, K]
+    device half*        out      [[buffer(3)]],   // [T, C]
+    constant uint&      channels [[buffer(4)]],
+    constant uint&      taps     [[buffer(5)]],
+    constant uint&      rows     [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint C = channels;
+    const uint K = taps;
+    const uint ch = gid.x;
+    const uint t = gid.y;
+    if (ch >= C || t >= rows) return;
+
+    const uint history = K - 1u;
+    float acc = float(qkv[t * C + ch]) * float(conv_w[ch * K + history]);
+    for (uint j = 0; j < history; ++j) {
+        const int src = int(t) + int(j) - int(history);
+        const float value = src >= 0
+            ? float(qkv[uint(src) * C + ch])
+            : float(tail[uint(int(history) + src) * C + ch]);
+        acc = fma(value, float(conv_w[ch * K + j]), acc);
+    }
+    out[t * C + ch] = half(gdn_silu(acc));
+}
+
 // After a prefill chunk: tail := last K-1 raw rows of [old tail | chunk].
 kernel void gdn_conv_tail_update(
     device half*        tail     [[buffer(0)]],   // [K-1, C]

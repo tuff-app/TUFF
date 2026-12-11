@@ -83,7 +83,7 @@ private actor TwoSessionBarrier {
         for index in 0..<(4 * config.hiddenSize) { data[index] = Float16(sin(Float(index) * 0.3)) }
         let visionFeatures = VisionFeatures(buffer: features, tokenCount: 4,
             hiddenSize: config.hiddenSize, family: .qwen4Exp, patchGridWidth: 4, patchGridHeight: 4,
-            gpuNanoseconds: 0, scratchBytes: 0, attentionVariant: .native72,
+            gpuNanoseconds: 0, scratchBytes: 0, attentionVariant: .native72Q16,
             projectorPath: .fallback, expertResidencyTransition: nil, preprocessing: nil)
         var effective = (0..<100).map { Int32(($0 * 7 + 11) % 31) }
         var embedding = effective

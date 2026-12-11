@@ -394,16 +394,6 @@ enum ToolLoopFixtures {
         #expect(round.results[0].modelText.contains("do not invent"))
         #expect(session.sources.isEmpty)
     }
-
-    @Test func activityIsReportedInOrder() async {
-        let seen = Mutex<[AppToolActivity.State]>([])
-        let session = AppToolAnswerSession(capabilities: .init(web: true),
-                                           toolbox: ToolLoopFixtures.toolbox(), userText: "")
-        _ = await session.execute(calls: [ToolLoopFixtures.search("a")], thinking: nil,
-                                  content: "", characterBudget: 20_000,
-                                  onActivity: { activity in seen.withLock { $0.append(activity.state) } })
-        #expect(seen.withLock { $0 } == [.running, .succeeded])
-    }
 }
 
 @Suite struct AppAnswerRunnerTests {

@@ -55,7 +55,6 @@ struct MessageAttachmentsView: View {
 /// prompt box.
 struct DocumentAttachmentTile: View {
     let document: AppDocumentAttachment
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         HStack(spacing: 10) {

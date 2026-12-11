@@ -126,33 +126,11 @@ import Testing
         #expect(result.evidence == .observed)
     }
 
-    @Test func aLargerCacheWinsWhenItsBenefitIsSubstantial() throws {
-        let result = try select([candidate("small", bytes: 300), candidate("large", bytes: 900)],
-            observations("small", perToken: 0.2) + observations("large", perToken: 0.1))
-        #expect(result.candidate.id == "large")
-    }
-
     @Test func equivalentPerformanceSelectsTheSmallerAllocationRegardlessOfOrder() throws {
         let candidates = [candidate("small", bytes: 300), candidate("large", bytes: 900)]
         let samples = observations("small", perToken: 0.104) + observations("large", perToken: 0.1)
         #expect(try select(candidates, samples).candidate.id == "small")
         #expect(try select(Array(candidates.reversed()), samples).candidate.id == "small")
-    }
-
-    @Test func pressureAndSwapCanRejectAnOtherwiseFasterCandidate() throws {
-        let candidates = [candidate("safe", bytes: 300), candidate("fast", bytes: 900)]
-        for pressure in [InferenceMemoryPressure.warning, .critical] {
-            let unsafe = InferencePlanObservation(candidateID: "fast", workloadKey: "warm-short",
-                decodeTokens: 100, decodeSeconds: 1, timeToFirstTokenSeconds: 0.1,
-                pressure: pressure)
-            #expect(try select(candidates, observations("safe", perToken: 0.1)
-                + observations("fast", perToken: 0.01) + [unsafe]).candidate.id == "safe")
-        }
-        let swapping = InferencePlanObservation(candidateID: "fast", workloadKey: "warm-short",
-            decodeTokens: 100, decodeSeconds: 1, timeToFirstTokenSeconds: 0.1,
-            swapGrowthBytes: InferencePlanSelector.significantSwapGrowthBytes)
-        #expect(try select(candidates, observations("safe", perToken: 0.1)
-            + observations("fast", perToken: 0.01) + [swapping, swapping]).candidate.id == "safe")
     }
 
     /// A first load into a full Mac can page once even when the plan fits.

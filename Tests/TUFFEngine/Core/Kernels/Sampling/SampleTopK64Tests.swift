@@ -3,6 +3,7 @@ import Foundation
 import Darwin
 import Testing
 @testable import TUFFEngine
+import TUFFTestSupport
 
 @Suite struct SampleTopK64Tests {
     @Test func truncationDefaultsDoNotDisableGreedyEligibility() {
@@ -286,7 +287,9 @@ import Testing
         #expect(rig.currentOutput.contents().load(as: UInt32.self) == 0)
     }
 
-    @Test func optionalSequentialSamplerTiming() throws {
+    @Test(.enabled(if: laneSwitch("TUFF_SAMPLER_BENCHMARK")))
+
+    func optionalSequentialSamplerTiming() throws {
         guard ProcessInfo.processInfo.environment["TUFF_SAMPLER_BENCHMARK"] == "1" else { return }
         let cases: [(UInt32, Int)] = [(20, 248320), (40, 200064), (64, 262144)]
         for (k, vocab) in cases {

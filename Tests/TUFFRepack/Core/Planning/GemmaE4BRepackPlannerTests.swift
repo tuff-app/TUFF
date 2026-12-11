@@ -3,15 +3,26 @@ import Testing
 @testable import TUFFRepackCore
 
 @Suite struct GemmaE4BRepackPlannerTests {
-    @Test func pinnedSourceAndSelectorsAreStable() {
-        let source = SupportedModelSource.gemma4E4B
-        #expect(source.name == "gemma4-e4b")
-        #expect(source.aliases == ["e4b"])
-        #expect(source.repoID == "mlx-community/gemma-4-e4b-it-4bit")
-        #expect(source.revision == "475b9088d29754a3379866cf5aeb6b41acd313c2")
-        #expect(SourceFingerprint.modelID(
-            forIndexSha256: source.sourceIndexSHA256,
-            repoID: source.repoID) == source.modelID)
+    /// Which dense Gemma a checkpoint is, from its own shape.
+    ///
+    /// Every dense Gemma was labelled E4B, which held while E4B was the only
+    /// one. E2B repacked correctly, every shape in its manifest was its own,
+    /// and then carried E4B's variant name, so the installed model was
+    /// validated against E4B's architecture and a complete, correct download
+    /// was rejected as "completed install did not pass metadata validation".
+    /// Shape typos and future variants fail closed instead of silently
+    /// inheriting another dense architecture's runtime contract.
+    @Test func denseGemmaVariantFollowsTheCheckpointShape() throws {
+        #expect(try denseGemmaVariant(hiddenSize: 1_536, numLayers: 35) == .gemma4_E2B)
+        #expect(try denseGemmaVariant(hiddenSize: 2_560, numLayers: 42) == .gemma4_E4B)
+        #expect(try denseGemmaVariant(hiddenSize: 3_840, numLayers: 48)
+                == .gemma4_12B_QAT)
+        #expect(throws: RepackError.self) {
+            try denseGemmaVariant(hiddenSize: 1_536, numLayers: 42)
+        }
+        #expect(throws: RepackError.self) {
+            try denseGemmaVariant(hiddenSize: 2_560, numLayers: 35)
+        }
     }
 
     @Test func productionE4BConfigParsesAndCrossChecks() throws {

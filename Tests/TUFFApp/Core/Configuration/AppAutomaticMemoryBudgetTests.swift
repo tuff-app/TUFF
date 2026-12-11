@@ -74,11 +74,4 @@ import TUFFModelCatalog
             }
         }
     }
-
-    @Test func theBudgetIsThreeQuartersOfInstalledMemory() {
-        for gibibytes in [8 as UInt64, 16, 24, 32, 64, 128] {
-            #expect(device(gibibytes).safeAppMemoryBudgetBytes
-                == gibibytes * TUFFModelCatalog.oneGiB / 4 * 3)
-        }
-    }
 }

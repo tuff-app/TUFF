@@ -106,20 +106,6 @@ import Metal
                 : [])
     }
 
-    @Test func aFollowUpAfterAFinalAnswerResumesWhereTheTurnBegan() async throws {
-        let tokenizer = try await Self.harmony()
-        let runner = CheckpointRunner()
-        let entry = try #require(try Self.finishedTurn(tokenizer, runner: runner))
-        let rendered = try Self.render(tokenizer, Self.followUp)
-        let prompt = try Self.render(tokenizer, Self.firstTurn)
-        let match = ConversationCache.match(
-            entry: entry, domain: Self.domain, transcript: Self.transcript(Self.followUp),
-            renderedPromptIDs: rendered, tokenizer: tokenizer, allowsTextBridge: false)
-        // The whole fresh render is prefilled from the checkpoint on, so the
-        // prompt is exactly what a cold request would process.
-        #expect(match == .hit(effectivePromptIDs: rendered, cachedPromptTokens: prompt.count))
-    }
-
     @Test func aRewrittenEarlierTurnDoesNotResume() async throws {
         let tokenizer = try await Self.harmony()
         let runner = CheckpointRunner()

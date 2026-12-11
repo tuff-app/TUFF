@@ -95,6 +95,21 @@ public protocol SpeculativeVerificationRunner: LogitProducer {
 
     func commitSpeculativePrefix(_ count: Int) async throws
 
+    /// Whether `verifySpeculativeBlockLogits` is available, so a sampled
+    /// request can speculate by replaying its sampler over every row.
+    var supportsSampledSpeculativeVerification: Bool { get }
+
+    /// Runs the block like `verifySpeculativeBlock`, but instead of a greedy
+    /// token per row it writes each row's FP16 logits to `rowLogits`, row `r`
+    /// at `r * vocab` elements: the logits after `tokens[r]`, bit for bit
+    /// what the plain decode logits head writes for that token. The block is
+    /// a transaction that `commitSpeculativePrefix(_:)` ends, as for the
+    /// greedy block.
+    func verifySpeculativeBlockLogits(tokens: [Int32],
+                                      startPosition: Int,
+                                      rowLogits: MTLBuffer) async throws
+        -> SpeculativeVerificationMetrics
+
     /// Return the target's already-available greedy prediction at the current
     /// KV boundary when the backend can do so cheaply. A nil result leaves the
     /// normal full-block verification path unchanged.
@@ -107,6 +122,16 @@ public extension SpeculativeVerificationRunner {
     var automaticSpeculationCanPay: Bool { true }
 
     func speculativeBoundaryToken() async throws -> Int32? { nil }
+
+    var supportsSampledSpeculativeVerification: Bool { false }
+
+    func verifySpeculativeBlockLogits(tokens: [Int32],
+                                      startPosition: Int,
+                                      rowLogits: MTLBuffer) async throws
+        -> SpeculativeVerificationMetrics {
+        throw PrefillError.chunkedUnsupported(
+            "this runner does not verify sampled speculative blocks")
+    }
 }
 
 /// The first POC's greedy acceptance rule. For a mismatch, the target token at

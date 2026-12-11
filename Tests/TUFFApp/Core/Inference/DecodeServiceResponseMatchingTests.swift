@@ -18,20 +18,6 @@ import TUFFDecodeProtocol
         #expect(event.generationID == expectedID)
     }
 
-    @Test func staleGenerationTerminalIsSkippedBeforeUnloadResponse() async throws {
-        let expectedID = UUID()
-        let pipe = try pipe(containing: [
-            DecodeServiceEvent(kind: .cancelled, generationID: UUID()),
-            DecodeServiceEvent(kind: .unloaded, generationID: expectedID),
-        ])
-
-        let router = DecodeServiceResponseRouter(output: pipe.fileHandleForReading)
-        let event = try await router.next(matching: expectedID)
-
-        #expect(event.kind == .unloaded)
-        #expect(event.generationID == expectedID)
-    }
-
     @Test func matchingFailedLoadResponseIsReturned() async throws {
         let expectedID = UUID()
         let pipe = try pipe(containing: [

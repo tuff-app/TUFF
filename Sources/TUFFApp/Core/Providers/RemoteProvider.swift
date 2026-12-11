@@ -20,13 +20,6 @@ public enum RemoteProviderKind: String, Codable, CaseIterable, Sendable, Identif
         }
     }
 
-    public var defaultBaseURL: String {
-        switch self {
-        case .openAICompatible: ""
-        case .anthropic: "https://api.anthropic.com"
-        }
-    }
-
     /// Anthropic always needs a key. An OpenAI-compatible server on this Mac
     /// usually does not.
     public var requiresKey: Bool { self == .anthropic }

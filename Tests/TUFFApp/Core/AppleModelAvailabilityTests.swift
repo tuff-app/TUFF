@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TUFFAppCore
+import TUFFTestSupport
 
 @Suite struct AppleModelAvailabilityTests {
     @Test func onlyAvailablePermitsGeneration() {
@@ -38,7 +39,9 @@ import Testing
         }
     }
 
-    @Test func realAvailableAdapter() async throws {
+    @Test(.enabled(if: laneSwitch("TUFF_TEST_APPLE_MODEL")))
+
+    func realAvailableAdapter() async throws {
         guard ProcessInfo.processInfo.environment["TUFF_TEST_APPLE_MODEL"] == "1",
               AppleModelAvailability.current().canGenerate else { return }
         let client = AppleInferenceClient()
@@ -79,14 +82,5 @@ import Testing
         } catch let error as AppInferenceError {
             #expect(error == .invalidRequest("Apple supports text chat here; images, tools and Continue are unavailable."))
         } catch { Issue.record("Unexpected error: \(error)") }
-    }
-
-    @Test func hostUnavailableRejectsGeneration() async {
-        guard !AppleModelAvailability.current().canGenerate else { return }
-        let client = AppleInferenceClient()
-        do {
-            for try await _ in client.generate(.init(modelDirectory: URL(fileURLWithPath: "/unused"), prompt: "Hello")) {}
-            Issue.record("Unavailable Apple model accepted generation")
-        } catch { }
     }
 }

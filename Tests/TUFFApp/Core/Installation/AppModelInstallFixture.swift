@@ -10,7 +10,7 @@ import TUFFEngine
 /// real Qwen-shaped manifest without any model weights.
 func makeCompleteModelInstall(
     _ tag: String,
-    stampedAs descriptor: AppModelInstallDescriptor = .default
+    stampedAs descriptor: AppModelInstallDescriptor = .gemma4_26B_A4B
 ) throws -> URL {
     let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("tuff-complete-\(tag)-\(UUID().uuidString).gturbo")

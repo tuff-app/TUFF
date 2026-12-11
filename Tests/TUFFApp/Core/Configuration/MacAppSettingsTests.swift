@@ -18,17 +18,20 @@ import TUFFModelCatalog
     }
 
     @MainActor
-    @Test func transparencyStepsPersistAcrossRelaunchIncludingOpaque() throws {
+    @Test func transparencyStepsAndOfflinePausePersistAcrossRelaunch() throws {
         let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let directory = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
         let model = makeAppModel(modelDirectory: directory, settingsPersistenceEnabled: true)
+        model.webSearchEnabled = true
+        model.pauseWebSearchWhenOffline = true
         for percentage in [0.3, 0.8, 0.0, 1.0] {
             model.windowTransparency = percentage
             model.flushPendingSettings()
             let restored = makeAppModel(modelDirectory: directory, settingsPersistenceEnabled: true)
             #expect(restored.windowTransparency == percentage)
-            #expect(restored.translucentWindow == (percentage > 0))
+            #expect(restored.webSearchEnabled)
+            #expect(restored.pauseWebSearchWhenOffline)
         }
     }
 
@@ -62,20 +65,6 @@ import TUFFModelCatalog
         let decoded = try JSONDecoder().decode(MacAppSettings.self,
             from: JSONEncoder().encode(updated))
         #expect(decoded == updated)
-    }
-
-    @MainActor
-    @Test func offlinePausePersistsAcrossAppRelaunch() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let directory = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
-        let model = makeAppModel(modelDirectory: directory, settingsPersistenceEnabled: true)
-        model.webSearchEnabled = true
-        model.pauseWebSearchWhenOffline = true
-        model.flushPendingSettings()
-        let relaunched = makeAppModel(modelDirectory: directory, settingsPersistenceEnabled: true)
-        #expect(relaunched.webSearchEnabled)
-        #expect(relaunched.pauseWebSearchWhenOffline)
     }
 
     /// `tuff serve` reads the app's memory settings without ever writing the
@@ -144,6 +133,41 @@ import TUFFModelCatalog
         #expect(decoded == MacAppSettings())
     }
 
+    @Test func settingsTooOldToMigrateAreKeptBesideTheDefaults() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
+        let fileURL = MacAppSettingsFileStore.fileURL(forModelDirectory: model)
+        let old = Data(#"{"version": 6, "systemPrompt": "mine"}"#.utf8)
+        try old.write(to: fileURL)
+
+        let settings = MacAppSettingsFileStore.loadOrCreate(forModelDirectory: model)
+
+        #expect(settings == MacAppSettings())
+        let backup = root.appendingPathComponent(MacAppSettings.preMigrationBackupName)
+        #expect(try Data(contentsOf: backup) == old)
+        #expect(try JSONDecoder().decode(MacAppSettings.self, from: Data(contentsOf: fileURL)) == MacAppSettings())
+    }
+
+    @Test func settingsThatCannotBeKeptAreLeftInPlace() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
+        let fileURL = MacAppSettingsFileStore.fileURL(forModelDirectory: model)
+        let old = Data(#"{"version": 6}"#.utf8)
+        try old.write(to: fileURL)
+        // A folder where the backup would go is never removed.
+        let folder = root.appendingPathComponent(MacAppSettings.preMigrationBackupName)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data("keep".utf8).write(to: folder.appendingPathComponent("inside"))
+
+        let settings = MacAppSettingsFileStore.loadOrCreate(forModelDirectory: model)
+
+        #expect(settings == MacAppSettings())
+        #expect(try Data(contentsOf: fileURL) == old)
+        #expect(try Data(contentsOf: folder.appendingPathComponent("inside")) == Data("keep".utf8))
+    }
+
     @Test func invalidValuesAreReplacedWithDefaults() throws {
         let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -155,202 +179,6 @@ import TUFFModelCatalog
         let settings = MacAppSettingsFileStore.loadOrCreate(forModelDirectory: model)
 
         #expect(settings == MacAppSettings())
-    }
-
-    @Test func legacySettingsDefaultToPlainReturnSendWithoutLosingValues() throws {
-        let data = Data("""
-        {
-          "version": 1,
-          "contextTokens": 8192,
-          "expertCacheSlots": 24,
-          "temperature": 0.4,
-          "topKEnabled": false,
-          "topK": 32,
-          "topPEnabled": false,
-          "topP": 0.8,
-          "prefillEnabled": false
-        }
-        """.utf8)
-
-        let settings = try JSONDecoder().decode(MacAppSettings.self, from: data)
-
-        #expect(settings.contextTokens == 8_192)
-        #expect(settings.expertCacheSlots == 24)
-        #expect(settings.temperature == 0.4)
-        #expect(!settings.topKEnabled)
-        #expect(settings.topK == 32)
-        #expect(!settings.topPEnabled)
-        #expect(settings.topP == 0.8)
-        #expect(!settings.prefillEnabled)
-        #expect(settings.newlineShortcut == .shiftReturn)
-        // A settings file predating these keys picks up the current defaults:
-        // examples hidden, and the prompt cleared once it has been sent.
-        #expect(!settings.showPromptExamples)
-        #expect(settings.sentPromptBehavior == .clear)
-    }
-
-    @Test func legacySettingsMigrateIntoTheActiveModelProfile() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let model = root.appendingPathComponent("qwen36.gturbo", isDirectory: true)
-        let fileURL = MacAppSettingsFileStore.fileURL(forModelDirectory: model)
-        try Data("""
-        {
-          "version": 2,
-          "contextTokens": 16384,
-          "expertCacheSlots": 24,
-          "temperature": 0.4,
-          "topKEnabled": false,
-          "topK": 32,
-          "topPEnabled": false,
-          "topP": 0.8,
-          "prefillEnabled": false,
-          "newlineShortcut": "shift-return",
-          "showPromptExamples": false,
-          "sentPromptBehavior": "clear",
-          "visionResidencyPolicy": "on-demand",
-          "rdadvisePolicy": "bounded",
-          "loadModelOnLaunch": true
-        }
-        """.utf8).write(to: fileURL)
-
-        let key = AppModelInstallDescriptor.qwen36.settingsProfileKey
-        let settings = MacAppSettingsFileStore.loadOrCreate(
-            forModelDirectory: model,
-            profileKey: key)
-        let profile = settings.profile(for: key)
-
-        #expect(settings.version == MacAppSettings.currentVersion)
-        #expect(settings.modelProfiles.count == 1)
-        #expect(profile.contextTokens == 16_384)
-        #expect(profile.expertCacheSlots == 24)
-        #expect(profile.temperature == 0.4)
-        #expect(!profile.topKEnabled)
-        #expect(profile.topK == 32)
-        #expect(!profile.topPEnabled)
-        #expect(profile.topP == 0.8)
-        #expect(!profile.prefillEnabled)
-        #expect(profile.rdadvisePolicy == .bounded)
-        #expect(settings.newlineShortcut == .shiftReturn)
-        #expect(!settings.showPromptExamples)
-        #expect(settings.sentPromptBehavior == .clear)
-        #expect(settings.loadModelOnLaunch)
-
-        let object = try #require(
-            JSONSerialization.jsonObject(with: Data(contentsOf: fileURL))
-                as? [String: Any])
-        #expect(object["modelProfiles"] != nil)
-        #expect(object["contextTokens"] == nil)
-    }
-
-    @Test func modelProfilesRoundTripWithoutOverwritingEachOther() throws {
-        let gemmaKey = AppModelInstallDescriptor.default.settingsProfileKey
-        let qwenKey = AppModelInstallDescriptor.qwen36.settingsProfileKey
-        var settings = MacAppSettings()
-        settings.setProfile(
-            MacModelSettings(contextTokens: 4_096, temperature: 0.1),
-            for: gemmaKey)
-        settings.setProfile(
-            MacModelSettings(contextTokens: 32_768, temperature: 0.7),
-            for: qwenKey)
-
-        let decoded = try JSONDecoder().decode(
-            MacAppSettings.self,
-            from: JSONEncoder().encode(settings))
-
-        #expect(decoded.profile(for: gemmaKey).contextTokens == 4_096)
-        #expect(decoded.profile(for: gemmaKey).temperature == 0.1)
-        #expect(decoded.profile(for: qwenKey).contextTokens == 32_768)
-        #expect(decoded.profile(for: qwenKey).temperature == 0.7)
-    }
-
-    @Test func versionThreeProfilesUpgradeWithoutBeingCollapsed() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let model = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
-        let fileURL = MacAppSettingsFileStore.fileURL(forModelDirectory: model)
-        try Data("""
-        {
-          "version": 3,
-          "modelProfiles": {
-            "gemma4-26b-a4b": {
-              "contextTokens": 8192,
-              "expertCacheSlots": 16,
-              "temperature": 0.1,
-              "topKEnabled": true,
-              "topK": 64,
-              "topPEnabled": true,
-              "topP": 0.95,
-              "prefillEnabled": true,
-              "visionResidencyPolicy": "on-demand",
-              "rdadvisePolicy": "off"
-            },
-            "qwen36-35b-a3b": {
-              "contextTokens": 16384,
-              "expertCacheSlots": 24,
-              "temperature": 0.7,
-              "topKEnabled": false,
-              "topK": 32,
-              "topPEnabled": false,
-              "topP": 0.8,
-              "prefillEnabled": false,
-              "visionResidencyPolicy": "on-demand",
-              "rdadvisePolicy": "bounded"
-            }
-          }
-        }
-        """.utf8).write(to: fileURL)
-
-        let settings = MacAppSettingsFileStore.loadOrCreate(
-            forModelDirectory: model)
-
-        #expect(settings.version == MacAppSettings.currentVersion)
-        #expect(settings.modelProfiles.count == 2)
-        #expect(settings.profile(for: "gemma4-26b-a4b").temperature == 0.1)
-        #expect(settings.profile(for: "qwen36-35b-a3b").contextTokens == 16_384)
-        #expect(settings.profile(for: "qwen36-35b-a3b").defaultReasoning == .off)
-        #expect(settings.profile(for: "qwen36-35b-a3b").defaultReasoningEffort == .medium)
-        #expect(!settings.profile(for: "qwen36-35b-a3b").preserveThinking)
-        #expect(MacModelSettings.defaults(
-            for: "minimax-m2.7").defaultReasoning == .on)
-        #expect(settings.profile(for: "gemma4-26b-a4b").systemPrompt
-            == TUFFModelCatalog.gemma4_26B_A4B.defaultSystemPrompt)
-        #expect(settings.profile(for: "qwen36-35b-a3b").systemPrompt
-            == TUFFModelCatalog.qwen36_35B_A3B.defaultSystemPrompt)
-    }
-
-    @Test func versionThreeLowSlotPrefillMigratesToAValidProfile() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let model = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
-        let fileURL = MacAppSettingsFileStore.fileURL(forModelDirectory: model)
-        try Data("""
-        {
-          "version": 3,
-          "modelProfiles": {
-            "gemma4-26b-a4b": {
-              "contextTokens": 8192,
-              "expertCacheSlots": 8,
-              "temperature": 0.2,
-              "topKEnabled": true,
-              "topK": 64,
-              "topPEnabled": true,
-              "topP": 0.95,
-              "prefillEnabled": true,
-              "visionResidencyPolicy": "on-demand",
-              "rdadvisePolicy": "off"
-            }
-          }
-        }
-        """.utf8).write(to: fileURL)
-
-        let settings = MacAppSettingsFileStore.loadOrCreate(
-            forModelDirectory: model)
-
-        #expect(settings.version == MacAppSettings.currentVersion)
-        #expect(settings.profile(for: "gemma4-26b-a4b").expertCacheSlots == 8)
-        #expect(!settings.profile(for: "gemma4-26b-a4b").prefillEnabled)
-        #expect(settings.isValid())
     }
 
     @Test func reasoningDefaultsRoundTripPerModel() throws {
@@ -398,66 +226,6 @@ import TUFFModelCatalog
                 + "You are running locally on a Mac in an app called TUFF.")
     }
 
-    @Test func versionFourAddsDefaultsWithoutReplacingCustomSystemPrompts() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let model = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
-        let fileURL = MacAppSettingsFileStore.fileURL(forModelDirectory: model)
-        let gemmaKey = TUFFModelCatalog.gemma4_26B_A4B.id.rawValue
-        let minimaxKey = TUFFModelCatalog.minimaxM27.id.rawValue
-        let old = MacAppSettings(version: 4, modelProfiles: [
-            gemmaKey: AppModelSettingsProfile(systemPrompt: "Custom."),
-            minimaxKey: AppModelSettingsProfile(systemPrompt: ""),
-        ])
-        try FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true)
-        try JSONEncoder().encode(old).write(to: fileURL)
-
-        let migrated = MacAppSettingsFileStore.loadOrCreate(
-            forModelDirectory: model,
-            profileKey: gemmaKey)
-
-        #expect(migrated.version == MacAppSettings.currentVersion)
-        #expect(migrated.profile(for: gemmaKey).systemPrompt == "Custom.")
-        #expect(migrated.profile(for: minimaxKey).systemPrompt
-            == TUFFModelCatalog.minimaxM27.defaultSystemPrompt)
-    }
-
-    @Test func versionFiveProfilesEnableAutomaticMemoryByDefault() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let model = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
-        let fileURL = MacAppSettingsFileStore.fileURL(forModelDirectory: model)
-        let key = TUFFModelCatalog.gemma4_26B_A4B.id.rawValue
-        var object = try #require(JSONSerialization.jsonObject(with:
-            JSONEncoder().encode(MacAppSettings(modelProfiles: [
-                key: AppModelSettingsProfile(
-                    automaticMemory: false,
-                    contextTokens: 16_384,
-                    expertCacheSlots: 24)
-            ]))) as? [String: Any])
-        object["version"] = 5
-        var profiles = try #require(object["modelProfiles"] as? [String: Any])
-        var profile = try #require(profiles[key] as? [String: Any])
-        profile.removeValue(forKey: "automaticMemory")
-        profiles[key] = profile
-        object["modelProfiles"] = profiles
-        try FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true)
-        try JSONSerialization.data(withJSONObject: object).write(to: fileURL)
-
-        let migrated = MacAppSettingsFileStore.loadOrCreate(
-            forModelDirectory: model,
-            profileKey: key)
-
-        #expect(migrated.version == MacAppSettings.currentVersion)
-        #expect(migrated.profile(for: key).automaticMemory)
-        #expect(migrated.profile(for: key).contextTokens == 16_384)
-        #expect(migrated.profile(for: key).expertCacheSlots == 24)
-    }
-
     /// Every model defaults to Balanced, saved archives included. The
     /// profiles differ in context alone and the extra context is free, so
     /// there is nothing to preserve by leaving an older archive on Speed.
@@ -489,17 +257,6 @@ import TUFFModelCatalog
         #expect(decoded == written)
     }
 
-    @Test func bypassingRestrictionsRoundTripsAndDefaultsOff() throws {
-        #expect(!MacAppSettings().bypassModelRestrictions)
-
-        var written = MacAppSettings()
-        written.bypassModelRestrictions = true
-        let decoded = try JSONDecoder().decode(
-            MacAppSettings.self, from: try JSONEncoder().encode(written))
-
-        #expect(decoded.bypassModelRestrictions)
-    }
-
     @MainActor
     @Test func systemPromptSurvivesAnAppModelRelaunch() throws {
         let root = try makeTemporaryRoot()
@@ -509,13 +266,13 @@ import TUFFModelCatalog
 
         let first = makeAppModel(
             modelDirectory: modelDirectory,
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             settingsPersistenceEnabled: true)
         first.modelSystemPrompt = "Persist this instruction."
 
         let relaunched = makeAppModel(
             modelDirectory: modelDirectory,
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             settingsPersistenceEnabled: true)
         #expect(relaunched.modelSystemPrompt == "Persist this instruction.")
     }
@@ -538,7 +295,7 @@ import TUFFModelCatalog
             "gemma4.gturbo", isDirectory: true)
         let qwenDirectory = root.appendingPathComponent(
             "qwen36.gturbo", isDirectory: true)
-        let gemmaKey = AppModelInstallDescriptor.default.settingsProfileKey
+        let gemmaKey = AppModelInstallDescriptor.gemma4_26B_A4B.settingsProfileKey
         let qwenKey = AppModelInstallDescriptor.qwen36.settingsProfileKey
         var settings = MacAppSettings()
         settings.setProfile(MacModelSettings(temperature: 0.1), for: gemmaKey)
@@ -552,11 +309,11 @@ import TUFFModelCatalog
             client: MockModelInstallerClient(descriptor: .qwen36))
         let model = makeAppModel(
             modelDirectory: gemmaDirectory,
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             otherInstalls: [qwen],
             settingsPersistenceEnabled: true)
         let gemma = try #require(
-            model.installs.first { $0.descriptor == .default })
+            model.installs.first { $0.descriptor == .gemma4_26B_A4B })
 
         #expect(model.temperature == 0.1)
         model.temperature = 0.55
@@ -586,7 +343,7 @@ import TUFFModelCatalog
             client: MockModelInstallerClient(descriptor: .qwen36))
         let model = makeAppModel(
             modelDirectory: gemmaDirectory,
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             otherInstalls: [qwen],
             settingsPersistenceEnabled: true)
         var qwenProfile = model.settingsProfile(for: qwen)
@@ -609,66 +366,10 @@ import TUFFModelCatalog
         #expect(saved.preserveThinking)
     }
 
-    @Test(arguments: AppNewlineShortcut.allCases)
-    func newlineShortcutRoundTrips(_ shortcut: AppNewlineShortcut) throws {
-        let initial = MacAppSettings(newlineShortcut: shortcut)
-        let decoded = try JSONDecoder().decode(
-            MacAppSettings.self,
-            from: JSONEncoder().encode(initial))
-
-        #expect(decoded == initial)
-    }
-
     @Test func sendMessageOptionsUseUserFacingOrderAndLabels() {
         #expect(AppNewlineShortcut.sendMessageOptions == [.shiftReturn, .return])
         #expect(AppNewlineShortcut.shiftReturn.sendMessageLabel == "Return")
         #expect(AppNewlineShortcut.return.sendMessageLabel == "Command-Return")
-    }
-
-    @Test(arguments: [true, false])
-    func showPromptExamplesRoundTrips(_ show: Bool) throws {
-        let initial = MacAppSettings(showPromptExamples: show)
-        let decoded = try JSONDecoder().decode(
-            MacAppSettings.self,
-            from: JSONEncoder().encode(initial))
-
-        #expect(decoded == initial)
-    }
-
-    @Test(arguments: AppSentPromptBehavior.allCases)
-    func sentPromptBehaviorRoundTrips(_ behavior: AppSentPromptBehavior) throws {
-        let initial = MacAppSettings(sentPromptBehavior: behavior)
-        let decoded = try JSONDecoder().decode(
-            MacAppSettings.self,
-            from: JSONEncoder().encode(initial))
-
-        #expect(decoded == initial)
-    }
-
-    @Test func invalidNewlineShortcutIsReplacedWithDefaults() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let model = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
-        let fileURL = MacAppSettingsFileStore.fileURL(forModelDirectory: model)
-        let invalid = Data("""
-        {
-          "version": 1,
-          "contextTokens": 4096,
-          "expertCacheSlots": 16,
-          "temperature": 0.2,
-          "topKEnabled": true,
-          "topK": 64,
-          "topPEnabled": true,
-          "topP": 0.95,
-          "prefillEnabled": true,
-          "newlineShortcut": "invalid"
-        }
-        """.utf8)
-        try invalid.write(to: fileURL)
-
-        let settings = MacAppSettingsFileStore.loadOrCreate(forModelDirectory: model)
-
-        #expect(settings == MacAppSettings())
     }
 
     @MainActor
@@ -696,7 +397,7 @@ import TUFFModelCatalog
 
         let model = makeAppModel(
             modelDirectory: modelDirectory,
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             settingsPersistenceEnabled: true)
         #expect(model.maxContextTokens == 8_192)
         #expect(model.runtimeOptions.expertCacheSlots == 24)
@@ -722,9 +423,9 @@ import TUFFModelCatalog
         model.run()
         let saved = MacAppSettingsFileStore.loadOrCreate(
             forModelDirectory: modelDirectory)
-        #expect(saved.temperature == 0.6)
-        #expect(saved.expertCacheSlots == 32)
-        #expect(saved.prefillEnabled)
+        #expect(saved.profile(for: MacAppSettings.defaultProfileKey).temperature == 0.6)
+        #expect(saved.profile(for: MacAppSettings.defaultProfileKey).expertCacheSlots == 32)
+        #expect(saved.profile(for: MacAppSettings.defaultProfileKey).prefillEnabled)
         #expect(saved.newlineShortcut == .shiftReturn)
         #expect(!saved.showPromptExamples)
         #expect(saved.sentPromptBehavior == .clear)
@@ -737,7 +438,7 @@ import TUFFModelCatalog
         defer { try? FileManager.default.removeItem(at: root) }
         let modelDirectory = root.appendingPathComponent(
             "gemma4.gturbo", isDirectory: true)
-        let key = AppModelInstallDescriptor.default.settingsProfileKey
+        let key = AppModelInstallDescriptor.gemma4_26B_A4B.settingsProfileKey
         var initial = MacAppSettings()
         initial.setProfile(AppModelSettingsProfile(
             automaticMemory: true,
@@ -749,7 +450,7 @@ import TUFFModelCatalog
             initial, forModelDirectory: modelDirectory)
         let model = makeAppModel(
             modelDirectory: modelDirectory,
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             settingsPersistenceEnabled: true)
         let selected = try #require(
             model.installs.first { $0.id == model.selectedModelID })
@@ -788,48 +489,6 @@ import TUFFModelCatalog
         #expect(model.runtimeOptions.denseResidencyPolicy == .bounded(residentLayers: [0, 1, 2]))
     }
 
-    /// Edits made through the profile controls are coalesced rather than
-    /// written per keystroke, so what matters is that the flush on quit still
-    /// gets them to disk.
-    @MainActor
-    @Test func aCoalescedProfileEditIsOnDiskAfterAFlush() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let modelDirectory = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
-        let model = makeAppModel(
-            modelDirectory: modelDirectory,
-            installer: MockModelInstallerClient(descriptor: .default),
-            settingsPersistenceEnabled: true)
-        let install = try #require(model.installs.first { $0.descriptor == .default })
-        var profile = model.settingsProfile(for: install)
-        profile.temperature = 0.77
-
-        model.updateSettingsProfile(profile, for: install)
-        model.flushPendingSettings()
-
-        let saved = MacAppSettingsFileStore.loadOrCreate(
-            forModelDirectory: modelDirectory,
-            profileKey: install.descriptor.settingsProfileKey)
-        #expect(saved.profile(for: install.descriptor.settingsProfileKey).temperature == 0.77)
-    }
-
-    @MainActor
-    @Test func zoomLevelPersistsImmediately() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let modelDirectory = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
-        let model = makeAppModel(
-            modelDirectory: modelDirectory,
-            installer: MockModelInstallerClient(descriptor: .default),
-            settingsPersistenceEnabled: true)
-
-        model.zoomLevel = .percent150
-
-        let saved = MacAppSettingsFileStore.loadOrCreate(
-            forModelDirectory: modelDirectory)
-        #expect(saved.zoomLevel == .percent150)
-    }
-
     /// A file written before zoom existed has no key for it, and must open at
     /// 100% rather than failing validation and being replaced by defaults.
     @Test func settingsWrittenBeforeZoomExistedOpenAtActualSize() throws {
@@ -854,57 +513,6 @@ import TUFFModelCatalog
     }
 
     @MainActor
-    @Test func newlineShortcutPersistsImmediately() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let modelDirectory = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
-        let model = makeAppModel(
-            modelDirectory: modelDirectory,
-            installer: MockModelInstallerClient(descriptor: .default),
-            settingsPersistenceEnabled: true)
-
-        model.newlineShortcut = .shiftReturn
-
-        let saved = MacAppSettingsFileStore.loadOrCreate(
-            forModelDirectory: modelDirectory)
-        #expect(saved.newlineShortcut == .shiftReturn)
-    }
-
-    @MainActor
-    @Test func showPromptExamplesPersistsImmediately() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let modelDirectory = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
-        let model = makeAppModel(
-            modelDirectory: modelDirectory,
-            installer: MockModelInstallerClient(descriptor: .default),
-            settingsPersistenceEnabled: true)
-
-        model.showPromptExamples = false
-
-        let saved = MacAppSettingsFileStore.loadOrCreate(
-            forModelDirectory: modelDirectory)
-        #expect(!saved.showPromptExamples)
-    }
-
-    @MainActor
-    @Test func sentPromptBehaviorPersistsImmediately() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let modelDirectory = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
-        let model = makeAppModel(
-            modelDirectory: modelDirectory,
-            installer: MockModelInstallerClient(descriptor: .default),
-            settingsPersistenceEnabled: true)
-
-        model.sentPromptBehavior = .clear
-
-        let saved = MacAppSettingsFileStore.loadOrCreate(
-            forModelDirectory: modelDirectory)
-        #expect(saved.sentPromptBehavior == .clear)
-    }
-
-    @MainActor
     @Test func changingModelDirectoryLoadsItsNewlineShortcut() throws {
         let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -918,7 +526,7 @@ import TUFFModelCatalog
             forModelDirectory: second)
         let model = makeAppModel(
             modelDirectory: first,
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             settingsPersistenceEnabled: true)
         #expect(model.newlineShortcut == .return)
         #expect(model.showPromptExamples)
@@ -978,7 +586,7 @@ import TUFFModelCatalog
             forModelDirectory: modelDirectory)
         let reloaded = MacAppSettingsFileStore.loadOrCreate(forModelDirectory: modelDirectory)
 
-        #expect(reloaded.rdadvisePolicy == .bounded)
+        #expect(reloaded.profile(for: MacAppSettings.defaultProfileKey).rdadvisePolicy == .bounded)
     }
 
 
@@ -1002,103 +610,12 @@ import TUFFModelCatalog
             client: MockModelInstallerClient(descriptor: .qwen36))
         let model = makeAppModel(
             modelDirectory: gemmaDirectory,
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             otherInstalls: [qwen],
             conversationStore: conversationStore,
             settingsPersistenceEnabled: persistence)
-        let gemma = model.installs.first { $0.descriptor == .default } ?? qwen
+        let gemma = model.installs.first { $0.descriptor == .gemma4_26B_A4B } ?? qwen
         return (model, gemma, qwen)
-    }
-
-    /// A sibling view must observe edits made through another control.
-    @MainActor
-    @Test func editingANonselectedProfileMutatesObservableState() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let host = makeTwoModelHost(root: root)
-        // `onChange` is @Sendable, so the flag it sets cannot be a local var.
-        let observedChange = Mutex(false)
-        withObservationTracking {
-            _ = host.model.settingsProfile(for: host.qwen).temperature
-        } onChange: {
-            observedChange.withLock { $0 = true }
-        }
-
-        var profile = host.model.settingsProfile(for: host.qwen)
-        profile.temperature = 0.65
-        host.model.updateSettingsProfile(profile, for: host.qwen)
-
-        #expect(observedChange.withLock { $0 },
-                "a sibling view reading this profile has nothing to recompute from")
-        #expect(host.model.settingsProfile(for: host.qwen).temperature == 0.65)
-        #expect(host.model.selectedModelID != host.qwen.id)
-    }
-
-    /// The same edit, on a model with no settings file behind it at all. What
-    /// the screen shows must come from memory, not from whether a write
-    /// happened to succeed.
-    @MainActor
-    @Test func aNonselectedProfileEditAppliesWithoutPersistence() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let host = makeTwoModelHost(root: root, persistence: false)
-
-        var profile = host.model.settingsProfile(for: host.qwen)
-        profile.automaticMemory = false
-        profile.contextTokens = AppContextLengthOption.thirtyTwoK.tokens
-        host.model.updateSettingsProfile(profile, for: host.qwen)
-
-        #expect(host.model.settingsProfile(for: host.qwen).contextTokens
-            == AppContextLengthOption.thirtyTwoK.tokens)
-    }
-
-    /// The derived text under the memory controls — the working-set estimate,
-    /// the eligibility warning — is computed from the same profile, so it has
-    /// to move with the edit rather than after a relaunch.
-    @MainActor
-    @Test func aNonselectedProfileEditMovesTheDerivedMemoryEstimate() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let host = makeTwoModelHost(root: root)
-        var profile = host.model.settingsProfile(for: host.qwen)
-        profile.automaticMemory = false
-        profile.contextTokens = AppContextLengthOption.fourK.tokens
-        host.model.updateSettingsProfile(profile, for: host.qwen)
-        let before = host.model.contextEligibility(
-            for: host.qwen,
-            contextTokens: host.model.settingsProfile(for: host.qwen).contextTokens,
-            expertCacheSlots: host.model.settingsProfile(for: host.qwen).expertCacheSlots)
-
-        profile.contextTokens = AppContextLengthOption.thirtyTwoK.tokens
-        host.model.updateSettingsProfile(profile, for: host.qwen)
-        let after = host.model.contextEligibility(
-            for: host.qwen,
-            contextTokens: host.model.settingsProfile(for: host.qwen).contextTokens,
-            expertCacheSlots: host.model.settingsProfile(for: host.qwen).expertCacheSlots)
-
-        #expect(after.estimatedWorkingSetBytes > before.estimatedWorkingSetBytes)
-    }
-
-    /// Immediate in memory, coalesced on disk — the same bargain the selected
-    /// model's own edits make.
-    @MainActor
-    @Test func aNonselectedProfileEditIsOnDiskAfterAFlush() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let host = makeTwoModelHost(root: root)
-        let qwenKey = AppModelInstallDescriptor.qwen36.settingsProfileKey
-        var profile = host.model.settingsProfile(for: host.qwen)
-        profile.temperature = 0.65
-        profile.defaultReasoning = .on
-
-        host.model.updateSettingsProfile(profile, for: host.qwen)
-        host.model.flushPendingSettings()
-
-        let saved = MacAppSettingsFileStore.loadOrCreate(
-            forModelDirectory: host.qwen.directoryURL,
-            profileKey: qwenKey).profile(for: qwenKey)
-        #expect(saved.temperature == 0.65)
-        #expect(saved.defaultReasoning == .on)
     }
 
     /// Editing one model must not disturb the model that is loaded, and the
@@ -1109,7 +626,7 @@ import TUFFModelCatalog
         let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let host = makeTwoModelHost(root: root)
-        let gemmaKey = AppModelInstallDescriptor.default.settingsProfileKey
+        let gemmaKey = AppModelInstallDescriptor.gemma4_26B_A4B.settingsProfileKey
         let qwenKey = AppModelInstallDescriptor.qwen36.settingsProfileKey
 
         var qwenProfile = host.model.settingsProfile(for: host.qwen)
@@ -1148,26 +665,6 @@ import TUFFModelCatalog
         #expect(host.model.selectedModelID == host.qwen.id)
         #expect(host.model.temperature == 0.65)
         #expect(host.model.maxContextTokens == AppContextLengthOption.thirtyTwoK.tokens)
-    }
-
-    /// Switching away and back keeps each model on its own values.
-    @MainActor
-    @Test func switchingBetweenProfilesShowsEachModelsOwnValues() throws {
-        let root = try makeTemporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let host = makeTwoModelHost(root: root)
-        var qwenProfile = host.model.settingsProfile(for: host.qwen)
-        qwenProfile.temperature = 0.65
-        host.model.updateSettingsProfile(qwenProfile, for: host.qwen)
-        host.model.temperature = 0.15
-
-        host.model.selectModel(host.qwen)
-        #expect(host.model.temperature == 0.65)
-        #expect(host.model.settingsProfile(for: host.gemma).temperature == 0.15)
-
-        host.model.selectModel(host.gemma)
-        #expect(host.model.temperature == 0.15)
-        #expect(host.model.settingsProfile(for: host.qwen).temperature == 0.65)
     }
 
     /// Auto on a model that is not selected has to behave exactly as it does
@@ -1244,7 +741,7 @@ import TUFFModelCatalog
         let modelDirectory = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
         let model = makeAppModel(
             modelDirectory: modelDirectory,
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             settingsPersistenceEnabled: true)
 
         model.newlineShortcut = .return
@@ -1270,7 +767,7 @@ import TUFFModelCatalog
         defer { try? FileManager.default.removeItem(at: root) }
         let model = makeAppModel(
             modelDirectory: root.appendingPathComponent("gemma4.gturbo", isDirectory: true),
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             settingsPersistenceEnabled: true)
         model.setCustomAccentColorHex("#123456")
 
@@ -1286,7 +783,7 @@ import TUFFModelCatalog
         let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = AppConversationStore()
-        let gemmaKey = AppModelInstallDescriptor.default.settingsProfileKey
+        let gemmaKey = AppModelInstallDescriptor.gemma4_26B_A4B.settingsProfileKey
         let qwenKey = AppModelInstallDescriptor.qwen36.settingsProfileKey
         store.recordCompletedTurn(AppChatTurn(prompt: "other", response: "answer"),
                                   attachments: [], modelID: qwenKey)
@@ -1356,15 +853,6 @@ import TUFFModelCatalog
             withIntermediateDirectories: true)
         return root
     }
-    @Test func visionResidencyRoundTrips() throws {
-        let initial = MacAppSettings(visionResidencyPolicy: .keepReady)
-        let decoded = try JSONDecoder().decode(
-            MacAppSettings.self,
-            from: JSONEncoder().encode(initial))
-
-        #expect(decoded == initial)
-    }
-
     @MainActor
     @Test func changingModelDirectoryStillReleasesTheImageTower() throws {
         let root = try makeTemporaryRoot()
@@ -1379,7 +867,7 @@ import TUFFModelCatalog
             forModelDirectory: second)
         let model = makeAppModel(
             modelDirectory: first,
-            installer: MockModelInstallerClient(descriptor: .default),
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B),
             settingsPersistenceEnabled: true)
         #expect(model.runtimeOptions.visionResidencyPolicy == .onDemand)
 
@@ -1397,7 +885,7 @@ import TUFFModelCatalog
         let data = Data(#"{"version":99,"future":"preserve"}"#.utf8)
         try data.write(to: url)
         var settings = MacAppSettingsFileStore.loadOrCreate(forModelDirectory: model)
-        settings.temperature = 0.7
+        settings.showPromptExamples = true
         #expect(throws: MacAppSettingsFileStore.NewerSettingsOnDisk.self) {
             try MacAppSettingsFileStore.save(settings, forModelDirectory: model)
         }

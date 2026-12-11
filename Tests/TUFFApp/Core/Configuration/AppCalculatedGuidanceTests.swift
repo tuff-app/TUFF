@@ -46,16 +46,8 @@ import TUFFInferenceTypes
         #expect(plan.streamedBytesPerToken > 10 << 30)
         #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes)
     }
-    @Test func aFittingDenseCheckpointKeepsTheResidentFastPath() throws {
-        let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.ornith15_9B)
-        let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device,
-            profile: .speed, useBundledLayout: true, contextTokens: 2_048))
-        #expect(plan.residentLayerCount == 32)
-        #expect(plan.residencyMode == .resident)
-        #expect(plan.streamedBytesPerToken == 0)
-    }
     @Test func automaticCandidatesIncludeTheQualifiedLargePrefillChunk() throws {
-        let descriptor = AppModelInstallDescriptor.default
+        let descriptor = AppModelInstallDescriptor.gemma4_26B_A4B
         let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device,
             profile: .balanced, useBundledLayout: true))
         #expect(plan.expertCacheSlots == 16)

@@ -7,15 +7,6 @@ import TUFFModelCatalog
 /// tensor names, a channels-first patch embedding and, for 9B and 35B, a
 /// different repository from the text model.
 @Suite struct OrnithVisionSourceTests {
-    @Test func transformersNamesMapToThePacksNames() {
-        #expect(RepackPlanner.canonicalVisionName("model.visual.blocks.3.attn.qkv.weight")
-                == "vision_tower.blocks.3.attn.qkv.weight")
-        #expect(RepackPlanner.canonicalVisionName("vision_tower.merger.norm.weight")
-                == "vision_tower.merger.norm.weight")
-        #expect(RepackPlanner.canonicalVisionName("model.language_model.embed_tokens.weight")
-                == "model.language_model.embed_tokens.weight")
-    }
-
     /// `[out, channels, t, h, w]` becomes `[out, t, h, w, channels]`: every
     /// element lands where MLX's layout expects it.
     @Test func patchEmbeddingIsReorderedChannelsLast() throws {

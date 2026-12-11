@@ -8,8 +8,6 @@ import Testing
 /// so it is checked here against a CPU reference rather than skipped.
 @Suite struct VisionPortableGEMMTests {
 
-    private static let portable = ["TUFF_VISION_PORTABLE_GEMM": "1"]
-
     private static func values(_ count: Int, seed: UInt64) -> [Float] {
         var state = seed
         return (0..<count).map { _ in
@@ -52,7 +50,7 @@ import Testing
         let input = Self.values(m * k, seed: UInt64(m * 7 + k))
         let weights = Self.values(n * k, seed: UInt64(n * 13 + k))
         let output = try Self.buffer(context.device, [Float](repeating: -9, count: m * n))
-        let linear = try VisionLinearBF16(context: context, environment: Self.portable)
+        let linear = try VisionLinearBF16(context: context, portable: true)
         let cb = try #require(context.queue.makeCommandBuffer())
         linear.encode(commandBuffer: cb, input: try Self.buffer(context.device, input),
                       weights: try Self.buffer(context.device, weights), output: output,
@@ -78,7 +76,7 @@ import Testing
         let weights = Self.values(n * k, seed: 6)
         let total = heads * rowStride * padded
         let output = try Self.buffer(context.device, [Float](repeating: 0, count: total))
-        let linear = try VisionLinearBF16(context: context, environment: Self.portable)
+        let linear = try VisionLinearBF16(context: context, portable: true)
         let cb = try #require(context.queue.makeCommandBuffer())
         linear.encode(commandBuffer: cb, input: try Self.buffer(context.device, input),
                       weights: try Self.buffer(context.device, weights), output: output,
@@ -114,8 +112,7 @@ import Testing
         let weights = Self.values(n * k, seed: 9)
         let gate = Self.values(m * n, seed: 10).map { $0 * 4 }
         let output = try Self.buffer(context.device, gate)
-        let linear = try VisionLinearBF16(context: context, environment: Self.portable)
-        #expect(linear.supportsFusedGeGLU(n: n, k: k))
+        let linear = try VisionLinearBF16(context: context, portable: true)
         let cb = try #require(context.queue.makeCommandBuffer())
         linear.encode(commandBuffer: cb, input: try Self.buffer(context.device, input),
                       weights: try Self.buffer(context.device, weights), output: output,

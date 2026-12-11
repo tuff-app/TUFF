@@ -128,7 +128,7 @@ import TUFFDecodeProtocol
         #expect(runner.exposedPrefetchWaitMillisecondsPerToken == nil)
     }
 
-    @Test func terminalEventRoundTripPreservesDiagnosticsAndMemory() throws {
+    @Test func terminalAndPrefillEventsRoundTripWithDiagnosticsMemoryAndProgress() throws {
         var reads = ExpertReadMetrics()
         reads.demandReads = 2
         reads.demandBytes = 4096
@@ -170,28 +170,26 @@ import TUFFDecodeProtocol
         #expect(decoded.currentMemoryBytes == 2_000_000_000)
         #expect(decoded.peakMemoryBytes == 2_100_000_000)
         #expect(decoded.runner == runner)
-    }
 
-    @Test func prefillEventRoundTripPreservesProgress() throws {
-        let event = DecodeServiceEvent(
+        let prefill = DecodeServiceEvent(
             kind: .prefill,
             generationID: UUID(),
             sequence: 7,
             prefillDone: 128,
             prefillTotal: 514)
-        let pipe = Pipe()
-        try pipe.fileHandleForWriting.write(
-            contentsOf: DecodeFrameCodec.encode(event))
-        try pipe.fileHandleForWriting.close()
+        let prefillPipe = Pipe()
+        try prefillPipe.fileHandleForWriting.write(
+            contentsOf: DecodeFrameCodec.encode(prefill))
+        try prefillPipe.fileHandleForWriting.close()
 
-        let decoded = try DecodeFrameCodec.read(
+        let decodedPrefill = try DecodeFrameCodec.read(
             DecodeServiceEvent.self,
-            from: pipe.fileHandleForReading)
+            from: prefillPipe.fileHandleForReading)
 
-        #expect(decoded.kind == .prefill)
-        #expect(decoded.sequence == 7)
-        #expect(decoded.prefillDone == 128)
-        #expect(decoded.prefillTotal == 514)
+        #expect(decodedPrefill.kind == .prefill)
+        #expect(decodedPrefill.sequence == 7)
+        #expect(decodedPrefill.prefillDone == 128)
+        #expect(decodedPrefill.prefillTotal == 514)
     }
 
     @Test func decoderAcceptsAFrameSplitAcrossSingleByteWrites() throws {
@@ -216,7 +214,7 @@ import TUFFDecodeProtocol
         #expect(decoded.textDelta == "caf\u{00E9}")
     }
 
-    @Test func oversizedPayloadIsRejectedBeforeEncoding() {
+    @Test func oversizedPayloadIsRejectedBeforeEncodingAndBeforePayloadRead() throws {
         let request = DecodeGenerationRequest(
             prompt: String(repeating: "x", count: DecodeFrameCodec.maximumPayloadBytes + 1),
             maxNewTokens: 1,
@@ -226,9 +224,8 @@ import TUFFDecodeProtocol
         #expect(throws: DecodeFrameError.self) {
             _ = try DecodeFrameCodec.encode(request)
         }
-    }
 
-    @Test func oversizedFrameIsRejectedBeforePayloadRead() throws {
+        // And a frame that announces too much is refused before its payload is read.
         let pipe = Pipe()
         var count = UInt32(DecodeFrameCodec.maximumPayloadBytes + 1).littleEndian
         try pipe.fileHandleForWriting.write(contentsOf: withUnsafeBytes(of: &count) { Data($0) })
@@ -270,29 +267,12 @@ import TUFFDecodeProtocol
         #expect(decoded.history.first?.thinking == "reasoning")
     }
 
-    @Test func gptReasoningEffortRoundTrips() throws {
-        let request = DecodeGenerationRequest(
-            prompt: "solve",
-            maxNewTokens: 16,
-            maxContextTokens: 4_096,
-            reasoningEffort: .high,
-            temperature: 0)
-        let encoded = try DecodeFrameCodec.encode(request)
-        let pipe = Pipe()
-        try pipe.fileHandleForWriting.write(contentsOf: encoded)
-        try pipe.fileHandleForWriting.close()
-
-        let decoded = try DecodeFrameCodec.read(
-            DecodeGenerationRequest.self,
-            from: pipe.fileHandleForReading)
-        #expect(decoded.reasoningEffort == .high)
-    }
-
-    @Test func thinkingPreservationRoundTripsAndDefaultsOff() throws {
+    @Test func thinkingPreservationAndReasoningEffortRoundTripAndPreservationDefaultsOff() throws {
         let request = DecodeGenerationRequest(
             prompt: "continue",
             maxNewTokens: 16,
             maxContextTokens: 4_096,
+            reasoningEffort: .high,
             preserveThinking: true,
             temperature: 0)
         let encoded = try DecodeFrameCodec.encode(request)
@@ -304,6 +284,7 @@ import TUFFDecodeProtocol
             DecodeGenerationRequest.self,
             from: pipe.fileHandleForReading)
         #expect(decoded.preserveThinking)
+        #expect(decoded.reasoningEffort == .high)
 
         var legacyObject = try #require(
             JSONSerialization.jsonObject(with: JSONEncoder().encode(request))

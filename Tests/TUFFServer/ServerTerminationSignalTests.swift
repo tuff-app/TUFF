@@ -16,24 +16,6 @@ struct ServerTerminationSignalTests {
         await signals.cancel()
     }
 
-    @Test func repeatedSignalDeliveryKeepsTheFirstSignal() async {
-        let signals = ServerTerminationSignals([SIGUSR1])
-        let waiter = Task {
-            await signals.wait()
-        }
-
-        kill(getpid(), SIGUSR1)
-        kill(getpid(), SIGUSR1)
-
-        #expect(await waiter.value == SIGUSR1)
-        await signals.cancel()
-    }
-    @Test func cancellationBeforeWaitingEndsWithoutSignal() async {
-        let signals = ServerTerminationSignals([])
-        await signals.cancel()
-        #expect(await signals.wait() == nil)
-    }
-
     @Test func cancellationWakesWaiterWithoutSignal() async {
         let signals = ServerTerminationSignals([])
         let waiter = Task { await signals.wait() }

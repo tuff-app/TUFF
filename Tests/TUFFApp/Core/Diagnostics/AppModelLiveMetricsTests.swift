@@ -15,6 +15,7 @@ import Testing
     @MainActor
     @Test func tokenEventSwitchesToDecodeAndComputesRate() {
         let model = makeAppModel()
+        #expect(model.liveTokensPerSecond == 0)
         model.apply(.token(AppTokenEvent(
             index: 4, textDelta: " x", elapsedDecodeSeconds: 2.0)))
         #expect(model.phase == .decode)
@@ -22,12 +23,6 @@ import Testing
         #expect(model.liveElapsedDecodeSeconds == 2.0)
         #expect(model.liveTokensPerSecond == 2.5)
         #expect(model.liveMemoryBytes != nil)
-    }
-
-    @MainActor
-    @Test func liveRateIsZeroBeforeAnyToken() {
-        let model = makeAppModel()
-        #expect(model.liveTokensPerSecond == 0)
     }
 
     @MainActor
@@ -64,27 +59,5 @@ import Testing
         for _ in 0..<200 where model.isRunning {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
-    }
-
-    @MainActor
-    @Test func cancelKeepsPartialLiveMetrics() async {
-        let client = MockInferenceClient(response: "one two three four", tokenDelayNanos: 50_000_000)
-        let model = makeAppModel(client: client)
-        model.modelPathText = FileManager.default.temporaryDirectory.path
-        model.loadState = .ready(modelDirectory: FileManager.default.temporaryDirectory, loadSeconds: 1)
-        model.promptText = "go"
-        model.run()
-        for _ in 0..<400 where model.liveTokenCount == 0 {
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
-        let partial = model.liveTokenCount
-        model.cancel()
-        for _ in 0..<400 where model.isRunning {
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
-        #expect(!model.isRunning)
-        #expect(model.phase == .idle)
-        #expect(model.liveTokenCount >= partial && partial > 0)
-        #expect(model.error == .cancelled)
     }
 }

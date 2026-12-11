@@ -7,36 +7,7 @@ import TUFFRepackCore
 @Suite struct AppModelInstallTests {
 
   @MainActor
-  @Test func missingModelCanInstall() {
-    let installer = MockModelInstallerClient()
-    let directory = temporaryInstallPath("missing")
-    let model = makeAppModel(
-      modelDirectory: directory,
-      client: MockLifecycleInferenceClient(),
-      installer: installer)
-
-    #expect(!model.isModelInstalled)
-    #expect(model.requiresModelInstallation)
-    #expect(model.canInstallModel)
-  }
-
-  @MainActor
-  @Test func installedModelShowsLoadNotInstall() throws {
-    let directory = try makeCompleteModelInstall("installed")
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let model = makeAppModel(
-      modelDirectory: directory,
-      client: MockLifecycleInferenceClient(),
-      installer: MockModelInstallerClient())
-
-    #expect(model.isModelInstalled)
-    #expect(!model.requiresModelInstallation)
-    #expect(!model.canInstallModel)
-    #expect(model.canLoadModel)
-  }
-
-  @MainActor
-  @Test func checkAgainDetectsModelInstalledAfterLaunch() throws {
+  @Test func missingModelCanInstallAndCheckAgainDetectsItInstalledAfterLaunch() throws {
     let directory = try makeCompleteModelInstall("external-install")
     let stagedDirectory = directory.deletingLastPathComponent()
       .appendingPathComponent("staged-\(UUID().uuidString).gturbo")
@@ -46,7 +17,9 @@ import TUFFRepackCore
       client: MockLifecycleInferenceClient(),
       installer: MockModelInstallerClient())
 
+    #expect(!model.isModelInstalled)
     #expect(model.requiresModelInstallation)
+    #expect(model.canInstallModel)
     defer { try? FileManager.default.removeItem(at: directory) }
     try FileManager.default.moveItem(at: stagedDirectory, to: directory)
 
@@ -54,6 +27,7 @@ import TUFFRepackCore
 
     #expect(model.isModelInstalled)
     #expect(!model.requiresModelInstallation)
+    #expect(!model.canInstallModel)
     #expect(model.canLoadModel)
   }
 
@@ -76,19 +50,6 @@ import TUFFRepackCore
   }
 
   @MainActor
-  @Test func defaultInstallDescriptorMatchesPinnedAudit() {
-    let descriptor = AppModelInstallDescriptor.default
-    #expect(descriptor.displayName == "Gemma 4 26B-A4B Q4")
-    #expect(descriptor.repoID == "mlx-community/gemma-4-26b-a4b-it-4bit")
-    #expect(descriptor.revision == "0d77464eeb233a2da68ebf9d7dc4edaac7db956d")
-    #expect(descriptor.sourceIndexSHA256 == "bf198c9f5ea6462addca1966e5dd669c407537a876e82cf06db9084c5c850b13")
-    #expect(descriptor.approximateDownloadBytes == 14_620_479_420)
-    #expect(descriptor.installedBytes == 14_291_921_884)
-    #expect(descriptor.rangeStagingBytes == 128 << 20)
-    #expect(descriptor.requiredFreeBytes == 15_499_881_436 + descriptor.engineInstallationTemporaryBytes)
-  }
-
-  @MainActor
   @Test func insufficientSpaceDisablesInstallAndExposesShortfall() {
     let requirement = AppModelInstallRequirement(
       probePath: "/volume",
@@ -101,7 +62,6 @@ import TUFFRepackCore
       installer: installer)
 
     #expect(model.installReadiness == .insufficientSpace(requirement))
-    #expect(model.installRequirement?.shortfallBytes == 60)
     #expect(!model.canInstallModel)
   }
 
@@ -128,9 +88,6 @@ import TUFFRepackCore
         downloadedThisRunBytes: 3,
         totalBytes: 10)
     }
-    #expect(model.installDownloadedBytes == 4)
-    #expect(model.installTotalBytes == 10)
-    #expect(model.installProgressFraction == 0.4)
     #expect(model.presentation.label == "Downloading model")
     model.cancelInstall()
     try await waitUntil { model.installState == .cancelled }
@@ -197,11 +154,10 @@ import TUFFRepackCore
     }
 
     #expect(model.canInstallModel)
-    #expect(model.canDiscardModelDownload)
   }
 
   @MainActor
-  @Test func diskFailureCanResumeAfterSpaceRecheck() async throws {
+  @Test func diskFailureCanResumeAfterSpaceRecheckAndKeepsExactShortfall() async throws {
     let directory = temporaryInstallPath("disk-resume")
     let paths = try makeSavedDownload(at: directory)
     defer { cleanUpSavedDownload(paths) }
@@ -224,12 +180,30 @@ import TUFFRepackCore
     model.recheckModelAtCurrentLocation()
 
     #expect(model.canInstallModel)
-    #expect(model.canDiscardModelDownload)
+
+    // With nothing saved to resume, the failure keeps the exact requirement
+    // and shortfall.
+    let fresh = makeAppModel(
+      modelDirectory: temporaryInstallPath("disk-failure"),
+      client: MockLifecycleInferenceClient(),
+      installer: MockModelInstallerClient(failure: error))
+    fresh.installModel()
+
+    try await waitUntil {
+      if case .failed = fresh.installState { return true }
+      return false
+    }
+
+    let expected = AppModelInstallRequirement(
+      probePath: "/volume",
+      requiredBytes: 120,
+      availableBytes: 45)
+    #expect(fresh.installReadiness == .insufficientSpace(expected))
   }
 
   @MainActor
   @Test func invalidSavedDownloadsRemainDiscardOnly() throws {
-    let descriptor = AppModelInstallDescriptor.default
+    let descriptor = AppModelInstallDescriptor.gemma4_26B_A4B
     for incompatible in [false, true] {
       let directory = temporaryInstallPath(
         incompatible ? "incompatible-checkpoint" : "corrupt-checkpoint")
@@ -256,38 +230,11 @@ import TUFFRepackCore
         installer: RepackModelInstallerClient(descriptor: descriptor))
 
       #expect(!model.canInstallModel)
-      #expect(model.canDiscardModelDownload)
       guard case .failed = model.installReadiness else {
         Issue.record("invalid checkpoint did not fail readiness")
         continue
       }
     }
-  }
-
-  @MainActor
-  @Test func diskFailureKeepsExactRequirementAndShortfall() async throws {
-    let error = RepackError.diskSpaceInsufficient(
-      path: "/volume",
-      required: 120,
-      available: 45)
-    let installer = MockModelInstallerClient(failure: error)
-    let model = makeAppModel(
-      modelDirectory: temporaryInstallPath("disk-failure"),
-      client: MockLifecycleInferenceClient(),
-      installer: installer)
-    model.installModel()
-
-    try await waitUntil {
-      if case .failed = model.installState { return true }
-      return false
-    }
-
-    let expected = AppModelInstallRequirement(
-      probePath: "/volume",
-      requiredBytes: 120,
-      availableBytes: 45)
-    #expect(model.installReadiness == .insufficientSpace(expected))
-    #expect(model.installRequirement?.shortfallBytes == 75)
   }
 
   @MainActor

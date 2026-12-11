@@ -39,20 +39,4 @@ import TUFFValidationSupport
         #expect(relErr < Tolerance.identity,
                 "D=\(d): relErr=\(relErr)")
     }
-
-    @Test("Reference handles zero-mean small magnitudes")
-    func smallMagnitudes() {
-        let x: [Float] = [1e-4, -1e-4, 2e-4, -2e-4, 1e-4, -1e-4, 2e-4, -2e-4]
-        let w: [Float] = Array(repeating: 1.0, count: x.count)
-        let y = RmsNormRef.apply(x: x, weight: w, eps: 1e-6)
-        #expect(y.count == x.count)
-        for v in y { #expect(v.isFinite) }
-    }
-
-    @Test("Reference rejects mismatched lengths")
-    func mismatchedLengthsTrap() async {
-        // Documentation-only: this would precondition-fail. We can't catch
-        // preconditions in Swift Testing, but we record the contract here.
-        let _ = (RmsNormRef.apply, "precondition on x.count == weight.count")
-    }
 }

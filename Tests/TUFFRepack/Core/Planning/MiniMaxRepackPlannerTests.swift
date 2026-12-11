@@ -41,15 +41,4 @@ import Testing
         #expect(arch.fullAttentionLayerMask == [UInt8](repeating: 1, count: 62))
         #expect(arch.partialRotaryFactor == 0.5)
     }
-
-    @Test func sourceTensorNamesSplitResidentAndStreamedExperts() {
-        #expect(RepackPlanner.classify(
-            "model.layers.7.block_sparse_moe.switch_mlp.gate_proj.weight",
-            numLayers: 62, family: .minimaxM2) == .routedExpert(role: "gate", layer: 7))
-        #expect(RepackPlanner.classify(
-            "model.layers.7.block_sparse_moe.e_score_correction_bias",
-            numLayers: 62, family: .minimaxM2) == .lmResident)
-        #expect(RepackPlanner.classify(
-            "lm_head.weight", numLayers: 62, family: .minimaxM2) == .lmResident)
-    }
 }

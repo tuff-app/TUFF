@@ -19,12 +19,4 @@ import TUFFAppCore
             #expect(ModelCatalogGroup.legacy.contains(descriptor) == descriptor.isLegacy)
         }
     }
-
-    /// Empty sections should not replace the current catalog groups.
-    @Test func theShippedCatalogueUsesBothGroups() {
-        for group in ModelCatalogGroup.allCases {
-            #expect(AppModelInstallDescriptor.catalog.contains { group.contains($0) },
-                    "\(group.title) is empty in the shipped catalogue")
-        }
-    }
 }

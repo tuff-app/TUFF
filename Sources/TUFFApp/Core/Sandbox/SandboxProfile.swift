@@ -34,13 +34,6 @@ enum SandboxProfile: String, Sendable, Equatable {
         }
     }
 
-    /// A phrase for messages.
-    var title: String {
-        switch self {
-        case .web: "web sandbox"
-        case .files: "file sandbox"
-        }
-    }
 }
 
 /// A folder mounted read-only into the files sandbox at `/files/<id>`.

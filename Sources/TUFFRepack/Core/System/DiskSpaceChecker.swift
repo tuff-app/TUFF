@@ -14,9 +14,6 @@ public struct DiskSpaceRequirement: Equatable, Sendable {
 
     public var canInstall: Bool { availableBytes >= requiredBytes }
 
-    public var shortfallBytes: UInt64 {
-        requiredBytes > availableBytes ? requiredBytes - availableBytes : 0
-    }
 }
 
 public enum DiskSpaceChecker {

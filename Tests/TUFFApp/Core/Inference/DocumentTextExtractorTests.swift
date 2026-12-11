@@ -18,33 +18,28 @@ struct DocumentTextExtractorTests {
         let document = try DocumentTextExtractor.extract(from: url)
         #expect(document.text == "# Title\n\nBody text.")
         #expect(document.displayName.hasSuffix("notes.md"))
-    }
 
-    @Test("extensionless plain-text files are accepted")
-    func readsExtensionlessPlainText() throws {
-        let url = try write("Build instructions", as: "README")
-        defer { try? FileManager.default.removeItem(at: url) }
+        // Extensionless plain-text files are accepted too.
+        let readme = try write("Build instructions", as: "README")
+        defer { try? FileManager.default.removeItem(at: readme) }
 
-        #expect(DocumentTextExtractor.canExtract(from: url))
-        #expect(try DocumentTextExtractor.extract(from: url).text
+        #expect(DocumentTextExtractor.canExtract(from: readme))
+        #expect(try DocumentTextExtractor.extract(from: readme).text
                 == "Build instructions")
     }
 
-    @Test("an unsupported type is refused by name")
-    func refusesUnsupportedType() throws {
-        let url = try write("binary-ish", as: "model.safetensors")
-        defer { try? FileManager.default.removeItem(at: url) }
+    @Test("an unsupported type is refused by name, and an empty file rather than attached as nothing")
+    func refusesUnsupportedTypeAndEmptyFile() throws {
+        let unsupported = try write("binary-ish", as: "model.safetensors")
+        defer { try? FileManager.default.removeItem(at: unsupported) }
         #expect(throws: DocumentExtractionError.self) {
-            try DocumentTextExtractor.extract(from: url)
+            try DocumentTextExtractor.extract(from: unsupported)
         }
-    }
 
-    @Test("an empty file is refused rather than attached as nothing")
-    func refusesEmptyFile() throws {
-        let url = try write("   \n\n  ", as: "blank.txt")
-        defer { try? FileManager.default.removeItem(at: url) }
+        let blank = try write("   \n\n  ", as: "blank.txt")
+        defer { try? FileManager.default.removeItem(at: blank) }
         #expect(throws: DocumentExtractionError.self) {
-            try DocumentTextExtractor.extract(from: url)
+            try DocumentTextExtractor.extract(from: blank)
         }
     }
 
@@ -82,44 +77,36 @@ struct DocumentTextExtractorTests {
         #expect(long.estimatedTokens == 1_000)
     }
 
-    /// The open panel offers `public.plain-text`, because `.txt` is that type,
-    /// so anything conforming to it can be chosen. The extractor has to accept
-    /// the same set or the panel offers files it then refuses.
-    @Test("plain-text files beyond the named list are accepted")
-    func acceptsAnyPlainTextFile() {
+    /// Which files the extractor accepts, as one table.
+    @Test("plain text and the named extensions are accepted, markup and binary documents refused")
+    func acceptsPlainTextAndRefusesTheRest() {
+        // The open panel offers `public.plain-text`, because `.txt` is that type,
+        // so anything conforming to it can be chosen. The extractor has to accept
+        // the same set or the panel offers files it then refuses.
         for name in ["Model.swift", "server.log", "build.py", "run.sh", "main.c"] {
             #expect(DocumentTextExtractor.canExtract(
                 from: URL(fileURLWithPath: "/tmp/\(name)")),
                     "\(name) is plain text and the panel will offer it")
         }
-    }
 
-    /// Markup containers conform to `public.text` but not to `public.plain-text`.
-    /// Reading one as UTF-8 would hand the model its markup and call it the
-    /// document, so the boundary is drawn at plain text.
-    @Test("markup and binary documents are still refused")
-    func refusesNonPlainTextDocuments() {
+        // Markup containers conform to `public.text` but not to `public.plain-text`.
+        // Reading one as UTF-8 would hand the model its markup and call it the
+        // document, so the boundary is drawn at plain text.
         for name in ["notes.rtf", "page.html", "data.xml", "report.docx",
                      "deck.key", "sheet.pages"] {
             #expect(!DocumentTextExtractor.canExtract(
                 from: URL(fileURLWithPath: "/tmp/\(name)")),
                     "\(name) is not plain text and must not be read as UTF-8")
         }
-    }
 
-    /// The named extensions carry types that are not plain text — JSON and YAML
-    /// among them — so the list is load-bearing rather than documentation.
-    @Test("the named extensions are accepted whatever their type says")
-    func acceptsEveryNamedExtension() {
+        // The named extensions carry types that are not plain text, JSON and YAML
+        // among them, so the list is load-bearing rather than documentation.
         for ext in DocumentTextExtractor.supportedExtensions {
             #expect(DocumentTextExtractor.canExtract(
                 from: URL(fileURLWithPath: "/tmp/file.\(ext)")))
         }
-    }
 
-    /// Whatever the panel offers, the extractor must accept.
-    @Test("every offered content type is one the extractor reads")
-    func theOpenPanelOffersNothingItWouldRefuse() {
+        // Whatever the panel offers, the extractor must accept.
         for type in DocumentTextExtractor.allowedContentTypes {
             guard let ext = type.preferredFilenameExtension as String? else {
                 continue

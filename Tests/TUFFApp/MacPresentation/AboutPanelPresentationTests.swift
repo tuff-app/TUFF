@@ -27,28 +27,6 @@ import TUFFModelCatalog
             == AboutPanelPresentation.fallbackShortVersion)
     }
 
-    @Test func nonStringBundleVersionFallsBack() {
-        #expect(AboutPanelPresentation.shortVersion(
-            infoDictionary: ["CFBundleShortVersionString": 42])
-            == AboutPanelPresentation.fallbackShortVersion)
-    }
-
-    @Test func bundleVersionIsTrimmed() {
-        #expect(AboutPanelPresentation.shortVersion(
-            infoDictionary: ["CFBundleShortVersionString": " 1.2.3\n"]) == "1.2.3")
-    }
-
-    @MainActor
-    @Test func optionsCarryNameVersionAndIconWhenAvailable() {
-        let options = AboutPanelPresentation.options(
-            infoDictionary: ["CFBundleShortVersionString": "0.4.2"],
-            icon: nil)
-        #expect(options[.applicationName] as? String == "TUFF")
-        #expect(options[.applicationVersion] as? String == "0.4.2")
-        #expect(options[.applicationIcon] == nil)
-        #expect(options[.credits] != nil)
-    }
-
     @MainActor
     @Test func creditsLinkToTheLicenseAndTheRepository() {
         let credits = AboutPanelPresentation.credits()

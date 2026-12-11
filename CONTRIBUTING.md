@@ -14,12 +14,19 @@ bash Scripts/package_engines.sh dist/local-engines dist/local-private/signing-ke
 export TUFF_ENGINE_CATALOG_PATH="$PWD/dist/local-engines/engine-catalog.json"
 swift build -c release
 Scripts/test.sh                      # all Swift tests, serially
+Scripts/test.sh fast                 # app, server, installer, formats (no GPU)
+Scripts/test.sh gpu                  # Metal kernels and toy-model runners
+Scripts/test.sh models               # installed models, if you have them
+Scripts/test.sh security             # the command sandbox for real
 Scripts/test.sh --filter SuiteName   # one suite
 Scripts/check.sh --source-only       # tests plus every repo check
 ```
 
 Run tests through `Scripts/test.sh`; shared Metal state makes parallel runs
-flaky. Clone builds keep models and settings in `scratch/`. I build with
+flaky. A test that needs an installed model, a container or the network is
+switched on by its lane and shows as skipped otherwise. Gate such a test with
+`.enabled(if: laneProvides(...))` from `Tests/Support`; do not return early,
+because that counts as a pass. Clone builds keep models and settings in `scratch/`. I build with
 Xcode 27 and Swift 6.4.
 
 See [local 9.0 builds](docs/LOCAL_9.0.md) for isolated data, family engine

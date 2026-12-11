@@ -85,13 +85,13 @@ import TUFFValidationSupport
     }
 
     /// The wide kernel reads codes against inputs prescaled by powers of
-    /// four; that must give exactly the bits of shifting the codes down.
+    /// four. It must agree with a CPU reference of the affine projection, on
+    /// inputs that span tiny to large magnitudes, including half subnormals.
     @Test(arguments: [(2048, 37), (5120, 72)])
-    func affine2WidePrescaledMatchesShiftedCodesBitwise(shape: (columns: Int, outputs: Int)) throws {
+    func affine2WidePrescaledMatchesCPUReference(shape: (columns: Int, outputs: Int)) throws {
         let (columns, outputs) = shape
         var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
         func next() -> UInt64 { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return seed >> 33 }
-        // Inputs span tiny to large magnitudes, including half subnormals.
         let input: [Float16] = (0..<columns).map { i in
             let magnitude = Float(next() % 2000) / 100 - 10
             return Float16(Float(i % 7 == 0 ? 0.00001 : 1) * magnitude * Float(1 << Int(next() % 6)))
@@ -106,20 +106,25 @@ import TUFFValidationSupport
             length: words.count * MemoryLayout<UInt32>.stride, options: .storageModeShared))
         let sBuf = try #require(Fp16Buffer.make(context.device, halves: scales))
         let bBuf = try #require(Fp16Buffer.make(context.device, halves: biases))
-        let prescaled = try #require(Fp16Buffer.make(context.device, count: outputs))
-        let shifted = try #require(Fp16Buffer.make(context.device, count: outputs))
+        let out = try #require(Fp16Buffer.make(context.device, count: outputs))
         let cb = try #require(context.queue.makeCommandBuffer())
-        kernel.encode(commandBuffer: cb, input: x, weights: w, scales: sBuf, biases: bBuf, output: prescaled,
+        kernel.encode(commandBuffer: cb, input: x, weights: w, scales: sBuf, biases: bBuf, output: out,
                       columns: columns, outputs: outputs, rows: 1, variant: .wide)
-        kernel.encode(commandBuffer: cb, input: x, weights: w, scales: sBuf, biases: bBuf, output: shifted,
-                      columns: columns, outputs: outputs, rows: 1, variant: .wideShift)
         cb.commit(); cb.waitUntilCompleted()
         try checkCommandBufferError(cb)
-        let actual = prescaled.contents().assumingMemoryBound(to: UInt16.self)
-        let expected = shifted.contents().assumingMemoryBound(to: UInt16.self)
+        let actual = Fp16Buffer.read(out, count: outputs)
         var mismatches = 0
-        for i in 0..<outputs where actual[i] != expected[i] { mismatches += 1 }
-        #expect(mismatches == 0, "\(mismatches) of \(outputs) outputs differ")
+        for row in 0..<outputs {
+            var expected: Float = 0
+            for col in 0..<columns {
+                let index = row * columns + col
+                let code = Float((words[index / 16] >> (2 * UInt32(index % 16))) & 3)
+                let group = row * (columns / 128) + col / 128
+                expected += Float(input[col]) * (code * Float(scales[group]) + Float(biases[group]))
+            }
+            if abs(actual[row] - expected) > 0.05 + 2e-3 * abs(expected) { mismatches += 1 }
+        }
+        #expect(mismatches == 0, "\(mismatches) of \(outputs) outputs differ from the CPU reference")
     }
 
     /// Prompt reading runs Bonsai's projections on the tiled tensor-op

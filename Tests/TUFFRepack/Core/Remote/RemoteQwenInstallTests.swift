@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 import Testing
 
 @testable import TUFFRepackCore
@@ -80,58 +79,5 @@ extension RemotePayloadCopyTests {
       options: VerifyInstallOptions(inputGTurbo: remoteOutput))
     #expect(verify.unexpectedEntries.isEmpty)
     #expect(verify.fileCount > 0)
-  }
-
-  @Test func qwenCancellationPreservesCommittedRangesForResume() async throws {
-    let snapshotDir = tmpDirForRemote("qwen-snap-resume")
-    let output = tmpPathForRemote("qwen-remote-resume")
-    defer { cleanUpRemote([snapshotDir, output]) }
-    let snapshot = try SyntheticSnapshot.buildQwen(
-      at: snapshotDir,
-      seed: 0x99_1122_3344)
-
-    resetFakeHF()
-    FakeHFURLProtocol.files = try remoteFiles(
-      snapshotDir: snapshotDir,
-      snap: snapshot,
-      includeRequiredTokenizer: true,
-      includeOptionalTokenizer: false)
-    let seen = Mutex<[UInt64: Int]>([:])
-    let task = Task {
-      try await RemoteStreamingRepacker(
-        options: remoteOptions(outputDir: output, session: fakeHFSession())
-      ).run { progress in
-        guard case .copyingPayload(_, let downloaded, _) = progress,
-              downloaded > 0 else { return }
-        let count = seen.withLock {
-          $0[downloaded, default: 0] += 1
-          return $0[downloaded] ?? 0
-        }
-        if count == 3 {
-          withUnsafeCurrentTask { $0?.cancel() }
-        }
-      }
-    }
-    await #expect(throws: CancellationError.self) {
-      _ = try await task.value
-    }
-
-    let checkpoint = try RemoteInstallCheckpoint.load(from: output + ".resume.json")
-    #expect(!checkpoint.completedRanges.isEmpty)
-
-    let result = try await RemoteStreamingRepacker(
-      options: remoteOptions(
-        outputDir: output,
-        session: fakeHFSession(),
-        resume: true)
-    ).run()
-    #expect(result.reusedBytes > 0)
-    #expect(result.downloadedThisRunBytes < result.remoteBytesToDownload)
-    let manifestPath = (output as NSString).appendingPathComponent("manifest.json")
-    #expect(FileManager.default.fileExists(atPath: manifestPath))
-    let manifest = try JSONSerialization.jsonObject(
-      with: Data(contentsOf: URL(fileURLWithPath: manifestPath))) as! [String: Any]
-    let arch = manifest["arch"] as! [String: Any]
-    #expect(arch["family"] as? String == "qwen36")
   }
 }

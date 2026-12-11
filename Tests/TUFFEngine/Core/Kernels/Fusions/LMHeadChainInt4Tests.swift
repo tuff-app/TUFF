@@ -150,7 +150,8 @@ import TUFFValidationSupport
         #expect(result == UInt32.max)
     }
 
-    @Test(arguments: [1024, 2048, 4096])
+    // The raw greedy test above runs 1,024 rows.
+    @Test(arguments: [4096])
     func greedyMatchesCPUReferenceAcrossVocabSizes(v: Int) throws {
         let d = 64
         let target = v - 3

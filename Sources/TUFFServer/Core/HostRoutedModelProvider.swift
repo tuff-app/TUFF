@@ -107,9 +107,24 @@ public final class HostRoutedModelProvider: ServerModelProvider {
         return OpenAIModelList(object: "list", data: models)
     }
 
+    /// What the `default` alias means: the configured model. A settings file
+    /// that still names the catalog default (which nobody may have chosen)
+    /// gets an installed model instead when that default is not installed.
+    /// Any other configured model that is missing keeps its clear error.
+    func defaultModelName() -> String {
+        let configured = settings.current.defaultModel
+        guard let descriptor = ServerInstalledModels.descriptor(named: configured),
+              descriptor.id == TUFFModelCatalog.default.id,
+              !installed.isInstalled(descriptor) else { return configured }
+        let fallback = TUFFModelCatalog.launchDefault {
+            installed.isInstalled($0) && installed.isEligible($0)
+        }
+        return installed.isInstalled(fallback) ? fallback.apiModelID : configured
+    }
+
     public func route(_ requestedModel: String) throws -> ServerRoutedModel {
         let name = requestedModel == Self.defaultModelAlias
-            ? settings.current.defaultModel : requestedModel
+            ? defaultModelName() : requestedModel
         if ["apple", AppleModelKind.onDevice.rawValue].contains(name) {
             let availability = appleAvailability()
             guard availability.canGenerate else { throw ServerRequestError.modelUnavailable(availability.label) }
@@ -149,7 +164,7 @@ public final class HostRoutedModelProvider: ServerModelProvider {
 
     public func health() async -> ServerHealth {
         let resident = await residentModels()
-        let defaultName = installed.descriptor(named: settings.current.defaultModel)?.apiModelID
+        let defaultName = installed.descriptor(named: defaultModelName())?.apiModelID
         let known = resident.filter { installed.descriptor(named: $0) != nil }
         return ServerHealth(
             mode: "router", vision: parserVisionCapability,
@@ -306,5 +321,12 @@ public final class HostRoutedModelProvider: ServerModelProvider {
             state.withLock { $0.idleDeadline = nil }
             return await releaseIdleModels()
         }
+    }
+}
+
+extension HostRoutedModelProvider {
+    /// The app's "Faster replies" switch, from the settings beside the models.
+    func fasterRepliesEnabled() -> Bool {
+        AppFasterRepliesSetting.isEnabled(modelsDirectory: installed.modelsRoot)
     }
 }

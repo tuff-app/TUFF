@@ -9,7 +9,6 @@ import TUFFRuntimeDescriptions
 import TUFFModelMetadata
 
 public actor TUFFHTTPServer {
-    public static let maximumBodyBytes = StreamingChatRequestBody.maximumWireBytes
     /// Accepted sockets are unbounded otherwise, and each one costs a file
     /// descriptor plus whatever its half-sent request has staged.
     public static let maximumConnections = 128
@@ -186,8 +185,6 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
         self.attachmentRoot = attachmentRoot
         self.childChannels = childChannels
     }
-
-    static let chatCompletionsPath = "/v1/chat/completions"
 
     static func requestPath(_ head: HTTPRequestHead) -> String {
         head.uri.split(separator: "?", maxSplits: 1,
@@ -687,7 +684,7 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
         if !completion.reasoning.isEmpty {
             message["reasoning_content"] = completion.reasoning
         }
-        let object: [String: Any] = [
+        var object: [String: Any] = [
             "id": id,
             "object": "chat.completion",
             "created": created,
@@ -700,6 +697,7 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
             "usage": usageObject(completion.usage),
             "tuff_timings_seconds": completion.timingSeconds,
         ]
+        if !completion.speculation.isEmpty { object["tuff_speculation"] = completion.speculation }
         writeJSON(context, status: .ok, object: object, reasoningMode: reasoningMode)
     }
 

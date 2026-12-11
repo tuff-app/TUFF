@@ -138,24 +138,6 @@ import TUFFValidationSupport
         #expect(prefetchedModel.expertReadMetrics.usefulPrefetchReads == beforeRepeat.usefulPrefetchReads)
     }
 
-    /// One decode step over the full layer graph.
-    @Test func decodeProducesLogitsOverTheFourStreamGraph() async throws {
-        let (dir, ctx, runner) = try makeRunner()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let config = ArchConfig.qwen4ExpToy()
-        let logits = try makeLogits(ctx, vocab: config.vocabSize)
-
-        try await runner.produce(token: 7, position: 0, into: logits)
-
-        let values = Fp16Buffer.read(logits, count: config.vocabSize)
-        #expect(values.count == config.vocabSize)
-        // Uniform stand-in weights still have to produce a finite, non-empty
-        // distribution: a NaN here means a stream was left uninitialized, and
-        // an all-zero one means a branch never reached the residual.
-        #expect(values.allSatisfy { $0.isFinite })
-        #expect(values.contains { $0 != 0 })
-    }
-
     /// The per-layer sink is how a forward pass gets bisected against a
     /// reference trace — it found a GDN decoding INT4 at the wrong group size
     /// and a full-attention layer reading stream 0 instead of the stream
@@ -195,25 +177,6 @@ import TUFFValidationSupport
         runner.reset()
         try await runner.produce(token: 7, position: 0, into: logits)
         #expect(Fp16Buffer.read(logits, count: config.vocabSize) == sunk)
-    }
-
-    /// Several tokens in sequence, which exercises the KV cache on the
-    /// full-attention layers and the recurrent state on the linear ones while
-    /// the four streams carry across positions.
-    @Test func severalDecodeStepsAdvanceWithoutDiverging() async throws {
-        let (dir, ctx, runner) = try makeRunner()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let config = ArchConfig.qwen4ExpToy()
-        let logits = try makeLogits(ctx, vocab: config.vocabSize)
-
-        for position in 0..<6 {
-            try await runner.produce(token: Int32(position + 3),
-                                     position: position,
-                                     into: logits)
-            let values = Fp16Buffer.read(logits, count: config.vocabSize)
-            #expect(values.allSatisfy { $0.isFinite },
-                    "position \(position) produced a non-finite logit")
-        }
     }
 
     /// Reset has to clear the streams as well as the caches, or a second

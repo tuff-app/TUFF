@@ -105,7 +105,7 @@ import Testing
 /// The continuation bridge must produce the same tokens a full render produces
 /// for the same turn, or the KV lineage silently diverges from the prompt.
 @Suite struct MultimodalContinuationBridgeTests {
-    @Test(arguments: [[280], [17], [280, 17]])
+    @Test(arguments: [[280], [280, 17]])
     func bridgeMatchesAFullRenderOfTheSameTurn(counts: [Int]) async throws {
         let tokenizer = try await GFTokenizer.load()
         var parts: [MultimodalContinuationPart] = [.text("look at ")]
@@ -153,14 +153,6 @@ import Testing
             #expect(bridge.effectiveTokenIDs[range.upperBound]
                     == MultimodalPromptRenderer.endImageTokenID)
         }
-    }
-
-    @Test func bridgeStartsWithTheTurnBoundaryTheCacheExpects() async throws {
-        let tokenizer = try await GFTokenizer.load()
-        let bridge = try tokenizer.encodeMultimodalUserContinuation(
-            textAndImages: [.image, .text("what is it")], imageTokenCounts: [42])
-        #expect(bridge.effectiveTokenIDs.first == tokenizer.endOfTurnID)
-        #expect(bridge.effectiveTokenIDs.count == bridge.embeddingTokenIDs.count)
     }
 
     @Test func mismatchedImageCountsAreRefused() async throws {

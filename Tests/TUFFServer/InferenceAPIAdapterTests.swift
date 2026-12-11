@@ -364,27 +364,6 @@ struct InferenceAPIAdapterTests {
         }
     }
 
-    @Test func adapterToolOnlyHistoryRendersWithHarmonyAndKeepsTheResult() throws {
-        let history: [[String: Any]] = [["role": "user", "content": "Hello"],
-            ["type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"],
-            ["type": "function_call_output", "call_id": "call_1", "output": "UNIQUE_RESULT_8491"]]
-        let decoded = try InferenceAPI.responses.request(data(["model": "fixture", "input": history]))
-        let validated = try OpenAIRequestValidator.validate(decoded, modelID: "fixture", dialect: .harmony)
-        let rendered = try HarmonyPromptRenderer().render(messages: validated.messages, currentDate: "2026-10-06")
-        #expect(rendered.contains("functions.lookup"))
-        #expect(rendered.contains("UNIQUE_RESULT_8491"))
-        let call = ParsedToolCall(id: "call_1", name: "lookup", arguments: .object([:]), argumentsJSON: "{}")
-        let wire = InferenceAdapterWire(api: .responses, id: "resp_fixture", model: "fixture", created: 0, dialect: .harmony)
-        _ = wire.event(.toolCall(call))
-        _ = wire.event(.toolCall(call))
-        #expect(throws: ServerRequestError.self) { try wire.validateCompletion() }
-        var unsafe = validated.messages
-        unsafe.insert(.init(role: .assistant, content: "After"), at: 2)
-        #expect(throws: GFTokenizerError.self) {
-            try HarmonyPromptRenderer().render(messages: unsafe, currentDate: "2026-10-06")
-        }
-    }
-
     @Test func gemmaMixedTextAndToolsAreRefusedAtAdmissionAndGeneration() async throws {
         let history: [[String: Any]] = [["role": "user", "content": "Hello"],
             ["role": "assistant", "content": "Before"],
@@ -410,28 +389,4 @@ struct InferenceAPIAdapterTests {
             try await server.shutdown()
         } catch { try? await server.shutdown(); throw error }
     }
-
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["TUFF_TEST_GEMMA_TOKENIZER"] != nil))
-    func installedGemmaTemplateKeepsAdmittedToolOnlyResult() async throws {
-        let path = try #require(ProcessInfo.processInfo.environment["TUFF_TEST_GEMMA_TOKENIZER"])
-        let tokenizer = try await GFTokenizer.load(from: URL(fileURLWithPath: path))
-        let payload: [String: Any] = ["model": "fixture", "input": [
-            ["role": "user", "content": "Look up Swift"],
-            ["type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"],
-            ["type": "function_call_output", "call_id": "call_1", "output": "UNIQUE_RESULT_8491"],
-            ["role": "user", "content": "Summarize"]]]
-        let decoded = try InferenceAPI.responses.request(data(payload))
-        try InferenceAPI.responses.validateNativeHistory(decoded, dialect: .gemma)
-        let validated = try OpenAIRequestValidator.validate(decoded, modelID: "fixture", dialect: .gemma)
-        let ids = try tokenizer.encodeToolChat(messages: validated.messages, tools: [])
-        let rendered = tokenizer.decode(ids, skipSpecialTokens: false)
-        #expect(rendered.contains("UNIQUE_RESULT_8491"))
-        #expect(rendered.contains("lookup"))
-        var unsafe = validated.messages
-        unsafe.insert(.init(role: .assistant, content: "AFTER_UNSAFE_8491"), at: 2)
-        let unsafeIDs = try tokenizer.encodeToolChat(messages: unsafe, tools: [])
-        let unsafeRendered = tokenizer.decode(unsafeIDs, skipSpecialTokens: false)
-        #expect(!unsafeRendered.contains("UNIQUE_RESULT_8491"))
-    }
-
 }

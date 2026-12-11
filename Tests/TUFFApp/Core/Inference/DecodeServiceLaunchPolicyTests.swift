@@ -18,14 +18,13 @@ import Testing
 
         #expect(message ==
             "decode service socket did not become ready: No such file or directory")
-    }
 
-    @Test func socketFailureIncludesKickstartDiagnosticWhenAvailable() {
-        let message = DecodeServiceInferenceClient.socketFailureMessage(
+        // The kickstart diagnostic follows it when there is one.
+        let withKickstart = DecodeServiceInferenceClient.socketFailureMessage(
             socketError: "No such file or directory",
             kickstartError: "Operation not permitted")
 
-        #expect(message ==
+        #expect(withKickstart ==
             "decode service socket did not become ready: No such file or directory; launchctl kickstart failed: Operation not permitted")
     }
 }

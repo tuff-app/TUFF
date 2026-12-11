@@ -152,6 +152,25 @@ import TUFFDecodeProtocol
         #expect(throws: ServerRequestError.unknownModel) { try p.route("bogus") }
         #expect(throws: ServerRequestError.self) { try provider(root, memory: 1 << 30).route("default") }
     }
+    /// A settings file that still names the catalog default, which is not
+    /// installed, serves an installed model; an explicit choice does not.
+    @Test func anUninstalledCatalogDefaultFallsBackToAnInstalledModel() throws {
+        let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
+        try install(TUFFModelCatalog.gemma4_E2B, root: root)
+        let refuse: HostServingLink.Connector = { throw PrivateServingIPCError.unsafeSocketPath }
+        func provider(defaultModel: String) -> HostRoutedModelProvider {
+            HostRoutedModelProvider(installed: .init(modelsRoot: root, device: .init(
+                unifiedMemoryBytes: 16 << 30, macOSMajorVersion: 26, appleSiliconGeneration: 2)),
+                settings: .init(url: nil, fallback: .init(defaultModel: defaultModel)),
+                link: HostServingLink(launching: refuse, existing: refuse),
+                appleAvailability: { .notSupported })
+        }
+        #expect(try provider(defaultModel: TUFFModelCatalog.default.selector).route("default").id
+            == TUFFModelCatalog.gemma4_E2B.apiModelID)
+        #expect(throws: ServerRequestError.self) {
+            try provider(defaultModel: TUFFModelCatalog.gemma4_E4B.selector).route("default")
+        }
+    }
     @Test func legacyManifestsUseTheRuntimesExactArchitectureResolution() throws {
         let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
         let p = provider(root)

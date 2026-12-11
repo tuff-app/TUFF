@@ -86,33 +86,32 @@ final class PrismHadamard {
 /// per-tensor signs and invoke the transform before each rotated projection.
 final class PrismAffine2 {
     enum Variant: String, CaseIterable {
-        case rows4, wide, split, wideShift
+        case rows4, wide
     }
 
     private let pipeline: MTLComputePipelineState
     private let widePipeline: MTLComputePipelineState
-    private let wideShiftPipeline: MTLComputePipelineState
-    private let splitPipeline: MTLComputePipelineState
     private let batchPipeline: MTLComputePipelineState
     private let gemmPipeline: MTLComputePipelineState
     private let embeddingPipeline: MTLComputePipelineState
     private let dualPipeline: MTLComputePipelineState
+    private let wideRowsPipeline: MTLComputePipelineState
     /// The tiled tensor-op matmul used for 8 or more token rows (prompt
     /// reading), when this GPU builds it. `TUFF_PRISM_GEMM=reference` keeps
     /// the simple 32 x 32 kernel, for comparisons.
     let tiledPrefill: MPPPrefillAffineQMM?
-    /// Single-row kernel choice; `TUFF_PRISM_GEMV` selects one for benchmarks.
-    static let defaultVariant = Variant(rawValue: ProcessInfo.processInfo.environment["TUFF_PRISM_GEMV"] ?? "") ?? .wide
+    /// Single-row kernel choice; `.rows4` is the fallback for column counts
+    /// that are not a multiple of 1024.
+    static let defaultVariant = Variant.wide
 
     init(context: MetalContext) throws {
         pipeline = try context.pipeline("prism_affine2_gemv")
         widePipeline = try context.pipeline("prism_affine2_gemv_wide")
-        wideShiftPipeline = try context.pipeline("prism_affine2_gemv_wide_shift")
-        splitPipeline = try context.pipeline("prism_affine2_gemv_split")
         batchPipeline = try context.pipeline("prism_affine2_batched")
         gemmPipeline = try context.pipeline("prism_affine2_gemm")
         embeddingPipeline = try context.pipeline("prism_affine2_embedding")
         dualPipeline = try context.pipeline("prism_affine2_gemv_dual")
+        wideRowsPipeline = try context.pipeline("prism_affine2_gemv_wide_rows")
         tiledPrefill = ProcessInfo.processInfo.environment["TUFF_PRISM_GEMM"] == "reference" ? nil
             : MPPPrefillAffineQMM(context: context, bits: 2, groupSize: 128, halfScales: true)
         precondition(pipeline.threadExecutionWidth == 32 && pipeline.maxTotalThreadsPerThreadgroup >= 256,
@@ -126,9 +125,48 @@ final class PrismAffine2 {
                 output: MTLBuffer, inputOffset: Int = 0, weightsOffset: Int = 0,
                 scalesOffset: Int = 0, biasesOffset: Int = 0, outputOffset: Int = 0,
                 columns: Int, outputs: Int, rows: Int, outputStride: Int? = nil,
-                variant: Variant = PrismAffine2.defaultVariant, allowTiledPrefill: Bool = true) {
+                variant: Variant = PrismAffine2.defaultVariant, allowTiledPrefill: Bool = true,
+                decodeExactRows: Bool = false) {
         let outputStride = outputStride ?? outputs
-        let variant = (variant == .wide || variant == .wideShift) && columns % 1024 != 0 ? Variant.rows4 : variant
+        let variant = variant == .wide && columns % 1024 != 0 ? Variant.rows4 : variant
+        if decodeExactRows, rows > 1 {
+            // Speculative verification: each token row gets exactly the
+            // arithmetic of the single-row kernel a decode step uses.
+            if variant == .wide {
+                var token = 0
+                while token < rows {
+                    let count = min(8, rows - token)
+                    guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+                    encoder.setComputePipelineState(wideRowsPipeline)
+                    encoder.setBuffer(input, offset: inputOffset + token * columns * 2, index: 0)
+                    encoder.setBuffer(weights, offset: weightsOffset, index: 1)
+                    encoder.setBuffer(scales, offset: scalesOffset, index: 2)
+                    encoder.setBuffer(biases, offset: biasesOffset, index: 3)
+                    encoder.setBuffer(output, offset: outputOffset + token * outputStride * 2, index: 4)
+                    var columnCount = UInt32(columns), outputCount = UInt32(outputs)
+                    var rowCount = UInt32(count), stride = UInt32(outputStride)
+                    encoder.setBytes(&columnCount, length: MemoryLayout<UInt32>.size, index: 5)
+                    encoder.setBytes(&outputCount, length: MemoryLayout<UInt32>.size, index: 6)
+                    encoder.setBytes(&rowCount, length: MemoryLayout<UInt32>.size, index: 7)
+                    encoder.setBytes(&stride, length: MemoryLayout<UInt32>.size, index: 8)
+                    encoder.dispatchThreadgroups(MTLSize(width: (outputs + 7) / 8, height: 1, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                    encoder.endEncoding()
+                    token += count
+                }
+            } else {
+                for token in 0..<rows {
+                    encode(commandBuffer: commandBuffer, input: input, weights: weights,
+                           scales: scales, biases: biases, output: output,
+                           inputOffset: inputOffset + token * columns * 2,
+                           weightsOffset: weightsOffset, scalesOffset: scalesOffset,
+                           biasesOffset: biasesOffset,
+                           outputOffset: outputOffset + token * outputStride * 2,
+                           columns: columns, outputs: outputs, rows: 1, variant: variant)
+                }
+            }
+            return
+        }
         precondition(columns > 0 && columns % 128 == 0 && outputs > 0 && rows > 0)
         precondition(columns <= Int(UInt32.max) && outputs <= Int(UInt32.max))
         precondition(rows <= Int(UInt32.max) / outputs)
@@ -156,8 +194,7 @@ final class PrismAffine2 {
         }
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
         encoder.setComputePipelineState(rows == 1
-            ? (variant == .wide ? widePipeline : variant == .wideShift ? wideShiftPipeline
-               : variant == .split ? splitPipeline : pipeline)
+            ? (variant == .wide ? widePipeline : pipeline)
             : (rows >= 8 ? gemmPipeline : batchPipeline))
         encoder.setBuffer(input, offset: inputOffset, index: 0)
         encoder.setBuffer(weights, offset: weightsOffset, index: 1)
@@ -169,13 +206,8 @@ final class PrismAffine2 {
         encoder.setBytes(&columnCount, length: MemoryLayout<UInt32>.size, index: 5)
         encoder.setBytes(&outputCount, length: MemoryLayout<UInt32>.size, index: 6)
         if rows == 1 {
-            if variant == .split {
-                encoder.dispatchThreadgroups(MTLSize(width: (outputs + 3) / 4, height: 1, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            } else {
-                encoder.dispatchThreadgroups(MTLSize(width: (outputs + 7) / 8, height: 1, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
-            }
+            encoder.dispatchThreadgroups(MTLSize(width: (outputs + 7) / 8, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
         } else {
             var rowCount = UInt32(rows), stride = UInt32(outputStride)
             encoder.setBytes(&rowCount, length: MemoryLayout<UInt32>.size, index: 7)
@@ -274,7 +306,41 @@ final class PrismFloatProjection {
         pipeline = try context.pipeline("prism_f32_gemv")
         dualPipeline = try context.pipeline("prism_f32_gemv_dual")
         rowsPipeline = try context.pipeline("prism_f32_gemv_rows")
+        dualRowsPipeline = try context.pipeline("prism_f32_gemv_dual_rows")
         precondition(pipeline.threadExecutionWidth == 32)
+    }
+
+    private let dualRowsPipeline: MTLComputePipelineState
+
+    /// `encodeDual` for token rows `inputStride` halves apart: the same
+    /// arithmetic per row, so verification matches a decode step. Row `t`
+    /// writes `outputs` floats at `t * outputs` of each output.
+    func encodeDualRows(commandBuffer: MTLCommandBuffer, input: MTLBuffer,
+                        weightA: TensorView, outputA: MTLBuffer,
+                        weightB: TensorView, outputB: MTLBuffer,
+                        columns: Int, outputs: Int, rows: Int, inputStride: Int) {
+        precondition(columns > 0 && columns % 128 == 0 && outputs > 0 && rows > 0)
+        precondition(inputStride >= columns && inputStride % 4 == 0)
+        for weight in [weightA, weightB] {
+            precondition(weight.dtype == 3 && Int(weight.shape.0) == outputs && Int(weight.shape.1) == columns)
+            precondition(Int(weight.offset) % 16 == 0)
+        }
+        precondition(input.length >= ((rows - 1) * inputStride + columns) * 2)
+        precondition(outputA.length >= rows * outputs * 4 && outputB.length >= rows * outputs * 4)
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        encoder.setComputePipelineState(dualRowsPipeline)
+        encoder.setBuffer(input, offset: 0, index: 0)
+        encoder.setBuffer(weightA.buffer, offset: Int(weightA.offset), index: 1)
+        encoder.setBuffer(weightB.buffer, offset: Int(weightB.offset), index: 2)
+        encoder.setBuffer(outputA, offset: 0, index: 3)
+        encoder.setBuffer(outputB, offset: 0, index: 4)
+        var c = UInt32(columns), n = UInt32(outputs), stride = UInt32(inputStride)
+        encoder.setBytes(&c, length: MemoryLayout<UInt32>.size, index: 5)
+        encoder.setBytes(&n, length: MemoryLayout<UInt32>.size, index: 6)
+        encoder.setBytes(&stride, length: MemoryLayout<UInt32>.size, index: 7)
+        encoder.dispatchThreadgroups(MTLSize(width: 2 * outputs, height: rows, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        encoder.endEncoding()
     }
 
     /// Two FP32 matrices with the same shape applied to one input row.

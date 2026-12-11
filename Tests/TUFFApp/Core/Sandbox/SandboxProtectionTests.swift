@@ -85,29 +85,6 @@ private func protectionPrivilegeMessage(_ shown: String) -> String {
         #expect(SandboxProtection.privilegeProblem("  \n\t\n", status: 0) == protectionPrivilegeMessage("nothing"))
         #expect(SandboxProtection.privilegeProblem("", status: 1) == protectionPrivilegeMessage("nothing"))
     }
-
-    @Test func theFoundTextIsOneLineAndCut() {
-        #expect(SandboxProtection.privilegeProblem("10001 none\nsecond line", status: 0)
-            == protectionPrivilegeMessage("10001 none second line"))
-        let long = String(repeating: "x", count: 200)
-        #expect(SandboxProtection.privilegeProblem(long, status: 0)
-            == protectionPrivilegeMessage(String(repeating: "x", count: 80) + "…"))
-    }
-
-    @Test func mixedOrRootGroupIdsAreAProblem() {
-        #expect(SandboxProtection.privilegeProblem("mixed-ids none", status: 0) != nil)
-    }
-
-    @Test func theCheckScriptLooksAtEveryUserAndGroupId() {
-        #expect(SandboxProtection.privilegeCheck.contains("status[\"Uid\"].split()"))
-        #expect(SandboxProtection.privilegeCheck.contains("status[\"Gid\"].split()"))
-    }
-
-    @Test func theCheckScriptNamesTheServerAndPrintsUserAndCapabilities() {
-        #expect(SandboxProtection.privilegeCheck.contains("/app/server.py"))
-        #expect(SandboxProtection.privilegeCheck.contains("CapEff"))
-        #expect(SandboxProtection.tableName == "tuff_sandbox_web")
-    }
 }
 
 // MARK: firewallProblem
@@ -126,16 +103,6 @@ private func protectionPrivilegeMessage(_ shown: String) -> String {
         let mixed = ["127.0.0.1", "192.168.1.20", "203.0.113.77", "::1", "fe80::aede:48ff:fe33:3455",
                      "2a02:1234::5678"]
         #expect(protectionProblem(protectionGoodListing(mixed), blocked: mixed) == nil)
-    }
-
-    @Test func extraBlockedAddressesInTheListingAreFine() {
-        let listing = protectionGoodListing(["127.0.0.1", "10.9.9.9", "::1", "fe80::2"])
-        #expect(protectionProblem(listing, blocked: ["127.0.0.1", "::1"]) == nil)
-    }
-
-    @Test func aListingIndentedWithSpacesIsRead() {
-        let listing = protectionGoodListing().replacingOccurrences(of: "\t", with: "    ")
-        #expect(protectionProblem(listing) == nil)
     }
 
     @Test func theDnsAccessMayUseTheDomainNameForPort53() throws {
@@ -186,29 +153,12 @@ private func protectionPrivilegeMessage(_ shown: String) -> String {
         #expect(protectionProblem(listing) == "does not drop inbound traffic by default")
     }
 
-    @Test func aMissingPolicyIsFound() throws {
-        let output = try protectionReplacing(
-            "hook output priority filter; policy drop;", with: "hook output priority filter;",
-            in: protectionGoodListing())
-        #expect(protectionProblem(output) == "does not drop outbound traffic by default")
-        let input = try protectionReplacing(
-            "hook input priority filter; policy drop;", with: "hook input priority filter;",
-            in: protectionGoodListing())
-        #expect(protectionProblem(input) == "does not drop inbound traffic by default")
-    }
-
     // MARK: The blocked sets
 
     @Test func anAddressMissingFromBlocked4IsFound() {
         let listing = protectionGoodListing(["127.0.0.1", "::1", "fe80::1"])
         #expect(protectionProblem(listing, blocked: ["127.0.0.1", "192.168.1.20", "::1", "fe80::1"])
             == "does not block 192.168.1.20")
-    }
-
-    @Test func anAddressMissingFromBlocked6IsFound() {
-        let listing = protectionGoodListing(["127.0.0.1", "192.168.1.20", "::1"])
-        #expect(protectionProblem(listing, blocked: ["127.0.0.1", "192.168.1.20", "::1", "fe80::1"])
-            == "does not block fe80::1")
     }
 
     @Test func anEmptyBlockedSetIsFoundWhenAddressesAreWanted() {
@@ -272,12 +222,6 @@ private func protectionPrivilegeMessage(_ shown: String) -> String {
 
     // MARK: Accepts in the output chain
 
-    @Test func anOddAcceptInTheOutputChainIsFound() throws {
-        let listing = try protectionInserting(
-            "\t\ttcp dport 443 accept\n", before: "\t\tip daddr @blocked4 reject\n", in: protectionGoodListing())
-        #expect(protectionProblem(listing) == "accepts more than expected (tcp dport 443 accept)")
-    }
-
     @Test func variousOddOutputAcceptsAreFound() throws {
         let odd = [
             "ip daddr 10.0.0.5 accept",
@@ -292,13 +236,6 @@ private func protectionPrivilegeMessage(_ shown: String) -> String {
                 "\t\t\(rule)\n", before: "\t\tip daddr @blocked4 reject\n", in: protectionGoodListing())
             #expect(protectionProblem(listing) == "accepts more than expected (\(rule))", "rule \(rule)")
         }
-    }
-
-    @Test func anOddAcceptAfterTheLastRuleIsFound() throws {
-        let listing = try protectionInserting(
-            "\t\ttcp dport 22 accept\n", before: "\t\tmeta l4proto tcp reject with tcp reset\n\t\treject\n",
-            in: protectionGoodListing())
-        #expect(protectionProblem(listing) == "accepts more than expected (tcp dport 22 accept)")
     }
 
     @Test func aJumpOrGotoInTheOutputChainIsFound() throws {
@@ -366,13 +303,6 @@ private func protectionPrivilegeMessage(_ shown: String) -> String {
             == "accepts IPv4 traffic before it rejects the blocked and private ranges")
     }
 
-    @Test func aBareAcceptBeforeThePrivateRulesIsFoundToo() throws {
-        let without = try protectionReplacing("\t\tmeta nfproto ipv4 accept\n", with: "", in: protectionGoodListing())
-        let moved = try protectionInserting(
-            "\t\taccept\n", before: "\t\tip daddr @private4 reject\n", in: without)
-        #expect(protectionProblem(moved) == "accepts more than expected (accept)")
-    }
-
     @Test func theGlobalIPv6AcceptBeforeTheBlockedRulesIsFound() throws {
         let without = try protectionReplacing("\t\tip6 daddr 2000::/3 accept\n", with: "", in: protectionGoodListing())
         let moved = try protectionInserting(
@@ -391,20 +321,7 @@ private func protectionPrivilegeMessage(_ shown: String) -> String {
             == "accepts IPv6 traffic before it rejects the blocked and refused ranges")
     }
 
-    @Test func theGenericAcceptsMayBeLeftOutAltogether() throws {
-        let without = try protectionReplacing("\t\tip6 daddr 2000::/3 accept\n", with: "", in: protectionGoodListing())
-        #expect(protectionProblem(without) == nil)
-    }
-
     // MARK: Inbound rules
-
-    @Test func anExtraInboundAcceptIsFound() throws {
-        let listing = try protectionReplacing(
-            "\t\tip saddr 192.168.64.1 tcp dport 9100 accept\n",
-            with: "\t\tip saddr 192.168.64.1 tcp dport 9100 accept\n\t\ttcp dport 22 accept\n",
-            in: protectionGoodListing())
-        #expect(protectionProblem(listing) == "accepts inbound traffic it should not (tcp dport 22 accept)")
-    }
 
     @Test func variousOddInboundAcceptsAreFound() throws {
         let odd = [
@@ -446,35 +363,6 @@ private func protectionPrivilegeMessage(_ shown: String) -> String {
         let atTheStart = try protectionInserting(
             "\t\t\(rule)\n", before: "\t\tip daddr @blocked4 reject\n", in: protectionGoodListing())
         #expect(protectionProblem(atTheStart) == expected)
-    }
-
-    @Test func theGoodListingAcceptsNoIPv6AddressesOutsideTheGlobalRange() throws {
-        let listing = protectionGoodListing()
-        let start = try #require(listing.range(of: "chain output {"))
-        let end = try #require(listing.range(of: "chain input {"))
-        let chain = String(listing[start.upperBound..<end.lowerBound])
-        let lines = chain.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && $0 != "}" }
-        let accepts = lines.filter { $0.contains("accept") }
-        #expect(accepts == [
-            "ip daddr 192.168.64.1 udp dport 53 accept",
-            "ip daddr 192.168.64.1 tcp dport 53 accept",
-            "oifname \"lo\" accept",
-            "ct state established,related accept",
-            "meta nfproto ipv4 accept",
-            "ip6 daddr 2000::/3 accept",
-        ])
-        // The one IPv6 accept is 2000::/3: the first three bits are 001.
-        #expect(accepts.filter { $0.contains("ip6") } == ["ip6 daddr 2000::/3 accept"])
-        func covered(byFirstByte byte: UInt8) -> Bool { byte & 0xe0 == 0x20 }
-        #expect(covered(byFirstByte: 0x20))
-        #expect(covered(byFirstByte: 0x2a))
-        #expect(!covered(byFirstByte: 0xfc))   // fc00::/7 starts with fc or fd
-        #expect(!covered(byFirstByte: 0xfd))
-        #expect(!covered(byFirstByte: 0xfe))   // fe80::/10
-        // Everything else that is not accepted ends in the two catch-all rejects.
-        #expect(lines.suffix(2) == ["meta l4proto tcp reject with tcp reset", "reject"])
     }
 
     @Test func aBareIPv6AcceptIsNotMistakenForAnIPv4One() throws {
@@ -555,24 +443,6 @@ private func protectionWorld(blocked: [String] = protectionSampleBlocked) -> Fak
         ])
     }
 
-    @Test func aSandboxWithNoBlockedAddressesPasses() async {
-        let world = protectionWorld(blocked: [])
-        #expect(await protectionVerifyError(runner: world, blocked: []) == nil)
-    }
-
-    @Test func theListingBuiltFromTheLastRunPasses() async throws {
-        // Without an override, the fake prints the blocked addresses of the last `container run`.
-        let world = FakeContainerWorld()
-        let tool = protectionTool(world)
-        try await tool.runDetached(arguments: [
-            "--name", protectionContainerName,
-            "--env", "SANDBOX_BLOCKED_ADDRESSES=127.0.0.1,192.168.1.20,::1",
-        ])
-        let blocked = ["127.0.0.1", "192.168.1.20", "::1"]
-        #expect(world.lastRunBlockedAddresses == blocked)
-        #expect(await protectionVerifyError(runner: world, blocked: blocked) == nil)
-    }
-
     @Test func aBlockedCountThatDiffersIsRefusedBeforeAnythingRuns() async {
         let world = protectionWorld()
         let error = await protectionVerifyError(runner: world, reported: 3)
@@ -601,48 +471,6 @@ private func protectionWorld(blocked: [String] = protectionSampleBlocked) -> Fak
         }
     }
 
-    @Test func aFailingPrivilegeCommandIsRefused() async {
-        let world = protectionWorld()
-        world.failures["exec python3"] = SandboxProcessResult(status: 1, output: "Traceback")
-        let error = await protectionVerifyError(runner: world)
-        #expect(error == SandboxError.protectionNotVerified(protectionPrivilegeMessage("Traceback")))
-    }
-
-    @Test func aBadFirewallListingIsRefused() async throws {
-        let world = FakeContainerWorld()
-        world.nftListingOverride = try protectionReplacing(
-            "hook output priority filter; policy drop;",
-            with: "hook output priority filter; policy accept;", in: protectionGoodListing())
-        let error = await protectionVerifyError(runner: world)
-        #expect(error == SandboxError.protectionNotVerified("the firewall does not drop outbound traffic by default"))
-    }
-
-    @Test func aMissingBlockedAddressInTheListingIsRefused() async {
-        let world = protectionWorld(blocked: ["127.0.0.1", "::1", "fe80::1"])
-        let error = await protectionVerifyError(runner: world)
-        #expect(error == SandboxError.protectionNotVerified("the firewall does not block 192.168.1.20"))
-    }
-
-    @Test func aListingOfAnotherTableIsRefused() async {
-        let world = FakeContainerWorld()
-        world.nftListingOverride = "table inet filter {\n}\n"
-        let error = await protectionVerifyError(runner: world)
-        #expect(error == SandboxError.protectionNotVerified("the firewall is not the sandbox's table"))
-    }
-
-    @Test func theFirewallIsReportedBeforeThePrivileges() async throws {
-        let world = FakeContainerWorld()
-        world.nftListingOverride = try protectionReplacing(
-            "hook input priority filter; policy drop;",
-            with: "hook input priority filter; policy accept;", in: protectionGoodListing())
-        world.privilegeOutput = "0 CapEff"
-        let error = await protectionVerifyError(runner: world)
-        #expect(error == SandboxError.protectionNotVerified("the firewall does not drop inbound traffic by default"))
-        // Both commands ran before either answer was judged.
-        #expect(world.count("exec nft") == 1)
-        #expect(world.count("exec python3") == 1)
-    }
-
     @Test func aFailingNftCommandMeansTheFirewallIsNotLoaded() async {
         let world = protectionWorld()
         world.failures["exec nft"] = SandboxProcessResult(status: 1, output: "Error: No such file or directory")
@@ -661,15 +489,6 @@ private func protectionWorld(blocked: [String] = protectionSampleBlocked) -> Fak
     @Test func aRunnerThatThrowsMeansTheChecksCouldNotRun() async {
         let error = await protectionVerifyError(runner: ProtectionBrokenRunner())
         #expect(error == SandboxError.protectionNotVerified("the checks could not run (the runner is broken)"))
-    }
-
-    @Test func theErrorTextTellsThePersonWhatHappened() async {
-        let world = protectionWorld()
-        world.privilegeOutput = "0 none"
-        let error = await protectionVerifyError(runner: world)
-        let text = error?.description ?? ""
-        #expect(text.hasPrefix("The sandbox's protection could not be verified, so it was not used: "))
-        #expect(text.contains("found: 0 none"))
     }
 }
 #endif

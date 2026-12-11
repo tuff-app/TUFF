@@ -21,7 +21,6 @@ public final class ModelInstallCoordinator: Identifiable {
     public private(set) var state: AppModelInstallState = .idle
     public private(set) var readiness: AppModelInstallReadiness = .checking
     public private(set) var installationStatus: AppModelInstallationStatus
-    public private(set) var etaPresentation: DownloadETAPresentation = .hidden
     public private(set) var etaText: String?
 
     /// Called on the main actor when an install completes, so the owner can
@@ -411,12 +410,10 @@ public final class ModelInstallCoordinator: Identifiable {
 
     private func resetETA() {
         etaEstimator.reset()
-        etaPresentation = .hidden
         etaText = nil
     }
 
     private func setETA(_ presentation: DownloadETAPresentation) {
-        etaPresentation = presentation
         etaText = DownloadETAFormatter.string(for: presentation)
     }
 }

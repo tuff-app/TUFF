@@ -8,8 +8,6 @@ change what I work on next.
 ## Known limits
 
 - **Search is untested on GPT-OSS 120B and MiniMax M2.7.**
-- **Small-block prefill is off by default** until it's shown to speed up real
-  requests.
 
 ## Next
 
@@ -22,7 +20,6 @@ change what I work on next.
 
 - **New models.** New MoE releases are a natural fit. Each one is a big job,
   but it splits into pieces.
-- **Multi-token prediction** for models that ship prediction heads.
 - **Safer page fetching**, using ideas from the sandboxed research tool in
   [Discussion #4](https://github.com/tuff-app/TUFF/discussions/4).
 

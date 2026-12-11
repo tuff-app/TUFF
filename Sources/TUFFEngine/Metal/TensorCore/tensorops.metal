@@ -769,92 +769,6 @@ TUFF_MPP_BF16_MM_KERNEL(mpp_prefill_bf16_mm_f16_m32, 32, 32)
 
 #undef TUFF_MPP_BF16_MM_KERNEL
 
-#if defined(TUFF_VISION_TENSOROPS)
-
-kernel void mpp_vision_linear_bf16(
-    device bfloat* activations [[buffer(0)]],
-    device const bfloat* weights [[buffer(1)]],
-    device bfloat* output [[buffer(2)]],
-    constant uint& M [[buffer(3)]],
-    constant uint& N [[buffer(4)]],
-    constant uint& K [[buffer(5)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint3 lid3 [[thread_position_in_threadgroup]],
-    uint3 threads3 [[threads_per_threadgroup]]) {
-    constexpr int tileM = 64;
-    constexpr int tileN = 32;
-    constexpr int tileK = 64;
-    constexpr auto descriptor = matmul2d_descriptor(
-        tileM, tileN, tileK, false, true, false);
-    matmul2d<descriptor, execution_simdgroups<4>> operation;
-
-    using device_bfloat_tensor = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
-    using threadgroup_bfloat_tensor = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
-    threadgroup bfloat weightTile[tileN * tileK];
-    threadgroup_bfloat_tensor tileB(
-        weightTile,
-        dextents<int32_t, 2>(tileK, tileN),
-        array<int32_t, 2>({1, tileK}));
-    // Extent is the K that remains, not a fixed tile: MPP clips loads to the
-    // declared extents, and that clipping is the only bound. `down_proj` passes
-    // K = 4304, which is 67 tiles plus 16, so a hardcoded 64 let the tail group
-    // read past each row — currently landing inside an unexplained 64-element
-    // pad in VisionScratch rather than crashing.
-    device_bfloat_tensor firstA(
-        activations,
-        dextents<int32_t, 2>(min(int32_t(tileK), int32_t(K)), M),
-        array<int32_t, 2>({1, int32_t(K)}));
-    auto firstTileA = firstA.slice(0, int32_t(tgid.y) * tileM);
-    auto accumulator = operation.get_destination_cooperative_tensor<
-        decltype(firstTileA), decltype(tileB), float>();
-    auto groupProduct = operation.get_destination_cooperative_tensor<
-        decltype(firstTileA), decltype(tileB), float>();
-    for (int element = 0; element < accumulator.get_capacity(); ++element) {
-        accumulator[element] = 0.0f;
-    }
-
-    const uint lid = lid3.x;
-    const uint threads = threads3.x;
-    for (uint group = 0; group < (K + tileK - 1u) / tileK; ++group) {
-        for (int element = 0; element < groupProduct.get_capacity(); ++element) {
-            groupProduct[element] = 0.0f;
-        }
-        for (uint linear = lid; linear < uint(tileN * tileK); linear += threads) {
-            const uint localN = linear / uint(tileK);
-            const uint localK = linear % uint(tileK);
-            const uint globalN = tgid.x * uint(tileN) + localN;
-            const uint globalK = group * uint(tileK) + localK;
-            weightTile[linear] = globalN < N && globalK < K
-                ? weights[globalN * K + globalK] : bfloat(0.0f);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        device_bfloat_tensor groupA(
-            activations + group * uint(tileK),
-            dextents<int32_t, 2>(
-                min(int32_t(tileK), int32_t(K) - int32_t(group) * int32_t(tileK)), M),
-            array<int32_t, 2>({1, int32_t(K)}));
-        auto tileA = groupA.slice(0, int32_t(tgid.y) * tileM);
-        operation.run(tileA, tileB, groupProduct);
-        for (int element = 0; element < accumulator.get_capacity(); ++element) {
-            accumulator[element] += groupProduct[element];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    for (int element = 0; element < accumulator.get_capacity(); ++element) {
-        if (!accumulator.is_valid_element(element)) continue;
-        const auto position = accumulator.get_multidimensional_index(element);
-        const uint globalN = tgid.x * uint(tileN) + uint(position[0]);
-        const uint globalM = tgid.y * uint(tileM) + uint(position[1]);
-        if (globalM < M && globalN < N) {
-            output[globalM * N + globalN] = bfloat(accumulator[element]);
-        }
-    }
-}
-
-#endif
-
 constant constexpr int kMPPAffineApple10TileM = 64;
 constant constexpr int kMPPAffineApple10TileN = 64;
 constant constexpr int kMPPAffineApple10TileK = 128;
@@ -1179,24 +1093,14 @@ constant constexpr int kVisionAttentionHeadDim = 80;
 constant constexpr int kVisionAttentionRealHeadDim = 72;
 
 /// `inputRowStride` is the per-head row count of the padded Q/K/V buffers, which
-/// may exceed `sequenceLength` when the projections write every padded GEMM row.
-/// `unpaddedOutputHeadDim` of 0 keeps the padded head-major output store; a
-/// nonzero value stores row-major `(row * numHeads + head) * headDim + lane`
-/// directly, which removes the separate unpad dispatch.
+/// may exceed `sequenceLength` because the projections write every padded GEMM
+/// row. Output is stored row-major, `(row * numHeads + head) * 72 + lane`.
 struct VisionAttentionLayout {
     uint inputRowStride;
-    uint unpaddedOutputHeadDim;
-    /// Softmax phase: 0 runs the original 16-thread serial phase; 1 spreads
-    /// max, exp and sum across all 128 threads, which makes the tile sum a tree
-    /// reduction and is therefore not bit-identical; 2 spreads max and exp but
-    /// keeps the tile sum sequential per query, which is bit-identical to 0.
-    uint parallelSoftmax;
     float scoreScale;
 };
 
-/// `PVOutputDim` is how many head lanes the PV matmul produces. Threadgroup
-/// memory is passed in because MSL forbids declaring it in a non-kernel function.
-template <int PVOutputDim>
+/// Threadgroup memory is declared in the kernel and passed in.
 inline void mpp_vision_attention_bf16_impl(
     device bfloat* Q, device bfloat* K, device bfloat* V, device bfloat* O,
     constant uint& sequenceLength,
@@ -1216,7 +1120,7 @@ inline void mpp_vision_attention_bf16_impl(
         false, true, false);
     constexpr auto pvDescriptor = matmul2d_descriptor(
         kVisionAttentionQueries,
-        PVOutputDim,
+        kVisionAttentionRealHeadDim,
         kVisionAttentionKeys,
         false, false, false);
     matmul2d<qkDescriptor, execution_simdgroups<4>> qkOperation;
@@ -1234,9 +1138,8 @@ inline void mpp_vision_attention_bf16_impl(
     const uint validQueries = min(
         uint(kVisionAttentionQueries), sequenceLength - queryStart);
 
-    const uint inputRows = layout.inputRowStride == 0u
-        ? sequenceLength : layout.inputRowStride;
-    const uint headBase = head * inputRows * uint(kVisionAttentionHeadDim);
+    const uint headBase =
+        head * layout.inputRowStride * uint(kVisionAttentionHeadDim);
     device_bfloat_tensor queryTensor(
         Q + headBase,
         dextents<int32_t, 2>(kVisionAttentionHeadDim, int32_t(sequenceLength)),
@@ -1247,7 +1150,7 @@ inline void mpp_vision_attention_bf16_impl(
         array<int32_t, 2>({1, int32_t(rowStride)}));
     device_bfloat_tensor valueTensor(
         V + headBase,
-        dextents<int32_t, 2>(PVOutputDim, int32_t(sequenceLength)),
+        dextents<int32_t, 2>(kVisionAttentionRealHeadDim, int32_t(sequenceLength)),
         array<int32_t, 2>({1, int32_t(rowStride)}));
     threadgroup_float_tensor weights(
         weightTile,
@@ -1294,10 +1197,11 @@ inline void mpp_vision_attention_bf16_impl(
 
         const uint visible = min(
             uint(kVisionAttentionKeys), sequenceLength - keyStart);
-        if (layout.parallelSoftmax != 0u) {
-            // Eight lanes per query, eight consecutive keys each. The lane groups
-            // sit inside one simdgroup, so an XOR butterfly over masks 1, 2 and 4
-            // reduces within a group without touching its neighbours.
+        {
+            // Eight lanes per query, eight consecutive keys each, find the tile
+            // max and write the weights. The lane groups sit inside one
+            // simdgroup, so an XOR butterfly over masks 1, 2 and 4 reduces
+            // within a group without touching its neighbours.
             constexpr uint keysPerLane =
                 uint(kVisionAttentionKeys) / 8u;
             const uint lane = uint(simdLane);
@@ -1315,81 +1219,33 @@ inline void mpp_vision_attention_bf16_impl(
             for (uint mask = 1u; mask < 8u; mask <<= 1) {
                 tileMax = max(tileMax, simd_shuffle_xor(tileMax, ushort(mask)));
             }
-            const float previousMax = rowMax[query];
-            const float previousSum = rowSum[query];
-            const float nextMax = max(previousMax, tileMax);
-            const float scale = previousSum > 0.0f
-                ? fast::exp(previousMax - nextMax)
-                : 0.0f;
-            // Mode 2 hands the running max to the serial summation threads, which
-            // own different queries than the lanes that computed it.
-            if (layout.parallelSoftmax == 2u && lane % 8u == 0u) {
+            const float nextMax = max(rowMax[query], tileMax);
+            // The summation threads below own different queries than the lanes
+            // that computed the running max, so it goes through threadgroup memory.
+            if (lane % 8u == 0u) {
                 nextMaxTile[query] = nextMax;
             }
-            float tileSum = 0.0f;
             for (uint offset = 0; offset < keysPerLane; ++offset) {
                 const uint key = keyBase + offset;
-                const float weight = query < validQueries && key < visible
+                weightTile[row + key] = query < validQueries && key < visible
                     ? fast::exp(scoreTile[row + key] - nextMax)
                     : 0.0f;
-                weightTile[row + key] = weight;
-                tileSum += weight;
             }
-            if (layout.parallelSoftmax == 1u) {
-                for (uint mask = 1u; mask < 8u; mask <<= 1) {
-                    tileSum += simd_shuffle_xor(tileSum, ushort(mask));
+            // Sum the weights in key order, one thread per query, so the tile
+            // sum is a sequential reduction rather than a tree.
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lid < uint(kVisionAttentionQueries)) {
+                const uint serialRow = lid * uint(kVisionAttentionKeys);
+                float serialSum = 0.0f;
+                for (uint key = 0; key < uint(kVisionAttentionKeys); ++key) {
+                    serialSum += weightTile[serialRow + key];
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                if (lane % 8u == 0u) {
-                    oldScale[query] = scale;
-                    rowSum[query] = previousSum * scale + tileSum;
-                    rowMax[query] = nextMax;
-                }
-            } else {
-                // Mode 2: the weights are already written, so re-sum them in the
-                // original key order. Identical addends in identical order keep
-                // this bit-identical to the serial phase.
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (lid < uint(kVisionAttentionQueries)) {
-                    const uint serialRow = lid * uint(kVisionAttentionKeys);
-                    float serialSum = 0.0f;
-                    for (uint key = 0; key < uint(kVisionAttentionKeys); ++key) {
-                        serialSum += weightTile[serialRow + key];
-                    }
-                    oldScale[lid] = rowSum[lid] > 0.0f
-                        ? fast::exp(rowMax[lid] - nextMaxTile[lid])
-                        : 0.0f;
-                    rowSum[lid] = rowSum[lid] * oldScale[lid] + serialSum;
-                    rowMax[lid] = nextMaxTile[lid];
-                }
-            }
-        } else if (lid < uint(kVisionAttentionQueries)) {
-            const uint query = lid;
-            float tileMax = -INFINITY;
-            if (query < validQueries) {
-                for (uint key = 0; key < visible; ++key) {
-                    tileMax = max(
-                        tileMax,
-                        scoreTile[query * uint(kVisionAttentionKeys) + key]);
-                }
-            }
-            const float nextMax = max(rowMax[query], tileMax);
-            const float scale = rowSum[query] > 0.0f
-                ? fast::exp(rowMax[query] - nextMax)
-                : 0.0f;
-            float tileSum = 0.0f;
-            for (uint key = 0; key < uint(kVisionAttentionKeys); ++key) {
-                const float weight = query < validQueries && key < visible
-                    ? fast::exp(
-                        scoreTile[query * uint(kVisionAttentionKeys) + key]
-                        - nextMax)
+                oldScale[lid] = rowSum[lid] > 0.0f
+                    ? fast::exp(rowMax[lid] - nextMaxTile[lid])
                     : 0.0f;
-                weightTile[query * uint(kVisionAttentionKeys) + key] = weight;
-                tileSum += weight;
+                rowSum[lid] = rowSum[lid] * oldScale[lid] + serialSum;
+                rowMax[lid] = nextMaxTile[lid];
             }
-            oldScale[query] = scale;
-            rowSum[query] = rowSum[query] * scale + tileSum;
-            rowMax[query] = nextMax;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1429,14 +1285,8 @@ inline void mpp_vision_attention_bf16_impl(
         const uint dimension = uint(position[0]);
         const uint query = uint(position[1]);
         if (query >= validQueries) continue;
-        const uint outputHeadDim = layout.unpaddedOutputHeadDim;
-        if (outputHeadDim == 0u) {
-            if (dimension < uint(kVisionAttentionHeadDim)) {
-                O[(head * sequenceLength + queryStart + query) * rowStride
-                  + dimension] =
-                    bfloat(outputAccumulator[element] / rowSum[query]);
-            }
-        } else if (dimension < outputHeadDim) {
+        const uint outputHeadDim = uint(kVisionAttentionRealHeadDim);
+        if (dimension < outputHeadDim) {
             O[(queryStart + query) * numHeads * outputHeadDim
               + head * outputHeadDim + dimension] =
                 bfloat(outputAccumulator[element] / rowSum[query]);
@@ -1464,32 +1314,7 @@ kernel void mpp_vision_attention_bf16(
     threadgroup float rowSum[kVisionAttentionQueries];
     threadgroup float oldScale[kVisionAttentionQueries];
     threadgroup float nextMaxTile[kVisionAttentionQueries];
-    mpp_vision_attention_bf16_impl<kVisionAttentionRealHeadDim>(
-        Q, K, V, O, sequenceLength, numHeads, layout, tg, lid, simdLane,
-        simdIndex, scoreTile, weightTile, rowMax, rowSum, oldScale, nextMaxTile);
-}
-
-kernel void mpp_vision_attention_bf16_pv80(
-    device bfloat* Q [[buffer(0)]],
-    device bfloat* K [[buffer(1)]],
-    device bfloat* V [[buffer(2)]],
-    device bfloat* O [[buffer(3)]],
-    constant uint& sequenceLength [[buffer(4)]],
-    constant uint& numHeads [[buffer(5)]],
-    constant VisionAttentionLayout& layout [[buffer(6)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint lid [[thread_index_in_threadgroup]],
-    ushort simdLane [[thread_index_in_simdgroup]],
-    ushort simdIndex [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float scoreTile[
-        kVisionAttentionQueries * kVisionAttentionKeys];
-    threadgroup float weightTile[
-        kVisionAttentionQueries * kVisionAttentionKeys];
-    threadgroup float rowMax[kVisionAttentionQueries];
-    threadgroup float rowSum[kVisionAttentionQueries];
-    threadgroup float oldScale[kVisionAttentionQueries];
-    threadgroup float nextMaxTile[kVisionAttentionQueries];
-    mpp_vision_attention_bf16_impl<kVisionAttentionHeadDim>(
+    mpp_vision_attention_bf16_impl(
         Q, K, V, O, sequenceLength, numHeads, layout, tg, lid, simdLane,
         simdIndex, scoreTile, weightTile, rowMax, rowSum, oldScale, nextMaxTile);
 }

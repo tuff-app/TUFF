@@ -24,11 +24,4 @@ public enum FlintInt4RemoteInstaller {
         let result = try await RemoteStreamingRepacker(options: options).run(progress: progress)
         return URL(fileURLWithPath: result.outputDir, isDirectory: true)
     }
-
-    public static func discardPartial(outputDirectory: URL) throws {
-        guard outputDirectory.isFileURL else {
-            throw RepackError.configurationInvalid(detail: "Flint INT4 output must be a local directory")
-        }
-        try RemoteStreamingRepacker.discardPartial(outputDirectory: outputDirectory.standardizedFileURL.path)
-    }
 }

@@ -31,10 +31,6 @@ public enum ServerAttachmentDirectory {
             .appendingPathComponent(rootName, isDirectory: true)
     }
 
-    public static var processRoot: URL {
-        root.appendingPathComponent("pid-\(getpid())", isDirectory: true)
-    }
-
     public static func makeLease(
         in root: URL = ServerAttachmentDirectory.root
     ) throws -> ServerAttachmentLease {

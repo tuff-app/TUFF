@@ -19,15 +19,6 @@ import TUFFModelCatalog
         #expect(FakeHFURLProtocol.requestCounts["GET:model.safetensors"] == nil)
     }
 
-    @Test func conservativeSpaceCoversSnapshotAndPack() {
-        for size in [PrismRemoteInstaller.Size.twoB, .twentySevenB, .twentySevenB25] {
-            #expect(size.snapshotBytes > 0)
-            #expect(size.outputReservationBytes > 0)
-            #expect(size.pins.count == size.fileSizes.count)
-            #expect(size.pins.allSatisfy { $0.1.count == 64 })
-        }
-    }
-
     @Test func bonsai25IsInstalledFromItsOwnPinnedRevision() {
         #expect(PrismRemoteInstaller.Size(modelID: .bonsai25_27B) == .twentySevenB25)
         #expect(PrismRemoteInstaller.Size(modelID: .bonsai2_27B) == .twentySevenB)

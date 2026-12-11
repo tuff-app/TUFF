@@ -1,5 +1,4 @@
 @_exported import TUFFModelMetadata
-package typealias ResidentIndexHeader = TUFFModelMetadata.ResidentIndexHeader
 public typealias ResidentIndexEntry = TUFFModelMetadata.ResidentIndexEntry
 package typealias ResidentIndex = TUFFModelMetadata.ResidentIndex
 package typealias ResidentIndexReader = TUFFModelMetadata.ResidentIndexReader

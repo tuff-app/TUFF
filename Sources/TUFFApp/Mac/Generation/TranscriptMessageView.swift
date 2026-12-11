@@ -9,13 +9,14 @@ import SwiftUI
 ///
 /// The same view draws a finished exchange and the one being generated. Only
 /// the answer differs: a finished one is laid out once from rendered Markdown,
-/// while the live one streams through `StreamingResponseView`. Everything
-/// around it — the images, the files, the reasoning — belongs to the message,
-/// which is why it is drawn here rather than above the conversation.
+/// while the live one streams through `StreamingResponseView`. Reasoning and
+/// tool calls sit where they happened, between the pieces of text.
 struct TranscriptMessageView: View {
     let prompt: String
+    /// The final answer text: what copy, save and the actions use.
     let response: String
-    let thinking: String
+    /// The answer in order: text, and boxes of reasoning and tool calls.
+    let segments: [TranscriptSegment]
     let images: [AppImageAttachment]
     let documents: [AppDocumentAttachment]
     let modelName: String
@@ -26,8 +27,7 @@ struct TranscriptMessageView: View {
     /// What this message can be rewound to. Absent while a run is in flight,
     /// and on the live message, which has nothing to rewind yet.
     var actions: MessageActions?
-    /// Tool calls made for this answer, and the sources they found.
-    var toolEntries: [ToolActivityEntry] = []
+    /// Sources the tools found, listed in the last box with tool calls.
     var sources: [AppSource] = []
 
     struct MessageActions {
@@ -38,9 +38,7 @@ struct TranscriptMessageView: View {
         let carryOn: (() -> Void)?
     }
 
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var thinkingExpanded = false
     @State private var liveHeight: CGFloat = 0
     /// Which of the two copy buttons last fired, so only that one shows the
     /// checkmark. A single flag lit both.
@@ -82,7 +80,7 @@ struct TranscriptMessageView: View {
     }
 
     private var hasAssistantMessage: Bool {
-        live != nil || !response.isEmpty || !thinking.isEmpty
+        live != nil || !segments.isEmpty
     }
 
     private var userMessage: some View {
@@ -116,23 +114,17 @@ struct TranscriptMessageView: View {
                 Spacer(minLength: 0)
             }
             .animation(TUFFMotion.standard, value: showsActions)
-            if !thinking.isEmpty {
-                ThinkingDisclosure(
-                    text: thinking,
-                    isRunning: live?.isTerminal == false && response.isEmpty
-                        && !toolEntries.contains { $0.state == .running },
-                    isExpanded: $thinkingExpanded,
-                    reduceTransparency: reduceTransparency)
+            ForEach(segments) { segment in
+                segmentView(segment)
                     .transition(.opacity)
             }
-            if !toolEntries.isEmpty {
-                ToolActivityView(
-                    entries: toolEntries, sources: sources,
-                    isRunning: toolEntries.contains { $0.state == .running },
-                    reduceTransparency: reduceTransparency)
-                    .transition(.opacity)
+            if stoppedBeforeAnswering {
+                // Stopped while still working: say so rather than end on a
+                // folded box.
+                Text("Stopped before answering.")
+                    .appFont(.callout)
+                    .foregroundStyle(.secondary)
             }
-            responseBody
             if let note = citationNote {
                 Label(note, systemImage: "exclamationmark.circle")
                     .appFont(.caption)
@@ -140,17 +132,16 @@ struct TranscriptMessageView: View {
                     .transition(.opacity)
             }
         }
-        // The reasoning and tool rows come in as the model starts on them,
-        // rather than pushing the answer down in one step.
-        .animation(TUFFMotion.standard, value: thinking.isEmpty)
-        .animation(TUFFMotion.standard, value: toolEntries.isEmpty)
+        // Boxes and text come in as the model starts on them, rather than
+        // pushing the answer down in one step.
+        .animation(TUFFMotion.standard, value: segments.map(\.id))
         .animation(TUFFMotion.standard, value: citationNote)
     }
 
     /// Said when the answer cites a number no retrieved source has. The
     /// number stays plain text; nothing is made to look like a source.
     private var citationNote: String? {
-        guard live == nil, !toolEntries.isEmpty, !response.isEmpty else { return nil }
+        guard live == nil, !sources.isEmpty || usedTools, !response.isEmpty else { return nil }
         let invalid = AppCitations.check(response, sources: sources).invalid
         guard !invalid.isEmpty else { return nil }
         let list = invalid.map { "[\($0)]" }.joined(separator: ", ")
@@ -218,38 +209,79 @@ struct TranscriptMessageView: View {
         !response.isEmpty && live?.isTerminal != false
     }
 
-    @ViewBuilder
-    private var responseBody: some View {
-        if let live {
-            StreamingResponseView(
-                text: response,
-                mailbox: live.mailbox,
-                isTerminal: live.isTerminal,
-                showsPrefillPlaceholder: live.showsPrefillPlaceholder,
-                smoothsText: live.smoothsText && !reduceMotion,
-                scale: fontScale,
-                height: $liveHeight)
-                // The live answer's text is built at one scale, so changing
-                // the zoom rebuilds it rather than leaving it at the old size.
-                .id(fontScale)
-                .frame(height: max(liveHeight, 1))
-        } else if !response.isEmpty {
-            AttributedTextView(
-                attributed: sources.isEmpty
-                    ? renderer.render(response).attributedString
-                    : renderer.render(response) { text in
-                        AppCitations.numberRanges(in: text, sources: sources).map {
-                            ($0.range, AppCitations.url(for: $0.number))
-                        }
-                    },
-                onLink: openCitation)
-        } else if !thinking.isEmpty, live?.isTerminal != false {
-            // Stopped while still thinking: say so rather than leave an
-            // empty answer under a collapsed row.
-            Text("Stopped before answering. The reasoning so far is under Thinking.")
-                .appFont(.callout)
-                .foregroundStyle(.secondary)
+    private var usedTools: Bool {
+        segments.contains {
+            guard case .activity(_, let steps) = $0 else { return false }
+            return steps.contains { if case .tool = $0 { true } else { false } }
         }
+    }
+
+    /// The box sources are listed in: the last one with tool calls.
+    private var sourcesBoxID: String? {
+        segments.last {
+            guard case .activity(_, let steps) = $0 else { return false }
+            return steps.contains { if case .tool = $0 { true } else { false } }
+        }?.id
+    }
+
+    /// Nothing but boxes, and the answer is over.
+    private var stoppedBeforeAnswering: Bool {
+        guard live?.isTerminal != false, response.isEmpty else { return false }
+        return !segments.contains {
+            if case .text = $0 { true } else { false }
+        } && segments.contains {
+            if case .activity = $0 { true } else { false }
+        }
+    }
+
+    /// The model is still working in this box: it is the newest one, and no
+    /// text has come after it.
+    private func isWorking(in id: String) -> Bool {
+        guard live?.isTerminal == false,
+              let index = segments.firstIndex(where: { $0.id == id }) else { return false }
+        return segments[(index + 1)...].allSatisfy {
+            if case .liveText = $0 { response.isEmpty } else { false }
+        }
+    }
+
+    @ViewBuilder
+    private func segmentView(_ segment: TranscriptSegment) -> some View {
+        switch segment {
+        case .activity(let id, let steps):
+            ActivityBlockView(
+                steps: steps,
+                sources: id == sourcesBoxID ? sources : [],
+                isRunning: isWorking(in: id))
+        case .text(_, let text):
+            renderedText(text)
+        case .liveText:
+            if let live {
+                StreamingResponseView(
+                    text: response,
+                    mailbox: live.mailbox,
+                    isTerminal: live.isTerminal,
+                    showsPrefillPlaceholder: live.showsPrefillPlaceholder,
+                    smoothsText: live.smoothsText && !reduceMotion,
+                    scale: fontScale,
+                    height: $liveHeight)
+                    // The live answer's text is built at one scale, so changing
+                    // the zoom rebuilds it rather than leaving it at the old size.
+                    .id(fontScale)
+                    .frame(height: max(liveHeight, 1))
+            }
+        }
+    }
+
+    private func renderedText(_ text: String) -> some View {
+        AttributedTextView(
+            attributed: sources.isEmpty
+                ? renderer.render(text).attributedString
+                : renderer.render(text) { text in
+                    AppCitations.numberRanges(in: text, sources: sources).map {
+                        ($0.range, AppCitations.url(for: $0.number))
+                    }
+                },
+            onLink: openCitation)
     }
 
     /// Writes the answer only where the person chooses in the save panel.
@@ -311,41 +343,5 @@ struct MessageRoleLabel: View {
             .foregroundStyle(TUFFMacTheme.accentTextColor)
             .lineLimit(1)
             .accessibilityAddTraits(.isHeader)
-    }
-}
-
-/// Collapsed reasoning that belongs to one message.
-///
-/// Expanded, it flows into the message rather than into a box of its own that
-/// scrolls: one conversation, one scroll.
-struct ThinkingDisclosure: View {
-    let text: String
-    let isRunning: Bool
-    @Binding var isExpanded: Bool
-    let reduceTransparency: Bool
-
-    var body: some View {
-        DisclosureGroup(isExpanded: $isExpanded) {
-            Text(text)
-                .appFont(.callout)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 8)
-        } label: {
-            Label(isRunning ? "Thinking…" : "Thinking", systemImage: "brain")
-                .appFont(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-                .contentTransition(.opacity)
-                .animation(TUFFMotion.standard, value: isRunning)
-                // On the label, not the group: a label on the whole group also
-                // lands on the selectable reasoning text, which replaced what
-                // VoiceOver read with "Model thinking" and crashed TUFF when
-                // a client asked that text for its description.
-                .accessibilityLabel("Model thinking")
-                .accessibilityHint("Shows or hides the reasoning for this message")
-        }
-        .padding(10)
-        .tuffPanel()
     }
 }

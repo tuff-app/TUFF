@@ -18,8 +18,6 @@ package final class GTurboDirectoryAccess {
 
     deinit { close(rootFD) }
 
-    package var directoryFileDescriptor: Int32 { rootFD }
-
     package func openFile(_ relativePath: String) throws -> Int32 {
         do {
             try GTurboPathValidator.validateRelativePath(relativePath,
@@ -202,14 +200,6 @@ package final class GTurboDirectoryAccess {
                 }
             }
         }
-    }
-
-    package func hash(_ relativePath: String, noCache: Bool) throws -> String {
-        let fd = try openFile(relativePath)
-        defer { close(fd) }
-        return try hash(fileDescriptor: fd,
-                        relativePath: relativePath,
-                        noCache: noCache)
     }
 
     package func hash(fileDescriptor fd: Int32,

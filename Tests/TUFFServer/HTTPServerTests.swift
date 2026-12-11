@@ -269,6 +269,36 @@ private actor FailingServerBackend: ServerInferenceBackend {
     }
 }
 
+/// Emits reasoning, then an answer, as a reasoning model does.
+private actor ReasoningServerBackend: ServerInferenceBackend {
+    let reasoning: String
+    let calls: [ParsedToolCall]
+
+    init(reasoning: String, calls: [ParsedToolCall] = []) {
+        self.reasoning = reasoning
+        self.calls = calls
+    }
+
+    func generate(
+        _ request: ValidatedChatRequest,
+        onEvent: @escaping @Sendable (ServerInferenceEvent) -> Void
+    ) async throws -> ServerCompletion {
+        if !reasoning.isEmpty {
+            onEvent(.reasoning("Thinking about "))
+            onEvent(.reasoning("it."))
+        }
+        for call in calls { onEvent(.toolCall(call)) }
+        if calls.isEmpty { onEvent(.content("Answer.")) }
+        return ServerCompletion(
+            content: calls.isEmpty ? "Answer." : "",
+            reasoning: reasoning,
+            toolCalls: calls,
+            finishReason: calls.isEmpty ? "stop" : "tool_calls",
+            usage: OpenAIUsage(promptTokens: 5, completionTokens: 9, totalTokens: 14,
+                               reasoningTokens: reasoning.isEmpty ? nil : 6))
+    }
+}
+
 @Suite("OpenAI HTTP server", .serialized)
 struct HTTPServerTests {
     @Test func healthModelsAndNonStreamingCompletion() async throws {
@@ -309,6 +339,25 @@ struct HTTPServerTests {
         let details = try #require(usage["prompt_tokens_details"] as? [String: Any])
         #expect(details["cached_tokens"] as? Int == 0)
 
+        // A query string does not change the route.
+        let queriedModels = try await URLSession.shared.data(
+            from: URL(string: "http://127.0.0.1:\(port)/v1/models?xcode=1")!)
+        #expect((queriedModels.1 as? HTTPURLResponse)?.statusCode == 200)
+        #expect(String(decoding: queriedModels.0, as: UTF8.self).contains("test-model"))
+        request.url = URL(string: "http://127.0.0.1:\(port)/v1/chat/completions?client=xcode")!
+        let queriedCompletion = try await URLSession.shared.data(for: request)
+        #expect((queriedCompletion.1 as? HTTPURLResponse)?.statusCode == 200)
+        #expect(String(decoding: queriedCompletion.0, as: UTF8.self).contains("hello"))
+
+        // A wrong model uses the OpenAI error envelope.
+        request.url = URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!
+        request.httpBody = Data(#"""
+        {"model":"wrong","messages":[{"role":"user","content":"hi"}]}
+        """#.utf8)
+        let (wrongData, wrongResponse) = try await URLSession.shared.data(for: request)
+        #expect((wrongResponse as? HTTPURLResponse)?.statusCode == 404)
+        #expect(String(decoding: wrongData, as: UTF8.self).contains("model_not_found"))
+
         try await server.shutdown()
     }
 
@@ -347,63 +396,23 @@ struct HTTPServerTests {
         let choices = try #require(timingChunks.first?["choices"] as? [[String: Any]])
         #expect(choices.first?["finish_reason"] as? String == "stop")
 
-        try await server.shutdown()
-    }
-
-    /// The shape of gBench's serving and stress requests: `ignore_eos` and
-    /// `reasoning_effort: none` are always present and must not be refused.
-    @Test func benchmarkClientStreamingRequestIsAccepted() async throws {
-        let server = TUFFHTTPServer(
-            modelID: "test-model",
-            queueLimit: 1,
-            backend: ScriptedServerBackend())
-        let channel = try await server.start(port: 0)
-        let port = try #require(channel.localAddress?.port)
-        var request = URLRequest(
-            url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        // The shape of gBench's serving and stress requests: `ignore_eos` and
+        // `reasoning_effort: none` are always present and must not be refused.
         request.httpBody = Data(#"""
         {"model":"test-model","messages":[{"role":"user","content":"hi"}],
          "stream":true,"stream_options":{"include_usage":true},"max_tokens":64,
          "ignore_eos":true,"reasoning_effort":"none",
          "chat_template_kwargs":{"enable_thinking":false},"seed":0,"stop":["###"]}
         """#.utf8)
-        let (data, response) = try await URLSession.shared.data(for: request)
-        #expect((response as? HTTPURLResponse)?.statusCode == 200)
-        #expect((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-TUFF-Reasoning-Mode") == "off")
-        let text = String(decoding: data, as: UTF8.self)
-        #expect(text.contains(#""content":"hello""#))
-        #expect(text.contains(#""finish_reason":"length""#))
-        #expect(text.contains(#""completion_tokens":64"#))
-        #expect(text.hasSuffix("data: [DONE]\n\n"))
-
-        try await server.shutdown()
-    }
-
-    @Test func queryStringDoesNotChangeRoute() async throws {
-        let server = TUFFHTTPServer(
-            modelID: "test-model",
-            queueLimit: 1,
-            backend: ScriptedServerBackend())
-        let channel = try await server.start(port: 0)
-        let port = try #require(channel.localAddress?.port)
-
-        let models = try await URLSession.shared.data(
-            from: URL(string: "http://127.0.0.1:\(port)/v1/models?xcode=1")!)
-        #expect((models.1 as? HTTPURLResponse)?.statusCode == 200)
-        #expect(String(decoding: models.0, as: UTF8.self).contains("test-model"))
-
-        var request = URLRequest(
-            url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions?client=xcode")!)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "content-type")
-        request.httpBody = Data(#"""
-        {"model":"test-model","messages":[{"role":"user","content":"hi"}]}
-        """#.utf8)
-        let completion = try await URLSession.shared.data(for: request)
-        #expect((completion.1 as? HTTPURLResponse)?.statusCode == 200)
-        #expect(String(decoding: completion.0, as: UTF8.self).contains("hello"))
+        let (benchmarkData, benchmarkResponse) = try await URLSession.shared.data(for: request)
+        #expect((benchmarkResponse as? HTTPURLResponse)?.statusCode == 200)
+        #expect((benchmarkResponse as? HTTPURLResponse)?.value(
+            forHTTPHeaderField: "X-TUFF-Reasoning-Mode") == "off")
+        let benchmarkText = String(decoding: benchmarkData, as: UTF8.self)
+        #expect(benchmarkText.contains(#""content":"hello""#))
+        #expect(benchmarkText.contains(#""finish_reason":"length""#))
+        #expect(benchmarkText.contains(#""completion_tokens":64"#))
+        #expect(benchmarkText.hasSuffix("data: [DONE]\n\n"))
 
         try await server.shutdown()
     }
@@ -436,7 +445,7 @@ struct HTTPServerTests {
         try await server.shutdown()
     }
 
-    @Test func unsupportedToolSchemaReturnsHTTP400BeforeSSEStarts() async throws {
+    @Test func invalidRequestsReturnHTTP400BeforeSSEStarts() async throws {
         let server = TUFFHTTPServer(
             modelID: "test-model",
             queueLimit: 1,
@@ -467,30 +476,17 @@ struct HTTPServerTests {
         #expect(text.contains(#""param":"tools""#))
         #expect(!text.contains("data:"))
 
-        try await server.shutdown()
-    }
-
-    @Test func misspelledFieldReturnsHTTP400BeforeSSEStarts() async throws {
-        let server = TUFFHTTPServer(
-            modelID: "test-model",
-            queueLimit: 1,
-            backend: ScriptedServerBackend())
-        let channel = try await server.start(port: 0)
-        let port = try #require(channel.localAddress?.port)
-        var request = URLRequest(
-            url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        // A misspelled field is refused the same way.
         request.httpBody = Data(#"""
         {"model":"test-model","messages":[{"role":"user","content":"hi"}],
          "stream":true,"max_token":16}
         """#.utf8)
-        let (data, response) = try await URLSession.shared.data(for: request)
-        #expect((response as? HTTPURLResponse)?.statusCode == 400)
-        let text = String(decoding: data, as: UTF8.self)
-        #expect(text.contains(#""code":"unknown_parameter""#))
-        #expect(text.contains(#""param":"max_token""#))
-        #expect(!text.contains("data:"))
+        let (misspelledData, misspelledResponse) = try await URLSession.shared.data(for: request)
+        #expect((misspelledResponse as? HTTPURLResponse)?.statusCode == 400)
+        let misspelledText = String(decoding: misspelledData, as: UTF8.self)
+        #expect(misspelledText.contains(#""code":"unknown_parameter""#))
+        #expect(misspelledText.contains(#""param":"max_token""#))
+        #expect(!misspelledText.contains("data:"))
 
         try await server.shutdown()
     }
@@ -543,27 +539,6 @@ struct HTTPServerTests {
         #expect(text.contains(#""code":"internal_error""#))
         #expect(!text.contains("sensitiveFailure"))
         #expect(text.hasSuffix("data: [DONE]\n\n"))
-
-        try await server.shutdown()
-    }
-
-    @Test func wrongModelUsesOpenAIErrorEnvelope() async throws {
-        let server = TUFFHTTPServer(
-            modelID: "test-model",
-            queueLimit: 1,
-            backend: ScriptedServerBackend())
-        let channel = try await server.start(port: 0)
-        let port = try #require(channel.localAddress?.port)
-        var request = URLRequest(
-            url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "content-type")
-        request.httpBody = Data(#"""
-        {"model":"wrong","messages":[{"role":"user","content":"hi"}]}
-        """#.utf8)
-        let (data, response) = try await URLSession.shared.data(for: request)
-        #expect((response as? HTTPURLResponse)?.statusCode == 404)
-        #expect(String(decoding: data, as: UTF8.self).contains("model_not_found"))
 
         try await server.shutdown()
     }
@@ -1018,6 +993,68 @@ struct HTTPServerTests {
         try await server.shutdown()
     }
 
+    // MARK: Reasoning in API responses
+
+    private func post(_ backend: any ServerInferenceBackend, stream: Bool) async throws -> Data {
+        let server = TUFFHTTPServer(modelID: "test-model", queueLimit: 1, backend: backend)
+        let channel = try await server.start(port: 0)
+        defer { Task { try? await server.shutdown() } }
+        let port = try #require(channel.localAddress?.port)
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.httpBody = Data("""
+        {"model":"test-model","messages":[{"role":"user","content":"hi"}],
+         "stream":\(stream),"stream_options":{"include_usage":true}}
+        """.utf8)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        return data
+    }
+
+    @Test func aNonStreamingResponseCarriesReasoningApart() async throws {
+        let data = try await post(ReasoningServerBackend(reasoning: "Thinking about it."), stream: false)
+        let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let message = try #require((object["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any])
+        #expect(message["content"] as? String == "Answer.")
+        #expect(message["reasoning_content"] as? String == "Thinking about it.")
+        let usage = try #require(object["usage"] as? [String: Any])
+        let details = try #require(usage["completion_tokens_details"] as? [String: Any])
+        #expect(details["reasoning_tokens"] as? Int == 6)
+    }
+
+    @Test func aStreamSendsReasoningDeltasBeforeTheAnswer() async throws {
+        let text = String(decoding: try await post(
+            ReasoningServerBackend(reasoning: "Thinking about it."), stream: true), as: UTF8.self)
+        let reasoning = try #require(text.range(of: #""reasoning_content":"Thinking about ""#))
+        let answer = try #require(text.range(of: #""content":"Answer.""#))
+        #expect(reasoning.lowerBound < answer.lowerBound)
+        #expect(text.contains(#""reasoning_tokens":6"#))
+        #expect(!text.contains(#""content":"Thinking"#))
+    }
+
+    @Test func aToolCallAfterReasoningKeepsItsArgumentsSeparate() async throws {
+        let call = ParsedToolCall(id: "call_1", name: "read",
+                                  arguments: .object(["path": .string("a.txt")]),
+                                  argumentsJSON: #"{"path":"a.txt"}"#)
+        let text = String(decoding: try await post(
+            ReasoningServerBackend(reasoning: "Thinking about it.", calls: [call]), stream: true),
+            as: UTF8.self)
+        #expect(text.contains(#""reasoning_content":"it.""#))
+        #expect(text.contains(#""finish_reason":"tool_calls""#))
+        for line in text.split(separator: "\n") where line.contains("reasoning_content") {
+            #expect(!line.contains("a.txt"))
+        }
+    }
+
+    @Test func withoutReasoningTheResponseIsUnchanged() async throws {
+        let data = try await post(ReasoningServerBackend(reasoning: ""), stream: false)
+        let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let message = try #require((object["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any])
+        #expect(message["reasoning_content"] == nil)
+        let usage = try #require(object["usage"] as? [String: Any])
+        #expect(usage["completion_tokens_details"] == nil)
+    }
 }
 
 enum RawSocketError: Error {

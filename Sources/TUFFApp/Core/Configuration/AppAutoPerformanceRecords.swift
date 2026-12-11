@@ -40,7 +40,7 @@ public enum AppAutoPerformanceRecords {
                 volume = "\(info.f_fsid.val.0):\(info.f_fsid.val.1):\(info.f_bsize)"
             }
         }
-        let switches = ["TUFF_CONVERSATION_CACHE_MB", "TUFF_EXPERT_LOOKAHEAD", "TUFF_SMALL_BLOCK_PREFILL", "TUFF_SHARED_EXPERT_OVERLAP"]
+        let switches = ["TUFF_CONVERSATION_CACHE_MB", "TUFF_EXPERT_LOOKAHEAD", "TUFF_SHARED_EXPERT_OVERLAP"]
             .map { ProcessInfo.processInfo.environment[$0] ?? "default" }.joined(separator: ":")
         let source = "auto-v3:\(TUFFVersion.current):\(summary.manifestSHA256):\(summary.weightsSHA256):\(engine):\(volume):\(switches):\(systemString("hw.model")):\(systemString("machdep.cpu.brand_string")):\(device.unifiedMemoryBytes):\(ProcessInfo.processInfo.operatingSystemVersionString)"
         return Sha256Verifier.hashData(Data(source.utf8))

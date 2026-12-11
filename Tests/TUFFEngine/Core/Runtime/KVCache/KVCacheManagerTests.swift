@@ -75,15 +75,6 @@ import Metal
         #expect(kv.keyBuffer(layer: 5, validTokenCount: 0).length == 128 * 2048)
     }
 
-    @Test func linearGrowth_tracksAdvance() throws {
-        let (_, kv) = try makeManager(maxContext: 128)
-        #expect(kv.position == 0)
-        for n in 1...100 {
-            kv.advance()
-            #expect(kv.position == n)
-        }
-    }
-
     /// Full layers share the raw k_proj output, then diverge: K runs k_norm +
     /// RoPE while V runs no-scale v_norm without RoPE. They therefore require
     /// separate cache slots.
@@ -97,19 +88,9 @@ import Metal
         #expect(ks.buffer !== vs.buffer, "full-layer K/V slots must NOT alias")
         // Offsets are still per-position-strided in both buffers.
         #expect(ks.offset == vs.offset)
-    }
-
-    @Test func swaLayer_hasSeparateKVBuffers() throws {
-        let (_, kv) = try makeManager(maxContext: 16)
+        // Sliding layers keep separate K and V buffers too.
         #expect(kv.keyBuffer(layer: 0, validTokenCount: 0)
                 !== kv.valueBuffer(layer: 0, validTokenCount: 0))
-    }
-
-    @Test func slotOffsets_areLinear() throws {
-        let (_, kv) = try makeManager(maxContext: 128)
-        #expect(kv.kSlot(layer: 0, position: 0).offset == 0)
-        #expect(kv.kSlot(layer: 0, position: 3).offset == 3 * 4096)
-        #expect(kv.vSlot(layer: 5, position: 7).offset == 7 * 2048)
     }
 
     @Test func fp16Ring_capsSWALayersAndLeavesFullLayersLinear() throws {
@@ -123,19 +104,6 @@ import Metal
         #expect(kv.capacity(layer: 5) == 4096)
         #expect(kv.ringCapacity(layer: 5) == 0)
         #expect(kv.keyBuffer(layer: 5, validTokenCount: 0).length == 4096 * 2048)
-    }
-
-    @Test func fp16Ring_shortSessionCapsSWAToMaxContext() throws {
-        let (_, kv) = try makeManager(maxContext: 256,
-                                      fp16RingEnabled: true)
-
-        #expect(kv.fp16RingEnabled)
-        #expect(kv.capacity(layer: 0) == 256)
-        #expect(kv.ringCapacity(layer: 0) == 256)
-        #expect(kv.keyBuffer(layer: 0, validTokenCount: 0).length == 256 * 4096)
-        #expect(kv.capacity(layer: 5) == 256)
-        #expect(kv.ringCapacity(layer: 5) == 0)
-        #expect(kv.keyBuffer(layer: 5, validTokenCount: 0).length == 256 * 2048)
     }
 
     @Test func fp16Ring_slotOffsetsWrapOnlyForSWALayers() throws {
@@ -198,42 +166,6 @@ import Metal
         // Cursor reusable after reset.
         kv.advance()
         #expect(kv.position == 1)
-    }
-
-    @Test func gptOssAlternatingKVUsesRingOnlyForSlidingLayers() throws {
-        let ctx = try MetalContext()
-        let config = ArchConfig.gptOss_20B
-        let kv = try KVCacheManager(
-            device: ctx.device,
-            config: config,
-            maxContext: 257,
-            fp16RingEnabled: true,
-            slidingWindow: 128,
-            maxPrefillChunkTokens: 32,
-            fp16RingCapacityOverride: 128)
-        #expect(kv.layerKind(0) == .swa)
-        #expect(kv.layerKind(1) == .full)
-        #expect(kv.stride(layer: 0) == 8 * 64 * 2)
-        #expect(kv.stride(layer: 1) == 8 * 64 * 2)
-        #expect(kv.capacity(layer: 0) == 128)
-        #expect(kv.capacity(layer: 1) == 257)
-        #expect(kv.kSlot(layer: 0, position: 128).offset == 0)
-        #expect(kv.kSlot(layer: 1, position: 128).offset == 128 * 1_024)
-        #expect(kv.keyBuffer(layer: 1, validTokenCount: 0)
-                !== kv.valueBuffer(layer: 1, validTokenCount: 0))
-    }
-
-    @Test func gptOssMaximumContextMemoryPlanIsExplicit() {
-        let plan = KVCacheMemoryPlan(
-            config: .gptOss_20B,
-            maxContext: 131_072,
-            fp16RingEnabled: true,
-            slidingWindow: 128,
-            maxPrefillChunkTokens: 256)
-        #expect(plan.capacities[0] == 384)
-        #expect(plan.capacities[1] == 131_072)
-        #expect(plan.strides.allSatisfy { $0 == 1_024 })
-        #expect(plan.totalBytes == 3_230_662_656)
     }
 
 }

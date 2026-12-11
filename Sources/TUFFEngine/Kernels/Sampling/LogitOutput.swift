@@ -149,24 +149,27 @@ final class LogitSoftcapSoftmax {
     /// buffers of length `v`. Gemma 4 uses `softcap=30.0`.
     func encode(commandBuffer: MTLCommandBuffer,
                        logits: MTLBuffer,
+                       logitsOffset: Int = 0,
                        probs: MTLBuffer,
                        v: UInt32,
                        softcap: Float = 30.0) {
         guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
         if let split, Int(v) <= split.capacity, softcap.bitPattern == split.softcap.bitPattern {
-            Self.encodeSplit(enc, split, logits: logits, probs: probs, v: v, softcap: softcap)
+            Self.encodeSplit(enc, split, logits: logits, logitsOffset: logitsOffset,
+                             probs: probs, v: v, softcap: softcap)
         } else {
-            Self.encodeSingle(enc, pso, logits: logits, probs: probs, v: v, softcap: softcap)
+            Self.encodeSingle(enc, pso, logits: logits, logitsOffset: logitsOffset,
+                              probs: probs, v: v, softcap: softcap)
         }
         enc.endEncoding()
     }
 
     private static func encodeSingle(_ enc: MTLComputeCommandEncoder,
                                      _ pso: MTLComputePipelineState,
-                                     logits: MTLBuffer, probs: MTLBuffer,
+                                     logits: MTLBuffer, logitsOffset: Int = 0, probs: MTLBuffer,
                                      v: UInt32, softcap: Float) {
         enc.setComputePipelineState(pso)
-        enc.setBuffer(logits, offset: 0, index: 0)
+        enc.setBuffer(logits, offset: logitsOffset, index: 0)
         enc.setBuffer(probs,  offset: 0, index: 1)
         var vVar       = v
         var softcapVar = softcap
@@ -180,7 +183,7 @@ final class LogitSoftcapSoftmax {
     }
 
     private static func encodeSplit(_ enc: MTLComputeCommandEncoder, _ split: Split,
-                                    logits: MTLBuffer, probs: MTLBuffer,
+                                    logits: MTLBuffer, logitsOffset: Int = 0, probs: MTLBuffer,
                                     v: UInt32, softcap: Float) {
         var vVar       = v
         var softcapVar = softcap
@@ -191,7 +194,7 @@ final class LogitSoftcapSoftmax {
         }
 
         enc.setComputePipelineState(split.values)
-        enc.setBuffer(logits, offset: 0, index: 0)
+        enc.setBuffer(logits, offset: logitsOffset, index: 0)
         enc.setBuffer(split.capped, offset: 0, index: 1)
         enc.setBytes(&vVar,       length: MemoryLayout<UInt32>.size, index: 2)
         enc.setBytes(&softcapVar, length: MemoryLayout<Float>.size,  index: 3)
@@ -305,6 +308,7 @@ final class Sample {
     func encode(commandBuffer: MTLCommandBuffer,
                        probs: MTLBuffer,
                        outToken: MTLBuffer,
+                       outTokenOffset: Int = 0,
                        v: UInt32,
                        temperature: Float = 1.0,
                        topK: UInt32 = 0,
@@ -314,7 +318,7 @@ final class Sample {
         guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
         enc.setComputePipelineState(pso)
         enc.setBuffer(probs,    offset: 0, index: 0)
-        enc.setBuffer(outToken, offset: 0, index: 1)
+        enc.setBuffer(outToken, offset: outTokenOffset, index: 1)
         var vVar    = v
         var tVar    = temperature
         var kVar    = topK
@@ -399,6 +403,7 @@ final class SampleTopK64 {
     public func encode(commandBuffer: MTLCommandBuffer,
                        probs: MTLBuffer,
                        outToken: MTLBuffer,
+                       outTokenOffset: Int = 0,
                        temperature: Float,
                        topP: Float,
                        seed: UInt64,
@@ -449,7 +454,7 @@ final class SampleTopK64 {
             enc.setComputePipelineState(finalPSO)
             enc.setBuffer(values, offset: 0, index: 0)
             enc.setBuffer(indices, offset: 0, index: 1)
-            enc.setBuffer(outToken, offset: 0, index: 2)
+            enc.setBuffer(outToken, offset: outTokenOffset, index: 2)
             var temp = temperature
             var p = topP
             var rngSeed = seed

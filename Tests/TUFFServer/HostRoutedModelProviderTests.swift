@@ -577,12 +577,11 @@ private func post(_ port: Int, _ body: [String: Any], path: String = "/v1/chat/c
 
     private static let unreadableCall = "The model produced a tool call TUFF could not read, so nothing was run."
 
-    @Test(arguments: [false, true])
-    func anUnreadableToolCallIsRetriedOnceWithACorrection(failAtEnd: Bool) async throws {
+    @Test func anUnreadableToolCallIsRetriedOnceWithACorrection() async throws {
         let h = try Harness(); defer { Task { await h.finish() } }
         h.host.record.withLock { value in
             value.scripts = [Script(text: [], failure: Self.unreadableCall,
-                                    failureKind: "malformedToolCall", failAtEnd: failAtEnd),
+                                    failureKind: "malformedToolCall"),
                              Script(text: ["Sunny"])]
         }
         let server = TUFFHTTPServer(provider: h.provider)
@@ -748,11 +747,15 @@ private func post(_ port: Int, _ body: [String: Any], path: String = "/v1/chat/c
         let record = h.host.record.withLock { $0 }
         #expect(record.loads == [model.apiModelID])
         #expect(record.prepares.count == 2)
-        // Requests without a prompt-cache key share the model's session.
+        // Requests without a prompt-cache key share the model's session, so
+        // a client that resends its conversation lets the host reuse its state.
         #expect(Set(record.started.map(\.sessionID)).count == 1)
+        #expect(record.started.allSatisfy { $0.payload.conversationKey == nil })
+        #expect(record.ended.isEmpty)
         // It is the API's own load, so releasing an idle API unloads it.
         #expect(await h.provider.unloadIfIdle())
         #expect(h.host.record.withLock { $0.unloads } == [model.apiModelID])
+        #expect(h.host.record.withLock { $0.ended } == [record.started[0].sessionID])
         await h.finish()
     }
 
@@ -847,20 +850,6 @@ private func post(_ port: Int, _ body: [String: Any], path: String = "/v1/chat/c
         #expect(record.ended.isEmpty)
         #expect(await h.provider.unloadIfIdle())
         #expect(Set(h.host.record.withLock { $0.ended }) == [record.started[0].sessionID, record.started[2].sessionID])
-        await h.finish()
-    }
-
-    /// A client that resends its conversation without a prompt-cache key
-    /// continues in the same session, so the host can reuse its state.
-    @Test func requestsWithoutAKeyShareTheModelsSessionUntilTheAPIIsIdle() async throws {
-        let h = try Harness(); defer { Task { await h.finish() } }
-        for text in ["a", "b", "c"] { _ = try await h.complete(try h.validated([user(text)])) }
-        let record = h.host.record.withLock { $0 }
-        #expect(Set(record.started.map(\.sessionID)).count == 1)
-        #expect(record.started.allSatisfy { $0.payload.conversationKey == nil })
-        #expect(record.ended.isEmpty)
-        #expect(await h.provider.unloadIfIdle())
-        #expect(h.host.record.withLock { $0.ended } == [record.started[0].sessionID])
         await h.finish()
     }
 

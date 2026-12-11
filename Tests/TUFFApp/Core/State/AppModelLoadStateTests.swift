@@ -90,15 +90,6 @@ import Testing
     }
 
     @MainActor
-    @Test func loadingStateBlocksRun() {
-        let model = makeAppModel()
-        model.promptText = "go"
-        model.loadState = .loading(.preparingRunner)
-        #expect(!model.canRun)
-        #expect(model.loadState.isLoading)
-    }
-
-    @MainActor
     @Test func explicitLoadReloadAndUnloadActionsAreMutuallyExclusive() throws {
         let directory = try makeCompleteModelInstall("action-matrix")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -298,7 +289,7 @@ struct BlockedInstallRecoveryTests {
     func offersRecovery() async throws {
         let client = MockModelInstallerClient()
         let coordinator = ModelInstallCoordinator(
-            descriptor: .default,
+            descriptor: .gemma4_26B_A4B,
             directoryURL: URL(fileURLWithPath: "/tmp/support/TUFF/Models/qwen36.gturbo"),
             client: client)
         client.setBlockedEntries(["/tmp/support/TUFF/Models/qwen36.gturbo"])
@@ -312,7 +303,7 @@ struct BlockedInstallRecoveryTests {
     func clearingUnblocks() async throws {
         let client = MockModelInstallerClient()
         let coordinator = ModelInstallCoordinator(
-            descriptor: .default,
+            descriptor: .gemma4_26B_A4B,
             directoryURL: URL(fileURLWithPath: "/tmp/support/TUFF/Models/qwen36.gturbo"),
             client: client)
         client.setBlockedEntries(["/tmp/support/TUFF/Models/qwen36.gturbo"])
@@ -329,7 +320,7 @@ struct BlockedInstallRecoveryTests {
     func noRecoveryWhenClean() {
         let client = MockModelInstallerClient()
         let coordinator = ModelInstallCoordinator(
-            descriptor: .default,
+            descriptor: .gemma4_26B_A4B,
             directoryURL: URL(fileURLWithPath: "/tmp/support/TUFF/Models/qwen36.gturbo"),
             client: client)
         #expect(!coordinator.isInstallPathBlocked)

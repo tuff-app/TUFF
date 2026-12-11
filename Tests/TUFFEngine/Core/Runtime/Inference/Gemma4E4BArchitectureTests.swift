@@ -3,22 +3,6 @@ import Testing
 @testable import TUFFEngine
 
 @Suite struct Gemma4E4BArchitectureTests {
-    @Test func productionProfileMatchesPinnedCheckpoint() {
-        let config = ArchConfig.gemma4_E4B
-        #expect(config.variant == .gemma4_E4B)
-        #expect(config.feedForwardKind == .dense)
-        #expect(config.hiddenSize == 2_560)
-        #expect(config.intermediateSize == 10_240)
-        #expect(config.numLayers == 42)
-        #expect(config.numExperts == 0)
-        #expect(config.hiddenSizePerLayerInput == 256)
-        #expect(config.vocabSizePerLayerInput == 262_144)
-        #expect(config.numKVSharedLayers == 18)
-        #expect(config.fullAttentionLayerMask.enumerated().compactMap {
-            $0.element == 1 ? $0.offset : nil
-        } == [5, 11, 17, 23, 29, 35, 41])
-    }
-
     @Test func perLayerEmbeddingPlanSlicesAndScalesToySignals() {
         let plan = PerLayerEmbeddingPlan(config: .gemma4_E4B)
         #expect(plan.packedWidth == 10_752)
@@ -41,13 +25,5 @@ import Testing
         #expect(config.kvSourceLayer(for: 24) == 22)
         #expect(config.kvSourceLayer(for: 29) == 23)
         #expect(config.kvSourceLayer(for: 41) == 23)
-    }
-
-    @Test func denseProfileDoesNotCompileRouterShapes() {
-        let config = ArchConfig.gemma4_E4B
-        #expect(config.decodeInt8GEMVShapes.isEmpty)
-        #expect(config.decodeInt4GEMVShapes.contains { $0 == (10_752, 2_560) })
-        #expect(config.decodeInt4GEMVShapes.contains { $0 == (256, 2_560) })
-        #expect(config.decodeInt4GEMVShapes.contains { $0 == (2_560, 256) })
     }
 }

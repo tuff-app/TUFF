@@ -12,7 +12,7 @@ import Testing
 /// presents the dialog.
 @Suite struct AppVisionPackRemovalConfirmationTests {
     @MainActor
-    @Test func requestingRemovalAsksRatherThanDeleting() throws {
+    @Test func requestingRemovalAsksRatherThanDeletingAndConfirmingClearsTheRequest() throws {
         let directory = try makeVisionReadyModelInstall("removal-confirm")
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = makeAppModel(modelDirectory: directory)
@@ -26,19 +26,9 @@ import Testing
                 "the menu item deleted the pack without asking")
         #expect(model.isVisionPackInstalled,
                 "the pack was removed before the confirmation was answered")
-    }
 
-    /// Answering the dialog is what performs the removal, and the flag has to
-    /// drop with it or the dialog returns on the next state change.
-    @MainActor
-    @Test func confirmingClearsTheRequestAndRemoves() throws {
-        let directory = try makeVisionReadyModelInstall("removal-confirmed")
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = makeAppModel(modelDirectory: directory)
-
-        model.requestVisionPackRemoval()
-        try #require(model.isConfirmingVisionPackRemoval)
-
+        // Answering the dialog is what performs the removal, and the flag has
+        // to drop with it or the dialog returns on the next state change.
         model.removeVisionPack()
 
         #expect(!model.isConfirmingVisionPackRemoval)

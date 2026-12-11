@@ -30,22 +30,20 @@ import Testing
             isVisionCompanionOperationInProgress: companionOperationInProgress)
     }
 
-    @Test func anUnloadedModelOffersLoadWhenNoCompanionOperationRuns() {
+    @Test func anUnloadedModelOffersLoadOnlyWhenNoCompanionOperationRuns() {
         let state = AppPresentationState.resolve(
             snapshot(companionOperationInProgress: false))
         #expect(state.primaryAction == .load)
         #expect(state.conversationAction == .load)
-    }
 
-    /// The case the banner got wrong: unloaded — which every companion
-    /// operation requires — with a transfer running.
-    @Test func noModelActionIsOfferedWhileACompanionOperationRuns() {
-        let state = AppPresentationState.resolve(
+        // The case the banner got wrong: unloaded, which every companion
+        // operation requires, with a transfer running.
+        let during = AppPresentationState.resolve(
             snapshot(companionOperationInProgress: true))
-        #expect(state.primaryAction == nil,
-                "the banner would render an enabled button for \(state.label)")
-        #expect(state.conversationAction == nil)
-        #expect(state.showsActivity)
+        #expect(during.primaryAction == nil,
+                "the banner would render an enabled button for \(during.label)")
+        #expect(during.conversationAction == nil)
+        #expect(during.showsActivity)
     }
 
     /// Not just the unloaded case: a stale runtime otherwise offers Reload, and

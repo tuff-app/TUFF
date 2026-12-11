@@ -92,6 +92,17 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         }
     }
 
+    /// Staged lookahead reads started and adopted, or nil unless
+    /// `TUFF_EXPERT_LOOKAHEAD=staged` on a runner that supports it.
+    public var expertLookaheadStaged: (reads: Int, adopted: Int)? {
+        switch backend {
+        #if !TUFF_ENGINE_GPT_OSS
+        case .affine(let runner): return runner.lookaheadStagedReads
+        #endif
+        default: return nil
+        }
+    }
+
     public var exposedPrefetchWaitNanos: UInt64 {
         switch backend {
         #if !TUFF_ENGINE_GPT_OSS
@@ -197,6 +208,37 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner):
             return try await runner.verifySpeculativeBlock(
                 tokens: tokens, startPosition: startPosition, into: logits)
+        #endif
+        case .inkling:
+            throw PrefillError.chunkedUnsupported("Inkling does not verify speculative blocks")
+        }
+    }
+
+    public var supportsSampledSpeculativeVerification: Bool {
+        switch backend {
+        #if !TUFF_ENGINE_GPT_OSS
+        case .affine(let runner): return runner.supportsSampledSpeculativeVerification
+        #endif
+        #if !TUFF_ENGINE_AFFINE_ONLY
+        case .gptOss: return false
+        #endif
+        case .inkling: return false
+        }
+    }
+
+    public func verifySpeculativeBlockLogits(tokens: [Int32],
+                                             startPosition: Int,
+                                             rowLogits: MTLBuffer) async throws
+        -> SpeculativeVerificationMetrics {
+        switch backend {
+        #if !TUFF_ENGINE_GPT_OSS
+        case .affine(let runner):
+            return try await runner.verifySpeculativeBlockLogits(
+                tokens: tokens, startPosition: startPosition, rowLogits: rowLogits)
+        #endif
+        #if !TUFF_ENGINE_AFFINE_ONLY
+        case .gptOss:
+            throw PrefillError.chunkedUnsupported("GPT-OSS does not verify sampled speculative blocks")
         #endif
         case .inkling:
             throw PrefillError.chunkedUnsupported("Inkling does not verify speculative blocks")
@@ -420,13 +462,6 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         }
     }
 
-    var gptOssSplitExpertLayers: UInt64 {
-        #if !TUFF_ENGINE_AFFINE_ONLY
-        if case .gptOss(let runner) = backend { return runner.splitExpertLayers }
-        #endif
-        return 0
-    }
-
     func selectHead(pureGreedy: Bool) {
         #if !TUFF_ENGINE_GPT_OSS
         if case .affine(let runner) = backend { runner.selectHead(pureGreedy: pureGreedy) }
@@ -542,18 +577,6 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.batchedPrefillProjections
         #endif
         case .inkling: return 0
-        }
-    }
-    /// Diagnostic kernel timing report; see `RealForwardRunner.benchmarkDecodeKernels`.
-    public func benchmarkDecodeKernels() throws -> String {
-        switch backend {
-        #if !TUFF_ENGINE_GPT_OSS
-        case .affine(let runner): return try runner.benchmarkDecodeKernels()
-        #endif
-        #if !TUFF_ENGINE_AFFINE_ONLY
-        case .gptOss: return "kernel benchmark is not available for GPT-OSS\n"
-        #endif
-        case .inkling: return "kernel benchmark is not available for Inkling\n"
         }
     }
     public var totalGPULayerNanos: UInt64 {
@@ -792,3 +815,32 @@ extension ModelForwardRunner: PrefillPhaseReporting {
         }
     }
 }
+
+#if !TUFF_ENGINE_GPT_OSS
+extension ModelForwardRunner: MTPDraftingRunner {
+    private var affineRunner: RealForwardRunner? {
+        if case .affine(let runner) = backend { return runner }
+        return nil
+    }
+
+    public func prepareMTPDrafting() -> Bool { affineRunner?.prepareMTPDrafting() ?? false }
+
+    public func resetMTPDrafting() { affineRunner?.resetMTPDrafting() }
+
+    public func proposeMTP(history: [Int32], maxTokens: Int, startPosition: Int) async throws -> DraftProposal {
+        guard let runner = affineRunner else { return DraftProposal(tokenIDs: []) }
+        return try await runner.proposeMTP(history: history, maxTokens: maxTokens, startPosition: startPosition)
+    }
+
+    public func setSpeculativeBoundaryToken(_ token: Int32) {
+        affineRunner?.setSpeculativeBoundaryToken(token)
+    }
+
+    public var pendingSpeculativeToken: Int32? { affineRunner?.pendingSpeculativeToken }
+
+    public var mtpPolicyMemory: MTPBlockPolicy.Memory? {
+        get { affineRunner?.mtpPolicyMemory }
+        set { affineRunner?.mtpPolicyMemory = newValue }
+    }
+}
+#endif

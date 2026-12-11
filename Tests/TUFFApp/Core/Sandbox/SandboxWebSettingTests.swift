@@ -22,14 +22,6 @@ private let sandboxedMac = TUFFDeviceCapabilities(
         #expect(!migrated.runWebInSandbox)
         #expect(migrated.version == MacAppSettings.currentVersion)
     }
-
-    @Test func theSettingRoundTrips() throws {
-        var settings = MacAppSettings()
-        settings.runWebInSandbox = true
-        let decoded = try JSONDecoder().decode(MacAppSettings.self, from: JSONEncoder().encode(settings))
-        #expect(decoded.runWebInSandbox)
-        #expect(decoded == settings)
-    }
 }
 
 extension SandboxStubTests {

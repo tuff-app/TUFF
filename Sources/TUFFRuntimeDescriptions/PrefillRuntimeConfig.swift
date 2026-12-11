@@ -106,8 +106,6 @@ public struct PrefillRuntimeConfig: Sendable, Equatable {
         self.chunkTokens = chunkTokens
     }
 
-    public var enabled: Bool { mode == .chunked }
-
     public static var off: PrefillRuntimeConfig {
         PrefillRuntimeConfig(mode: .off, chunkTokens: 128)
     }

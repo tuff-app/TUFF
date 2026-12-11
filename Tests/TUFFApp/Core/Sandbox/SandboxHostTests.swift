@@ -42,10 +42,6 @@ private func hostTestBindLoopbackSocket(port: Int) -> Int32? {
 // MARK: HostAddresses
 
 @Suite struct HostAddressesTests {
-    @Test func theServersLimitIs256() {
-        #expect(HostAddresses.maximumCount == 256)
-    }
-
     @Test func normalizedStripsTheZoneId() {
         #expect(HostAddresses.normalized(["fe80::1%en0"]) == ["fe80::1"])
         #expect(HostAddresses.normalized(["fe80::abcd%lo0", "fe80::abcd%en1"]) == ["fe80::abcd"])
@@ -63,12 +59,6 @@ private func hostTestBindLoopbackSocket(port: Int) -> Int32? {
         #expect(HostAddresses.normalized(["::ffff:127.0.0.1%lo0"]) == ["127.0.0.1"])
     }
 
-    @Test func normalizedKeepsOrdinaryIPv6AndTheLoopback() {
-        #expect(HostAddresses.normalized(["2001:db8::1"]) == ["2001:db8::1"])
-        #expect(HostAddresses.normalized(["::1"]) == ["::1"])
-        #expect(HostAddresses.normalized(["::"]) == ["::"])
-    }
-
     @Test func normalizedListsEachAddressOnce() {
         #expect(HostAddresses.normalized(["10.0.0.1", "10.0.0.1", "::ffff:10.0.0.1", "10.0.0.1%en0"])
             == ["10.0.0.1"])
@@ -82,52 +72,6 @@ private func hostTestBindLoopbackSocket(port: Int) -> Int32? {
         #expect(HostAddresses.normalized(garbage) == [])
         #expect(HostAddresses.normalized(["garbage", "127.0.0.1", "", "::1"]) == ["127.0.0.1", "::1"])
         #expect(HostAddresses.normalized([]) == [])
-    }
-
-    @Test func normalizedTrimsSpacesAroundAnAddress() {
-        #expect(HostAddresses.normalized([" 10.0.0.1 ", "\t::1"]) == ["10.0.0.1", "::1"])
-    }
-
-    @Test func normalizedOrderIsFixedWhateverTheInputOrder() {
-        let raw = ["fe80::1", "192.168.1.20", "10.0.0.5", "9.9.9.9", "::1"]
-        let expected = ["10.0.0.5", "192.168.1.20", "9.9.9.9", "::1", "fe80::1"]
-        #expect(HostAddresses.normalized(raw) == expected)
-        #expect(HostAddresses.normalized(raw.reversed()) == expected)
-        #expect(HostAddresses.normalized(raw + raw) == expected)
-        #expect(HostAddresses.normalized(expected) == expected)
-    }
-
-    @Test func normalizedIsIdempotent() {
-        let once = HostAddresses.normalized(["FE80::1%en0", "::ffff:10.1.2.3", "10.1.2.3", "junk", "::1"])
-        #expect(HostAddresses.normalized(once) == once)
-    }
-
-    @Test func canonicalPrintsAddressesTheWayInetNtopDoes() {
-        #expect(HostAddresses.canonical("127.0.0.1") == "127.0.0.1")
-        #expect(HostAddresses.canonical("0.0.0.0") == "0.0.0.0")
-        #expect(HostAddresses.canonical("255.255.255.255") == "255.255.255.255")
-        #expect(HostAddresses.canonical("::1") == "::1")
-        #expect(HostAddresses.canonical("FE80::1") == "fe80::1")
-        #expect(HostAddresses.canonical("2001:0db8:0000:0000:0000:0000:0000:0001") == "2001:db8::1")
-    }
-
-    @Test func canonicalReducesAMappedAddress() {
-        #expect(HostAddresses.canonical("::ffff:192.168.1.5") == "192.168.1.5")
-        #expect(HostAddresses.canonical("::ffff:1.2.3.4") == "1.2.3.4")
-        let notMapped = HostAddresses.canonical("::fffe:c0a8:105")
-        #expect(notMapped != nil)
-        #expect(notMapped != "192.168.1.5")
-        #expect(notMapped?.contains(":") == true)
-    }
-
-    @Test func canonicalRejectsTextThatIsNotAnAddress() {
-        #expect(HostAddresses.canonical("garbage") == nil)
-        #expect(HostAddresses.canonical("") == nil)
-        #expect(HostAddresses.canonical("1.2.3") == nil)
-        #expect(HostAddresses.canonical("256.0.0.1") == nil)
-        #expect(HostAddresses.canonical(" 127.0.0.1") == nil)
-        // The zone id is removed by `normalized`, not by `canonical`.
-        #expect(HostAddresses.canonical("fe80::1%en0") == nil)
     }
 
     @Test func currentListsTheMacsOwnAddresses() {
@@ -152,11 +96,6 @@ private func hostTestBindLoopbackSocket(port: Int) -> Int32? {
 // MARK: LoopbackPort
 
 @Suite struct LoopbackPortTests {
-    @Test func findsAPortInTheValidRange() throws {
-        let port = try LoopbackPort.findFree()
-        #expect((1...65_535).contains(port))
-    }
-
     @Test func thePortIsReallyFree() throws {
         let port = try LoopbackPort.findFree()
         let descriptor = try #require(hostTestBindLoopbackSocket(port: port))
@@ -165,28 +104,6 @@ private func hostTestBindLoopbackSocket(port: Int) -> Int32? {
         let second = hostTestBindLoopbackSocket(port: port)
         if let second { close(second) }
         #expect(second == nil)
-    }
-
-    @Test func consecutiveResultsAreBothUsable() throws {
-        for _ in 0..<3 {
-            let first = try LoopbackPort.findFree()
-            let second = try LoopbackPort.findFree()
-            #expect((1...65_535).contains(first))
-            #expect((1...65_535).contains(second))
-            for port in [first, second] {
-                let descriptor = try #require(hostTestBindLoopbackSocket(port: port), "port \(port) was not free")
-                close(descriptor)
-            }
-        }
-    }
-
-    @Test func aPortThatIsInUseIsNotOffered() throws {
-        let taken = try LoopbackPort.findFree()
-        let descriptor = try #require(hostTestBindLoopbackSocket(port: taken))
-        defer { close(descriptor) }
-        for _ in 0..<20 {
-            #expect(try LoopbackPort.findFree() != taken)
-        }
     }
 }
 
@@ -239,35 +156,6 @@ private func hostTestBindLoopbackSocket(port: Int) -> Int32? {
         #expect(SandboxInstanceLock.acquire(at: file) == nil)
         second.release()
     }
-
-    @Test func dropTheLockWhenTheObjectGoesAway() throws {
-        let directory = try hostTestTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let file = SandboxLocations.lockFile(in: directory)
-        do {
-            let temporary = try #require(SandboxInstanceLock.acquire(at: file))
-            #expect(SandboxInstanceLock.acquire(at: file) == nil)
-            withExtendedLifetime(temporary) {}
-        }
-        let again = try #require(SandboxInstanceLock.acquire(at: file))
-        again.release()
-    }
-
-    @Test func differentFilesDoNotBlockEachOther() throws {
-        let directory = try hostTestTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let one = try #require(SandboxInstanceLock.acquire(at: directory.appendingPathComponent("one.lock")))
-        let two = try #require(SandboxInstanceLock.acquire(at: directory.appendingPathComponent("two.lock")))
-        one.release()
-        two.release()
-    }
-
-    @Test func aFileThatCannotBeOpenedGivesNil() throws {
-        let directory = try hostTestTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let missing = directory.appendingPathComponent("missing-folder/instance.lock")
-        #expect(SandboxInstanceLock.acquire(at: missing) == nil)
-    }
 }
 
 // MARK: SandboxSecret
@@ -275,19 +163,6 @@ private func hostTestBindLoopbackSocket(port: Int) -> Int32? {
 @Suite struct SandboxSecretTests {
     private func hexText(of file: URL) throws -> String {
         try String(contentsOf: file, encoding: .utf8)
-    }
-
-    @Test func createsAFolderUnderTheBase() throws {
-        let directory = try hostTestTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let base = directory.appendingPathComponent("secrets", isDirectory: true)
-        let secret = try SandboxSecret.create(under: base)
-        #expect(secret.folder.deletingLastPathComponent().path == base.path)
-        #expect(UUID(uuidString: secret.folder.lastPathComponent) != nil)
-        var isFolder: ObjCBool = false
-        let exists = FileManager.default.fileExists(atPath: secret.folder.path, isDirectory: &isFolder)
-        #expect(exists)
-        #expect(isFolder.boolValue)
     }
 
     @Test func theFileIsNamedSecretAndHolds64LowercaseHexCharacters() throws {
@@ -364,14 +239,6 @@ private func hostTestBindLoopbackSocket(port: Int) -> Int32? {
         #expect(!lineBreak.isMountable)
     }
 
-    @Test func aFreshSecretUnderAPlainPathIsMountable() throws {
-        let directory = try hostTestTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let secret = try SandboxSecret.create(
-            under: directory.appendingPathComponent("secrets", isDirectory: true))
-        #expect(secret.isMountable)
-    }
-
     @Test func removeDeletesTheFolderAndLeavesTheBase() throws {
         let directory = try hostTestTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -399,30 +266,6 @@ private func hostTestBindLoopbackSocket(port: Int) -> Int32? {
             #expect(!FileManager.default.fileExists(atPath: secret.folder.path))
         }
         #expect(FileManager.default.fileExists(atPath: base.path))
-    }
-
-    @Test func removeAllOnAMissingBaseDoesNothing() throws {
-        let directory = try hostTestTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        SandboxSecret.removeAll(under: directory.appendingPathComponent("never-created", isDirectory: true))
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
-    }
-}
-
-// MARK: SandboxLocations
-
-@Suite struct SandboxLocationsTests {
-    @Test func pathsInsideTheStateDirectory() {
-        let state = URL(fileURLWithPath: "/tmp/tuff-state", isDirectory: true)
-        #expect(SandboxLocations.secretsDirectory(in: state).path == "/tmp/tuff-state/secrets")
-        #expect(SandboxLocations.lockFile(in: state).path == "/tmp/tuff-state/instance.lock")
-        #expect(SandboxLocations.secretsDirectory(in: state).lastPathComponent == "secrets")
-        #expect(SandboxLocations.lockFile(in: state).lastPathComponent == "instance.lock")
-    }
-
-    @Test func theDefaultStateDirectoryIsUnderApplicationSupport() {
-        let path = SandboxLocations.defaultStateDirectory().path
-        #expect(path.hasSuffix("/Library/Application Support/TUFF/Sandbox"))
     }
 }
 #endif

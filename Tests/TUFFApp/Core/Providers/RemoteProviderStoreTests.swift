@@ -51,7 +51,6 @@ import TUFFInferenceTypes
         #expect(!FileManager.default.fileExists(atPath: root.path))
 
         let model = makeAppModel(providerStore: providers)
-        #expect(model.remoteModelChoices.isEmpty)
         model.selectRemoteModel(RemoteModelID(providerID: "openai", modelID: "gpt-x"))
         #expect(!model.isRemoteSelected)
         #expect(model.usesLocalRuntime)
@@ -210,7 +209,6 @@ import TUFFInferenceTypes
     @Test func aRemoteModelIsChosenMarkedAndRequestedWithItsTools() throws {
         let model = makeAppModel(providerStore: .inMemory([provider]))
         let id = provider.modelID("vendor/model-x")
-        #expect(model.remoteModelChoices.map(\.model) == [id])
         model.selectRemoteModel(id)
         #expect(model.isRemoteSelected)
         #expect(!model.usesLocalRuntime)

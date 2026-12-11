@@ -61,22 +61,26 @@ final class Sampler {
     @discardableResult
     func sample(commandBuffer: MTLCommandBuffer,
                        logits: MTLBuffer,
+                       logitsOffset: Int = 0,
                        probs: MTLBuffer,
                        history: [Int32],
                        config: GenerationConfig,
                        position: Int,
-                       outToken: MTLBuffer) -> SamplePath {
+                       outToken: MTLBuffer,
+                       outTokenOffset: Int = 0) -> SamplePath {
         let v = UInt32(vocab)
 
         let appliedPenalty = config.repetitionPenalty != 1.0 && !history.isEmpty
         if appliedPenalty {
             applyRepetitionPenaltyInPlace(logits: logits,
+                                          logitsOffset: logitsOffset,
                                           history: history,
                                           penalty: config.repetitionPenalty)
         }
 
         softcap.encode(commandBuffer: commandBuffer,
-                       logits: logits, probs: probs, v: v, softcap: logitSoftcap)
+                       logits: logits, logitsOffset: logitsOffset,
+                       probs: probs, v: v, softcap: logitSoftcap)
 
         let isGreedy = config.temperature == 0
         let seed = Self.seedFor(config: config, position: position)
@@ -85,13 +89,15 @@ final class Sampler {
             topK64Kernel.encode(commandBuffer: commandBuffer,
                                 probs: probs,
                                 outToken: outToken,
+                                outTokenOffset: outTokenOffset,
                                 temperature: config.temperature,
                                 topP: config.topP ?? 1.0,
                                 seed: seed,
                                 topK: UInt32(k))
         } else {
             sampleKernel.encode(commandBuffer: commandBuffer,
-                                probs: probs, outToken: outToken, v: v,
+                                probs: probs, outToken: outToken,
+                                outTokenOffset: outTokenOffset, v: v,
                                 temperature: isGreedy ? 0.0 : config.temperature,
                                 topK: UInt32(config.topK ?? 0),
                                 topP: config.topP ?? 1.0,
@@ -119,9 +125,10 @@ final class Sampler {
     /// value, penalize, and invert through atanh so the downstream
     /// softcap+softmax kernel reproduces the penalized capped logit.
     private func applyRepetitionPenaltyInPlace(logits: MTLBuffer,
+                                               logitsOffset: Int = 0,
                                                history: [Int32],
                                                penalty: Float) {
-        let ptr = logits.contents().bindMemory(to: Float16.self, capacity: vocab)
+        let ptr = (logits.contents() + logitsOffset).bindMemory(to: Float16.self, capacity: vocab)
         penaltySeenWords.withUnsafeMutableBufferPointer { seen in
             // Histories can shrink or change between calls; no prefix is assumed.
             seen.initialize(repeating: 0)

@@ -7,21 +7,21 @@ import TUFFRuntimeDescriptions
 /// The several-rows expert kernels against the one-row kernels, byte for
 /// byte, and the visit order decode lookahead predicts along. Needs no model.
 @Suite struct InklingRowKernelTests {
-    /// The load-time comparison, repeated on fresh random weights, and once
-    /// more at Inkling 2 Mini's own shapes (hidden 2304, intermediate 1152)
-    /// with eight distinct experts.
+    /// The load-time comparison on fresh random weights (its small shape
+    /// binds eight distinct experts), and once more at Inkling 2 Mini's own
+    /// shapes (hidden 2304, intermediate 1152). Filling random expert blobs
+    /// on the CPU is most of this test's time, so the Mini shape binds three
+    /// distinct blobs round-robin instead of eight.
     @Test func rowKernelsGiveTheOneRowKernelsBytes() throws {
         let context = try MetalContext()
         try context.prepareKernelGroups([.core, .inkling])
         let kernels = try InklingKernels(context: context)
         #expect(kernels.hasRowKernels)
-        for _ in 0..<4 {
-            #expect(InklingForwardRunner.rowKernelsMatch(kernels, device: context.device))
-        }
+        #expect(InklingForwardRunner.rowKernelsMatch(kernels, device: context.device))
         let queue = try #require(context.device.makeCommandQueue())
         var random = SystemRandomNumberGenerator()
         let mini = RowKernelProbe(kernels: kernels, device: context.device, queue: queue,
-                                  columns: 2304, intermediate: 1152)
+                                  columns: 2304, intermediate: 1152, distinctBlobs: 3)
         #expect(try mini.run(using: &random))
     }
 

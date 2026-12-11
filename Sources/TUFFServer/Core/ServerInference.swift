@@ -20,6 +20,8 @@ public struct ServerCompletion: Codable, Equatable, Sendable {
     public let finishReason: String
     public let usage: OpenAIUsage
     public var timingSeconds: [String: Double]
+    /// Multi-token prediction counts for the reply, as `tuff_speculation`.
+    public var speculation: [String: Int] = [:]
 
     public init(content: String,
                 reasoning: String = "",

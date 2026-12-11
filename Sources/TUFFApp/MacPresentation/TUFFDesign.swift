@@ -16,7 +16,6 @@ public enum TUFFDesign {
         public static let xs: CGFloat = 8
         public static let sm: CGFloat = 12
         public static let md: CGFloat = 16
-        public static let lg: CGFloat = 24
         public static let xl: CGFloat = 32
         /// The margin around a workspace's content.
         public static let page: CGFloat = 28
@@ -36,9 +35,6 @@ public enum TUFFDesign {
         public static let control: CGFloat = 8
         /// Tiles in the transcript: tool activity, thinking, attachments.
         public static let panel: CGFloat = 12
-        /// Settings groups: grouped rows read better with a tighter corner
-        /// than a content card.
-        public static let form: CGFloat = 12
 
         public static func concentric(outer: CGFloat, padding: CGFloat) -> CGFloat {
             max(0, outer - padding)
@@ -167,44 +163,6 @@ struct TUFFCardModifier: ViewModifier {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(TUFFDesign.cardColor, in: shape)
             .shadow(color: .black.opacity(colorScheme == .dark ? 0 : 0.05), radius: 6, y: 2)
-    }
-}
-
-/// A short label beside a title, such as "Recommended". One style for every
-/// badge in the app.
-public struct TUFFBadge: View {
-    public enum Tone { case accent, neutral, warning }
-    let text: String
-    let tone: Tone
-
-    public init(_ text: String, tone: Tone = .accent) {
-        self.text = text
-        self.tone = tone
-    }
-
-    public var body: some View {
-        Text(text)
-            .appFont(.caption.weight(.semibold))
-            .foregroundStyle(foreground)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background(background, in: Capsule())
-    }
-
-    private var foreground: Color {
-        switch tone {
-        case .accent: TUFFMacTheme.accentTextColor
-        case .neutral: TUFFDesign.secondaryTextColor
-        case .warning: TUFFMacTheme.accentTextColor
-        }
-    }
-
-    private var background: Color {
-        switch tone {
-        case .accent: TUFFMacTheme.accentColor.opacity(0.14)
-        case .neutral: Color.primary.opacity(0.07)
-        case .warning: TUFFMacTheme.accentColor.opacity(0.14)
-        }
     }
 }
 
@@ -616,9 +574,6 @@ struct TUFFHoverGlass<S: Shape>: ViewModifier {
 }
 
 public extension View {
-    func tuffHoverGlass<S: Shape>(_ shape: S) -> some View {
-        modifier(TUFFHoverGlass(shape: shape))
-    }
 
     func tuffHoverGlass() -> some View {
         modifier(TUFFHoverGlass(shape: Circle()))

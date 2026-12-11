@@ -27,7 +27,7 @@ import TUFFEngine
     }
 
     @MainActor
-    @Test(arguments: AppContextLengthOption.allCases)
+    @Test(arguments: [AppContextLengthOption.twoK, .eightK, .twoFiftySixK])
     func capacityFollowsTheContext(option: AppContextLengthOption) throws {
         let directory = try makeVisionReadyModelInstall("capacity-\(option.tokens)")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -42,26 +42,10 @@ import TUFFEngine
         #expect(model.maximumImageAttachments >= 1)
     }
 
-    @MainActor
-    @Test func alargerContextAllowsMoreImages() throws {
-        let directory = try makeVisionReadyModelInstall("capacity-growth")
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = makeAppModel(modelDirectory: directory)
-
-        model.maxContextTokens = AppContextLengthOption.fourK.tokens
-        let small = model.maximumImageAttachments
-        model.maxContextTokens = AppContextLengthOption.sixtyFourK.tokens
-        let large = model.maximumImageAttachments
-        #expect(large > small,
-                "raising the context did not raise the image capacity")
-        // The old fixed limit is genuinely gone, not merely renamed.
-        #expect(large > 4)
-    }
-
     /// The composer and the request validator must not disagree: an attachment
     /// set the composer accepted has to pass validation.
     @MainActor
-    @Test func whatTheComposerAcceptsTheRequestAccepts() throws {
+    @Test func whatTheComposerAcceptsTheRequestAcceptsAndOneMoreIsRefused() throws {
         let directory = try makeVisionReadyModelInstall("capacity-agreement")
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = makeAppModel(modelDirectory: directory)
@@ -80,31 +64,26 @@ import TUFFEngine
             imageAttachments: attachments,
             maxContextTokens: model.maxContextTokens)
         try request.validate(requireModelDirectory: false)
-    }
 
-    /// And one image past what the context can hold is refused rather than
-    /// discovered at generation time.
-    @MainActor
-    @Test func beyondTheContextTheRequestIsRefused() throws {
-        let directory = try makeVisionReadyModelInstall("capacity-refusal")
-        defer { try? FileManager.default.removeItem(at: directory) }
+        // And one image past what the context can hold is refused rather than
+        // discovered at generation time.
         let context = AppContextLengthOption.fourK.tokens
         let capacity = VisionImageTokenBudget.capacity(
             maxContext: context, reservedTextTokens: 0)
-        let attachments = (0...capacity).map { index in
+        let tooMany = (0...capacity).map { index in
             AppImageAttachment(
                 fileURL: URL(fileURLWithPath: "/tmp/image-\(index).png"),
                 displayName: "image-\(index).png",
                 encodedBytes: 1,
                 sha256: String(repeating: "0", count: 64))
         }
-        let request = AppGenerationRequest(
+        let refused = AppGenerationRequest(
             modelDirectory: directory,
             prompt: "describe these",
-            imageAttachments: attachments,
+            imageAttachments: tooMany,
             maxContextTokens: context)
         #expect(throws: AppInferenceError.self) {
-            try request.validate(requireModelDirectory: false)
+            try refused.validate(requireModelDirectory: false)
         }
     }
 

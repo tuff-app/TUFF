@@ -14,13 +14,11 @@ package final class VisionScratch {
     package let k: MTLBuffer?
     package let v: MTLBuffer?
     package let attention: MTLBuffer
+    /// The up projection folds GeGLU into its epilogue, writing here.
     package let gate: MTLBuffer
-    /// Nil when the up projection folds GeGLU into its epilogue.
-    package let up: MTLBuffer?
 
     package init(device: MTLDevice, rows: Int, config: VisionConfig,
-                 needsSeparateKV: Bool = true,
-                 needsSeparateUp: Bool = true) throws {
+                 needsSeparateKV: Bool = true) throws {
         paddedRows = ((rows + 63) / 64) * 64
         self.rows = rows
         self.hiddenSize = config.hiddenSize
@@ -40,13 +38,11 @@ package final class VisionScratch {
         v = needsSeparateKV ? try buffer(paddedRows * config.hiddenSize) : nil
         attention = try buffer(paddedRows * config.hiddenSize)
         gate = try buffer(paddedRows * config.intermediateSize + 64)
-        up = needsSeparateUp
-            ? try buffer(paddedRows * config.intermediateSize + 64) : nil
     }
 
     private var buffers: [MTLBuffer] {
         [normalizedPatches, hiddenA, hiddenB, q, attention, gate]
-            + [k, v, up].compactMap(\.self)
+            + [k, v].compactMap(\.self)
     }
 
     /// Zeroes only what a later read can actually see.

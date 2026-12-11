@@ -3,15 +3,19 @@ import Metal
 import Testing
 import TUFFValidationSupport
 @testable import TUFFEngine
+import TUFFTestSupport
 
 @Suite(.serialized) struct PrismReferenceTests {
-    @Test func pinnedTwoBGreedyReference() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_PRISM_2B_OUTPUT", "TUFF_PRISM_2B_REFERENCE")))
+    func pinnedTwoBGreedyReference() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["TUFF_PRISM_2B_OUTPUT"], let reference = env["TUFF_PRISM_2B_REFERENCE"] else { return }
         try await compare(path: path, reference: reference, architecture: .bonsai2_2B)
     }
 
-    @Test func pinned27BGreedyReference() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_PRISM_27B_OUTPUT", "TUFF_PRISM_27B_REFERENCE")))
+
+    func pinned27BGreedyReference() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["TUFF_PRISM_27B_OUTPUT"], let reference = env["TUFF_PRISM_27B_REFERENCE"] else { return }
         try await compare(path: path, reference: reference, architecture: .bonsai2_27B)

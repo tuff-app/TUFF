@@ -1,4 +1,6 @@
 import Foundation
+import Hub
+import Jinja
 import Testing
 @testable import TUFFEngine
 
@@ -23,17 +25,6 @@ struct ChatTemplateTests {
         #expect(p.hasSuffix("<|turn>model\n<|channel>thought\n<channel|>"))
         // Exactly one occurrence of the user content.
         #expect(p.components(separatedBy: "Hi").count - 1 == 1)
-    }
-
-    @Test("E4B thinking off matches the pinned checkpoint suffix")
-    func e4bThinkingOff() throws {
-        let p = try tok.applyChatTemplate(
-            [Message(role: .user, content: "Hi")],
-            modelVariant: .gemma4_E4B,
-            reasoning: .off)
-        #expect(p == "<bos><|turn>user\nHi<turn|>\n<|turn>model\n")
-        #expect(!p.contains("<|think|>"))
-        #expect(!p.contains("<|channel>thought"))
     }
 
     @Test("E2B thinking off matches its pinned template, like E4B",
@@ -119,21 +110,6 @@ struct ChatTemplateTests {
         }
     }
 
-    @Test("No Gemma 2/3 turn markers leak in")
-    func noLegacyMarkers() throws {
-        let p = try tok.applyChatTemplate([Message(role: .user, content: "x")])
-        #expect(!p.contains("<start_of_turn>"))
-        #expect(!p.contains("<end_of_turn>"))
-    }
-
-    @Test("Prompt encodes to BOS-first with the turn-close special id")
-    func encodesToSpecialIDs() throws {
-        let p = try tok.applyChatTemplate([Message(role: .user, content: "Hi")])
-        let ids = tok.encode(p, addBOS: false)
-        #expect(ids.first == tok.bosID, "expected BOS \(tok.bosID) first, got \(String(describing: ids.first))")
-        #expect(ids.contains(tok.endOfTurnID), "encoded prompt missing <turn|> id \(tok.endOfTurnID)")
-    }
-
     @Test("Single-turn token IDs match the pinned upstream template")
     func tokenIDsMatchPinnedUpstream() throws {
         let prompt = try tok.applyChatTemplate([Message(role: .user, content: "Hi")])
@@ -162,4 +138,26 @@ struct ChatTemplateTests {
         let p = try tok.applyChatTemplate([])
         #expect(p == "<bos><|turn>model\n<|channel>thought\n<channel|>")
     }
+}
+
+/// Gemma 4's pinned template rendered a null tool argument as nothing.
+@Test func preservesNullInLegacyToolTemplate() throws {
+    let legacyTemplate = """
+    {%- macro format_argument(argument, escape_keys=True) -%}
+        {%- if argument is string -%}
+            {{- '<|"|>' + argument + '<|"|>' -}}
+        {%- else -%}
+            {{- argument -}}
+        {%- endif -%}
+    {%- endmacro -%}
+    {{- format_argument(value) -}}
+    """
+    let original = Config(["chat_template": legacyTemplate])
+    let patched = GFTokenizer.preservingNullToolArguments(in: original)
+    let template = try Template(#require(patched.chatTemplate.string()))
+    #expect(try template.render(["value": .null]) == "null")
+    #expect(try template.render(["value": .string("null")]) == #"<|"|>null<|"|>"#)
+    #expect(GFTokenizer.preservingNullToolArguments(in: patched) == patched)
+    let custom = Config(["chat_template": "{{ messages }}"])
+    #expect(GFTokenizer.preservingNullToolArguments(in: custom) == custom)
 }

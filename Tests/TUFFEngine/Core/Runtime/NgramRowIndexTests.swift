@@ -101,22 +101,6 @@ import Foundation
         #expect(streamed == batched)
         #expect(context == batchedContext)
     }
-
-    /// Every row has to land inside its own head's slice of the table, or the
-    /// gather reads another head's embeddings.
-    @Test func everyRowLandsInsideItsHeadsRange() throws {
-        guard let g = try Self.loadGolden() else { return }
-        let index = Self.index(g)
-        let (rows, _) = index.rows(for: g.tokens,
-                                   context: index.initialContext())
-        for (slot, row) in rows.enumerated() {
-            let head = slot % index.heads
-            let lower = g.headOffsets[head]
-            let upper = lower + g.headVocabSizes[head]
-            #expect(row >= lower && row < upper,
-                    "head \(head) row \(row) outside [\(lower), \(upper))")
-        }
-    }
 }
 
 /// Qwen 4 35B-A3B's MLX conversion drops the hash constants, so the engine
@@ -129,7 +113,7 @@ import Foundation
         let headVocabSizes: [Int64]
     }
 
-    @Test func derivationReproducesFlashNextStoredConstants() throws {
+    @Test func derivationReproducesStoredConstantsAndQwen4PrimeSizes() throws {
         guard let url = Bundle.module.url(forResource: "ngram-rows", withExtension: "json",
                                           subdirectory: "qwen4exp") else {
             Issue.record("n-gram row fixture is missing from the bundle")
@@ -141,16 +125,15 @@ import Foundation
         #expect(derived.multipliers == stored.multipliers)
         #expect(derived.headOffsets == stored.headOffsets)
         #expect(derived.headVocabSizes == stored.headVocabSizes)
-    }
 
-    @Test func qwen4DerivesItsPrimeTableSizes() {
-        let config = ArchConfig.qwen4_35B_A3B
-        #expect(!config.ngramEmbedding.storesHashConstants)
-        let derived = config.ngramEmbedding.derivedHashConstants(unigramVocabSize: config.vocabSize)
-        #expect(derived.headVocabSizes == [
+        // Qwen 4 stores no constants, so its prime table sizes are derived.
+        let qwen4 = ArchConfig.qwen4_35B_A3B
+        #expect(!qwen4.ngramEmbedding.storesHashConstants)
+        let qwen4Derived = qwen4.ngramEmbedding.derivedHashConstants(unigramVocabSize: qwen4.vocabSize)
+        #expect(qwen4Derived.headVocabSizes == [
             10_000_019, 10_000_079, 10_000_103, 10_000_121, 10_000_139, 10_000_141,
             10_000_169, 10_000_189, 10_000_223, 10_000_229, 10_000_247, 10_000_253,
             10_000_261, 10_000_271, 10_000_303, 10_000_339])
-        #expect(derived.multipliers == [23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071])
+        #expect(qwen4Derived.multipliers == [23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071])
     }
 }

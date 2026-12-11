@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in, model-local calibration of existing TUFF prefill chunks and expert cache slots.
 
-Uses a packaged TUFFDecodeService, one loaded model at a time. It changes no
+Uses the packaged inference engine, one loaded model at a time. It changes no
 app settings. Recommendations are per model and prompt shape, and keep the
 baseline unless at least three paired repetitions match its greedy output
 and improve complete-request time beyond both the gain threshold and noise.

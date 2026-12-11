@@ -154,14 +154,12 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
         return try? controller.catalog.release(architectureID: architecture,
             macOSMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
     }
-    public var engineDownloadBytes: UInt64 { engineRelease?.archiveBytes ?? 0 }
     public var projectionLayerCount: Int {
         guard let architecture = planningCatalogID.flatMap(TUFFModelCatalog.model(id:))?.architecture,
               architecture.weightLayout == .affine,
               let variant = ModelVariant(rawValue: architecture.id.rawValue) else { return 0 }
         return ArchConfig.registeredArchitectures[variant]?.numLayers ?? 0
     }
-    public var engineInstalledBytes: UInt64 { engineRelease?.installedBytes ?? 0 }
     /// Conservative peak if the shared family engine needs installation/repair.
     public var engineInstallationTemporaryBytes: UInt64 {
         guard let release = engineRelease else { return 0 }
@@ -169,6 +167,9 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
     }
 
     public static let `default` = AppModelInstallDescriptor(
+        catalog: TUFFModelCatalog.default)
+
+    public static let gemma4_26B_A4B = AppModelInstallDescriptor(
         catalog: TUFFModelCatalog.gemma4_26B_A4B)
 
     public static let gemma4E4B = AppModelInstallDescriptor(
@@ -183,11 +184,6 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
         catalog: TUFFModelCatalog.qwen38FlashNext)
     public static let qwen4_35B_A3B = AppModelInstallDescriptor(
         catalog: TUFFModelCatalog.qwen4_35B_A3B)
-
-    /// The shipped descriptor for a model family, if one exists.
-    public static func descriptor(for family: ModelFamily) -> AppModelInstallDescriptor? {
-        catalog.first { $0.family == family }
-    }
 
     public static func descriptor(for variant: ModelVariant) -> AppModelInstallDescriptor? {
         catalog.first { $0.catalogDescriptor?.architecture.id.rawValue == variant.rawValue }
@@ -371,12 +367,6 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
     public static let catalog: [AppModelInstallDescriptor] =
         TUFFModelCatalog.all.map(AppModelInstallDescriptor.init(catalog:))
 
-    /// A short line describing what the model is good for, shown beside its
-    /// name in the picker.
-    public var summary: String {
-        catalogDescriptor?.summary ?? displayName
-    }
-
     public var shortName: String {
         isCustomCheckpoint ? displayName : (catalogDescriptor?.shortName ?? displayName)
     }
@@ -387,25 +377,26 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
                 + "You are running locally on a Mac in an app called TUFF."
     }
 
-    /// The descriptor the app products select at launch. Defaults to Gemma 4.
+    /// The descriptor the app products select at launch.
     /// `TUFF_MODEL=qwen36` in the environment wins; otherwise the persisted
     /// preference (`defaults write TUFF model qwen36`) applies, so GUI launches
-    /// without an environment also select Qwen.
-    ///
-    /// v3 renamed both the variable and the preference domain from the old
-    /// `TURBO_FIELDFARE_MODEL` / `TurboFieldfare`. The old names are still read,
-    /// after the new ones, so a machine that already selected Qwen keeps it.
+    /// without an environment also select Qwen. With neither, an installed
+    /// model is preferred over one that would need a download; see
+    /// `TUFFModelCatalog.launchDefault`.
     public static var selected: AppModelInstallDescriptor {
         let environment = ProcessInfo.processInfo.environment
         let environmentValue = environment["TUFF_MODEL"]
-            ?? environment["TURBO_FIELDFARE_MODEL"]
         let suite = TUFFApplicationDirectories.preferencesSuiteName(environment: environment)
         let preferenceValue = UserDefaults(suiteName: suite)?
             .string(forKey: "model")
-            ?? (suite == "TUFF" ? UserDefaults(suiteName: "TurboFieldfare")?.string(forKey: "model") : nil)
         guard let selector = environmentValue ?? preferenceValue,
               let descriptor = TUFFModelCatalog.model(selector: selector) else {
-            return .default
+            return AppModelInstallDescriptor(catalog: TUFFModelCatalog.launchDefault { catalog in
+                let directory = AppModelLocation.defaultURL(
+                    descriptor: AppModelInstallDescriptor(catalog: catalog))
+                return FileManager.default.fileExists(
+                    atPath: directory.appendingPathComponent("verified-install.json").path)
+            })
         }
         return AppModelInstallDescriptor(catalog: descriptor)
     }

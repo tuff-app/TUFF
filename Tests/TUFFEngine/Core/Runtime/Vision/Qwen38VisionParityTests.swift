@@ -13,7 +13,7 @@ import Foundation
         let output = URL(fileURLWithPath: try #require(environment["TUFF_QWEN_VISION_PARITY_OUTPUT"]))
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         let ctx = try MetalContext()
-        let runtime = try VisionRuntime.open(textModelURL: URL(fileURLWithPath: root), context: ctx, environment: [:])
+        let runtime = try VisionRuntime.open(textModelURL: URL(fileURLWithPath: root), context: ctx)
         let pixels = try VisionImagePreprocessor(device: ctx.device, config: runtime.config)
             .preprocess(fileURL: URL(fileURLWithPath: input))
         let features = try runtime.encodeImage(at: URL(fileURLWithPath: input))

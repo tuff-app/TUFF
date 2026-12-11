@@ -52,9 +52,9 @@ final class QwenSparseAttention {
     /// Encode after index_qk_proj and before attention, on the same queue.
     /// Scratch is shared across layers; GPU ordering, not CPU waits, protects it.
     func encode(commandBuffer cb: MTLCommandBuffer, model: Model, layer: Int,
-                projected: MTLBuffer, start: Int, tokens: Int,
+                projected: MTLBuffer, projectedOffset: Int = 0, start: Int, tokens: Int,
                 positions: MultimodalPositionIDs?, ropeDelta: Int32,
-                q: MTLBuffer, k: MTLBuffer, v: MTLBuffer, out: MTLBuffer) throws {
+                q: MTLBuffer, k: MTLBuffer, v: MTLBuffer, out: MTLBuffer, outOffset: Int = 0) throws {
         let index = config.attentionIndexer
         let state = try state(layer: layer)
         // Keep position data separate for each encoded call so the host cannot
@@ -94,7 +94,7 @@ final class QwenSparseAttention {
             e.dispatchThreadgroups(shape, threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
             e.endEncoding()
         }
-        try dispatch("prepare", [(projected, 0), (qNorm.buffer, Int(qNorm.offset)), (queries, 0), (state.rawKeys, 0), (state.positions, 0), (positionBuffer, 0)], MTLSize(width: index.numHeads + 1, height: tokens, depth: 1), width: 128)
+        try dispatch("prepare", [(projected, projectedOffset), (qNorm.buffer, Int(qNorm.offset)), (queries, 0), (state.rawKeys, 0), (state.positions, 0), (positionBuffer, 0)], MTLSize(width: index.numHeads + 1, height: tokens, depth: 1), width: 128)
         let newBlocks = Int(p.blocks) - start / index.compressRatio
         if newBlocks > 0 {
             try dispatch("pool", [(state.rawKeys, 0), (kNorm.buffer, Int(kNorm.offset)), (state.positions, 0), (state.pooled, 0)], MTLSize(width: newBlocks, height: 1, depth: 1), width: 128)
@@ -107,7 +107,7 @@ final class QwenSparseAttention {
         try dispatch("scores", [(queries, 0), (state.pooled, 0), (scores, 0)], MTLSize(width: Int(p.blocks), height: tokens, depth: 1), width: 32)
         try dispatch("select", [(scores, 0), (selected, 0)], MTLSize(width: tokens, height: 1, depth: 1), width: 256)
         try dispatch("attention_partial", [(q, 0), (k, 0), (v, 0), (selected, 0), (partial, 0)], MTLSize(width: config.numHeads, height: tokens, depth: Int(p.partitions)), width: 32)
-        try dispatch("attention_combine", [(partial, 0), (out, 0)], MTLSize(width: config.numHeads, height: tokens, depth: 1), width: 32)
+        try dispatch("attention_combine", [(partial, 0), (out, outOffset)], MTLSize(width: config.numHeads, height: tokens, depth: 1), width: 32)
     }
 
     private func state(layer: Int) throws -> State {

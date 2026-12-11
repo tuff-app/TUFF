@@ -227,6 +227,9 @@ final class DecodeServiceOutbox: @unchecked Sendable {
             runner: diagnostics?.runner.map(Self.runnerDiagnostics),
             droppedTurns: diagnostics?.droppedTurns)
         event.cachedPromptTokens = diagnostics?.cachedPromptTokens
+        event.draftedTokens = diagnostics?.draftedTokens
+        event.acceptedDraftTokens = diagnostics?.acceptedDraftTokens
+        event.speculationPaused = diagnostics?.speculationPaused
         event.conversationCacheSource = diagnostics?.conversationCacheSource
         event.retainedConversations = diagnostics?.retainedConversations
         event.retainedConversationBytes = diagnostics?.retainedConversationBytes

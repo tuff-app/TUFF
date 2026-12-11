@@ -1,9 +1,6 @@
 import Foundation
 
 public enum PrefillError: Error, CustomStringConvertible, Equatable {
-    public static let chunkedRequiresChunkedRunnerReason =
-        "chunked prefill requires a ChunkedPrefillRunner-backed runtime"
-
     case chunkedUnsupported(String)
     case chunkedRunnerDirty(String)
     case prefillCursorMismatch(String)
@@ -166,6 +163,5 @@ enum PrefillChunkPlanner {
 @_exported import TUFFRuntimeDescriptions
 public typealias PrefillKVStorageMode = TUFFRuntimeDescriptions.PrefillKVStorageMode
 public typealias PrefillExecutedMode = TUFFRuntimeDescriptions.PrefillExecutedMode
-public typealias PrefillChunkCompleteness = TUFFRuntimeDescriptions.PrefillChunkCompleteness
 public typealias PrefillExecutionDiagnostics = TUFFRuntimeDescriptions.PrefillExecutionDiagnostics
 public typealias PrefillRuntimeConfig = TUFFRuntimeDescriptions.PrefillRuntimeConfig

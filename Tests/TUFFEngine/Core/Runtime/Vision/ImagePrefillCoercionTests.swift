@@ -15,13 +15,6 @@ import Testing
         #expect(coerced?.servesImagePrompt == true)
     }
 
-    @Test func aChunkedConfigIsAlreadyFineAndIsNotRewritten() {
-        let chunked = PrefillRuntimeConfig.defaultChunked
-        #expect(chunked.servesImagePrompt)
-        // nil means "already runs", not "cannot run".
-        #expect(chunked.coercedForImagePrompt() == nil)
-    }
-
     @Test func everySelectableChunkSizeStillServesImages() {
         for tokens in RuntimeConfiguration.allowedPrefillChunkTokens {
             let config = PrefillRuntimeConfig.production(chunkTokens: tokens)

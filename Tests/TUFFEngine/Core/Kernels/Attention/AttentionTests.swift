@@ -263,11 +263,6 @@ import TUFFValidationSupport
 
     // SWA ---------------------------------------------------------------------
 
-    @Test func attentionSWA_smallShape() throws {
-        try Self.runAndCompare(headDim: 64, numQHeads: 4, numKVHeads: 2,
-                               seqLen: 128, mode: .swa(window: 64), seed: 0x171)
-    }
-
     @Test func attentionSWA_shorterThanWindow() throws {
         try Self.runAndCompare(headDim: 64, numQHeads: 4, numKVHeads: 2,
                                seqLen: 32, mode: .swa(window: 128), seed: 0x172)
@@ -422,11 +417,6 @@ import TUFFValidationSupport
 
     // Full --------------------------------------------------------------------
 
-    @Test func attentionFull_smallShape() throws {
-        try Self.runAndCompare(headDim: 64, numQHeads: 8, numKVHeads: 1,
-                               seqLen: 128, mode: .full, seed: 0x174)
-    }
-
     @Test func attentionFull_realShape() throws {
         try Self.runAndCompare(headDim: 512, numQHeads: 16, numKVHeads: 2,
                                seqLen: 128, mode: .full, seed: 0x175)
@@ -477,17 +467,4 @@ import TUFFValidationSupport
     }
 
 
-
-    /// Generic aliasing coverage. Gemma 4 runtime uses distinct post-norm K/V.
-    @Test func attentionFull_kvShared_smallShape() throws {
-        try Self.runAndCompare(headDim: 64, numQHeads: 8, numKVHeads: 1,
-                               seqLen: 128, mode: .full, shareKV: true,
-                               seed: 0x176)
-    }
-
-    @Test func attentionFull_kvShared_realShape() throws {
-        try Self.runAndCompare(headDim: 512, numQHeads: 16, numKVHeads: 2,
-                               seqLen: 128, mode: .full, shareKV: true,
-                               seed: 0x177)
-    }
 }

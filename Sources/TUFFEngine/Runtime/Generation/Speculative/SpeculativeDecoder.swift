@@ -1,3 +1,4 @@
+import Foundation
 import Metal
 
 public typealias SpeculativeDecodeMode = TUFFInferenceTypes.SpeculativeDecodeMode
@@ -289,5 +290,106 @@ public struct SpeculativeDecoder: Sendable {
             proposedTokenIDs: proposal.tokenIDs,
             targetTokenIDs: result.targetTokenIDs)
         return SpeculativeRoundPlan(verification: result, decision: decision)
+    }
+
+    /// A round for a sampled request. `boundaryToken` is the token plain
+    /// decode samples at `startPosition` (already drawn, and equal to the
+    /// proposal's first token). The verifier writes every row's logits, and
+    /// `sampleRows` draws from the rows it is given exactly as plain decode
+    /// would: row `r` with the history extended by the proposal through `r`,
+    /// at the next sampler position. A draft is accepted only when the drawn
+    /// token is that draft, so every committed token is the one plain decode
+    /// draws for the same seed; the first drawn token that differs is the
+    /// correction.
+    ///
+    /// Rows are drawn in two batches, the first `firstDrawRows` and then the
+    /// rest only if all of those matched: a row after a mismatch is never
+    /// used, and each draw costs about what decode's own draw does.
+    public func verifySampledRound(
+        proposal: DraftProposal,
+        boundaryToken: Int32,
+        startPosition: Int,
+        verifier: any SpeculativeVerificationRunner,
+        rowLogits: MTLBuffer,
+        firstDrawRows: Int = 2,
+        sampleRows: (_ rows: Range<Int>) throws -> [Int32]
+    ) async throws -> SpeculativeRoundPlan {
+        guard proposal.count > 0 else {
+            throw SpeculativeDecodingError.emptyProposal
+        }
+        guard proposal.count <= maximumBlockTokens else {
+            throw SpeculativeDecodingError.invalidBlockSize(
+                requested: proposal.count,
+                maximum: maximumBlockTokens)
+        }
+        guard proposal.tokenIDs[0] == boundaryToken else {
+            throw SpeculativeDecodingError.invalidPredictionCount(
+                expected: proposal.count, actual: 0)
+        }
+        let metrics = try await verifier.verifySpeculativeBlockLogits(
+            tokens: proposal.tokenIDs,
+            startPosition: startPosition,
+            rowLogits: rowLogits)
+        let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let decision = try Self.drawUntilMismatch(proposal: proposal.tokenIDs,
+                                                  firstBatch: firstDrawRows,
+                                                  sampleRows: sampleRows)
+        let sampleNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start
+        // The matched drafts, then the correction or bonus. Rows after a
+        // correction were never drawn; their entries repeat it and are not
+        // read.
+        let targets = [boundaryToken] + (1...proposal.count).map { index in
+            index < decision.acceptedDraftCount
+                ? proposal.tokenIDs[index] : decision.nextTargetToken
+        }
+        let result = SpeculativeVerificationResult(
+            startPosition: startPosition,
+            proposedTokenIDs: proposal.tokenIDs,
+            targetTokenIDs: targets,
+            processedTokens: proposal.count,
+            newPosition: startPosition + proposal.count,
+            metrics: SpeculativeVerificationMetrics(
+                wallNanos: metrics.wallNanos &+ sampleNanos,
+                targetCommandBuffers: metrics.targetCommandBuffers,
+                expertReads: metrics.expertReads,
+                expertBytes: metrics.expertBytes,
+                expertCacheHits: metrics.expertCacheHits,
+                expertCacheMisses: metrics.expertCacheMisses))
+        return SpeculativeRoundPlan(verification: result, decision: decision)
+    }
+
+    /// The sampled acceptance rule. Row `r`'s draw is compared with
+    /// `proposal[r + 1]`; the first one that differs is the correction, and
+    /// when every draft matches the last row's draw is the bonus token.
+    /// `proposal[0]` is the already-drawn boundary token and always stands.
+    static func drawUntilMismatch(
+        proposal: [Int32], firstBatch: Int,
+        sampleRows: (_ rows: Range<Int>) throws -> [Int32]
+    ) throws -> SpeculativeGreedyDecision {
+        let rows = proposal.count
+        var next = 0
+        while next < rows {
+            let end = next == 0 ? min(rows, max(1, firstBatch)) : rows
+            let drawn = try sampleRows(next..<end)
+            guard drawn.count == end - next else {
+                throw SpeculativeDecodingError.invalidPredictionCount(
+                    expected: end - next, actual: drawn.count)
+            }
+            for (offset, token) in drawn.enumerated() {
+                let row = next + offset
+                if row + 1 < rows, token == proposal[row + 1] { continue }
+                if row + 1 == rows {
+                    return SpeculativeGreedyDecision(acceptedDraftCount: rows,
+                                                     firstMismatchIndex: nil,
+                                                     nextTargetToken: token)
+                }
+                return SpeculativeGreedyDecision(acceptedDraftCount: row + 1,
+                                                 firstMismatchIndex: row + 1,
+                                                 nextTargetToken: token)
+            }
+            next = end
+        }
+        // Unreachable: the last row always returns.
+        throw SpeculativeDecodingError.emptyProposal
     }
 }

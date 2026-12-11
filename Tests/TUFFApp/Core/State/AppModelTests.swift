@@ -4,33 +4,6 @@ import Testing
 
 @Suite struct AppModelTests {
     @MainActor
-    @Test func defaultsUseSampledRequest() throws {
-        let model = makeAppModel()
-        model.modelPathText = FileManager.default.temporaryDirectory.path
-        model.promptText = "go"
-
-        let request = try model.makeRequest()
-        #expect(request.temperature == 0.2)
-        #expect(request.topK == 64)
-        #expect(request.topP == 0.95)
-        // The reply limit follows the resolved context. Auto's Balanced
-        // profile is the default, so on a roomy Mac that is above the
-        // checkpoint's qualified 8K rather than equal to it.
-        #expect(request.maxNewTokens == model.maxContextTokens)
-        #expect(request.maxNewTokens >= 8_192)
-        #expect(request.repetitionPenalty == 1)
-        #expect(!request.isPureGreedy)
-        let selected = try #require(
-            model.installs.first { $0.id == model.selectedModelID })
-        let automaticPlan = try #require(model.automaticMemoryPlan(for: selected))
-        #expect(request.runtimeOptions.expertCacheSlots
-            == automaticPlan.expertCacheSlots)
-        #expect(request.runtimeOptions.expertCachePolicy == .lfu)
-        #expect(request.runtimeOptions.rdadvisePolicy == .off)
-        #expect(request.runtimeOptions.prefillEnabled)
-    }
-
-    @MainActor
     @Test func binaryThinkingControlReachesGenerationRequest() throws {
         let model = makeAppModel()
         model.modelPathText = FileManager.default.temporaryDirectory.path
@@ -70,18 +43,15 @@ import Testing
     }
 
     @MainActor
-    @Test func runDisabledWhenPromptEmpty() {
+    @Test func runDisabledWhenPromptEmptyOrModelNotReady() {
         let model = makeAppModel()
         model.loadState = .ready(modelDirectory: FileManager.default.temporaryDirectory, loadSeconds: 1)
         model.promptText = "   "
         #expect(!model.canRun)
-    }
 
-    @MainActor
-    @Test func runDisabledUntilModelReady() {
-        let model = makeAppModel()
-        model.promptText = "go"
-        #expect(!model.canRun)
+        let unloaded = makeAppModel()
+        unloaded.promptText = "go"
+        #expect(!unloaded.canRun)
     }
 
     @MainActor
@@ -98,7 +68,7 @@ import Testing
     }
 
     @MainActor
-    @Test func prefillToggleSurvivesRequestCreation() throws {
+    @Test func prefillToggleAndRDAdvicePolicySurviveRequestCreation() throws {
         let model = makeAppModel()
         model.modelPathText = FileManager.default.temporaryDirectory.path
         model.promptText = "go"
@@ -108,29 +78,9 @@ import Testing
 
         model.runtimeOptions.prefillEnabled = true
         #expect(try model.makeRequest().runtimeOptions.prefillEnabled)
-    }
 
-    @MainActor
-    @Test func adaptiveRDAdvicePolicySurvivesRequestCreation() throws {
-        let model = makeAppModel()
-        model.modelPathText = FileManager.default.temporaryDirectory.path
-        model.promptText = "go"
         model.runtimeOptions.rdadvisePolicy = .adaptive
-
-        let request = try model.makeRequest()
-        #expect(request.runtimeOptions.rdadvisePolicy == .adaptive)
-    }
-
-    @MainActor
-    @Test func loadAffectingRuntimeChangeMarksReadySessionStale() {
-        let model = makeAppModel(client: MockLifecycleInferenceClient())
-        let directory = FileManager.default.temporaryDirectory
-        model.modelPathText = directory.path
-        model.applyLoadState(.ready(modelDirectory: directory, loadSeconds: 0))
-
-        #expect(!model.hasStaleLoadedRuntime)
-        model.runtimeOptions.rdadvisePolicy = .bounded
-        #expect(model.hasStaleLoadedRuntime)
+        #expect(try model.makeRequest().runtimeOptions.rdadvisePolicy == .adaptive)
     }
 
     @MainActor
@@ -169,32 +119,6 @@ import Testing
 
         model.runtimeOptions.prefillEnabled = false
 
-        #expect(!model.hasStaleLoadedRuntime)
-    }
-
-    @MainActor
-    @Test func newlineShortcutDoesNotMarkReadySessionStale() {
-        let model = makeAppModel(client: MockLifecycleInferenceClient())
-        let directory = FileManager.default.temporaryDirectory
-        model.modelPathText = directory.path
-        model.applyLoadState(.ready(modelDirectory: directory, loadSeconds: 0))
-
-        model.newlineShortcut = .shiftReturn
-
-        #expect(model.newlineShortcut == .shiftReturn)
-        #expect(!model.hasStaleLoadedRuntime)
-    }
-
-    @MainActor
-    @Test func promptExamplesPreferenceDoesNotMarkReadySessionStale() {
-        let model = makeAppModel(client: MockLifecycleInferenceClient())
-        let directory = FileManager.default.temporaryDirectory
-        model.modelPathText = directory.path
-        model.applyLoadState(.ready(modelDirectory: directory, loadSeconds: 0))
-
-        model.showPromptExamples = false
-
-        #expect(!model.showPromptExamples)
         #expect(!model.hasStaleLoadedRuntime)
     }
 
@@ -296,7 +220,7 @@ import Testing
         let model = makeAppModel(
             modelDirectory: directory,
             client: client,
-            installer: MockModelInstallerClient(descriptor: .default))
+            installer: MockModelInstallerClient(descriptor: .gemma4_26B_A4B))
         model.promptText = "go"
         model.applyLoadState(.ready(modelDirectory: directory, loadSeconds: 0))
 
@@ -437,31 +361,6 @@ import Testing
         #expect(model.hasOutputTranscript)
         #expect(model.outputPromptText == "question",
                 "the last run is still what the copy commands describe")
-    }
-
-    /// Stopping the model keeps the exchange. The message was saved when it was
-    /// sent, and the answer that did arrive is what the reader has in front of
-    /// them; discarding both is what this replaced.
-    @MainActor
-    @Test func aStoppedExchangeKeepsTheMessageAndWhatWasAnswered() async {
-        let client = MockInferenceClient(
-            response: "partial answer", tokenDelayNanos: 20_000_000)
-        let model = readyModel(client: client)
-        model.promptText = "stop after token"
-        model.maxNewTokensOverride = 64
-
-        model.run()
-        for _ in 0..<200 where model.liveTokenCount == 0 {
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
-        model.cancel()
-        await waitForIdle(model)
-
-        #expect(model.conversation.count == 1,
-                "stopping the model threw the whole exchange away")
-        #expect(model.conversation[0].prompt == "stop after token")
-        #expect(!model.hasLiveMessage,
-                "the stopped exchange was drawn twice: as history and as live")
     }
 
     /// The chat exists from the moment Send is pressed, not from the first

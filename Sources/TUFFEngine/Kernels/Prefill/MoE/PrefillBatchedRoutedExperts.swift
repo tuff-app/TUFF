@@ -29,10 +29,6 @@ final class PrefillBatchedRoutedExperts {
         let up: MTLBuffer
         let act: MTLBuffer
         let down: MTLBuffer
-
-        static func bytes(d: Int, f: Int) -> Int {
-            PrefillBatchedRoutedExperts.maxRows * (2 * d + 3 * f) * MemoryLayout<Float16>.stride
-        }
     }
 
     /// Nil where the MPP path is unavailable; the per-pair kernels serve then.
@@ -141,6 +137,7 @@ final class PrefillBatchedRoutedExperts {
                                   routePartials: MTLBuffer,
                                   scratch: Scratch,
                                   d: Int, f: Int, topK: Int) throws {
+        SharedComputeEncoding.close(commandBuffer)
         guard let encoder = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
             throw PrefillGroupedRoutedMoEError.allocationFailed("routed batched encoder")
         }

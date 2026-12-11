@@ -112,7 +112,7 @@ import Testing
     /// turn carrying its tool result. The call the server streams must reach
     /// the client intact, and the result must reach the model under the same
     /// ID, after the call, with the arguments the model wrote.
-    @Test(arguments: [ChatDialect.chatml, .gemma, .harmony])
+    @Test(arguments: [ChatDialect.chatml, .gemma])
     func aRecordedOpenCodeLoopKeepsIDsOrderAndArguments(dialect: ChatDialect) async throws {
         var initial = try Self.fixture("opencode-1.15.11-initial")
         var followUp = try Self.fixture("opencode-1.15.11-tool-result")

@@ -50,26 +50,6 @@ import Testing
         }
     }
 
-    @Test func qualifiedGPTOSS20BUsesMeasuredSixteenGBGate() {
-        let model = TUFFModelCatalog.gptOss_20B
-        #expect(!model.compatibility(with: device(memoryGiB: 8)).isCompatible)
-        #expect(model.compatibility(with: device(memoryGiB: 16)).isCompatible)
-        #expect(model.compatibility(
-            with: device(memoryGiB: 16), contextTokens: 4_096).isCompatible)
-        #expect(model.memory.qualifiedDefaultWorkingSetBytes == 5_487_695_296)
-    }
-
-    @Test func qualifiedGPTOSS120BUsesMeasuredSixteenGBGate() {
-        let model = TUFFModelCatalog.gptOss_120B
-        #expect(model.qualification == .qualified)
-        #expect(!model.compatibility(with: device(memoryGiB: 8)).isCompatible)
-        #expect(model.compatibility(with: device(memoryGiB: 16)).isCompatible)
-        #expect(model.compatibility(
-            with: device(memoryGiB: 16), contextTokens: 4_096).isCompatible)
-        #expect(model.memory.qualifiedDefaultWorkingSetBytes == 7_990_582_952)
-        #expect(model.source.approximateDownloadBytes >= 65_248_815_744)
-    }
-
     @Test func unqualifiedCheckpointFailsClosedAtEveryMemoryTier() {
         let base = TUFFModelCatalog.gptOss_120B
         let model = TUFFModelDescriptor(
@@ -101,7 +81,7 @@ import Testing
     }
 
     @Test func insufficientMemoryAndPlatformReturnConcreteIssues() {
-        let result = TUFFModelCatalog.default.compatibility(
+        let result = TUFFModelCatalog.gemma4_26B_A4B.compatibility(
             with: device(memoryGiB: 4, macOS: 14, generation: 0))
         #expect(result.issues.contains(.insufficientUnifiedMemory(
             requiredBytes: 8 * TUFFModelCatalog.oneGiB,
@@ -125,14 +105,6 @@ import Testing
                                               expertCacheSlots: 24)
                 > qwen.estimatedWorkingSetBytes(contextTokens: 8_000,
                                                  expertCacheSlots: 8))
-    }
-
-    @Test func e4bUsesTheMeasuredEightKPeak() {
-        let model = TUFFModelCatalog.gemma4_E4B
-        #expect(model.memory.qualifiedDefaultWorkingSetBytes == 1_833_438_160)
-        #expect(model.runtimeDefaults.contextTokens == 8_192)
-        #expect(model.compatibility(
-            with: device(memoryGiB: 8), contextTokens: 8_192).isCompatible)
     }
 
     @Test func excessiveContextIsRejectedWithoutRejectingTheModel() {

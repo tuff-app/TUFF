@@ -7,22 +7,11 @@ import TUFFAppCore
 import TUFFModelCatalog
 import TUFFModelMetadata
 
-/// The host registers a process-backed runner; engine executables register the
-/// native implementation. Argument parsing and command dispatch stay small.
-public enum CLIRuntimeRegistry {
-    public typealias Runner = @Sendable (Args, FileHandle, FileHandle) async -> RunResult
-    private static let runner = Mutex<Runner?>(nil)
-
-    public static func register(_ value: @escaping Runner) { runner.withLock { $0 = value } }
-    static func current() -> Runner? { runner.withLock { $0 } }
-}
-
 public func run(args: Args, stdout: FileHandle = .standardOutput,
                 stderr: FileHandle = .standardError) async -> RunResult {
     if ["apple", AppleModelKind.onDevice.rawValue].contains(args.model) {
         return await runApple(args: args, stdout: stdout, stderr: stderr)
     }
-    if let runner = CLIRuntimeRegistry.current() { return await runner(args, stdout, stderr) }
     do {
         var args = args
         var learning: CLIAutoLearning?

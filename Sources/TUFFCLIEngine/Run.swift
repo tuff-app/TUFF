@@ -186,10 +186,13 @@ public func run(args: Args,
                 "context": String(args.maxContext),
                 "expert_cache_slots": String(runtime.expertCacheSlots),
                 "expert_cache_policy": runtime.expertCachePolicy.rawValue,
-                "expert_lookahead": ProcessInfo.processInfo.environment["TUFF_EXPERT_LOOKAHEAD"] == "off" ? "off" : "auto",
-                "small_block_prefill": SmallBlockPrefillPolicy.resolvedSetting(
-                    environment: ProcessInfo.processInfo.environment,
-                    variant: architecture.variant),
+                "expert_lookahead": {
+                    switch ProcessInfo.processInfo.environment["TUFF_EXPERT_LOOKAHEAD"] {
+                    case "off": return "off"
+                    case "staged": return "staged"
+                    default: return "auto"
+                    }
+                }(),
                 "shared_expert_overlap": SharedExpertOverlapPolicy.resolvedSetting(
                     environment: ProcessInfo.processInfo.environment,
                     variant: architecture.variant),
@@ -322,10 +325,6 @@ public func run(args: Args,
                 + "weights \(seconds(tokenizerLoaded, weightsLoaded))s, "
                 + "runner \(seconds(weightsLoaded, runnerReady))s, "
                 + "total \(seconds(loadStarted, runnerReady))s\n").utf8))
-        }
-        if ProcessInfo.processInfo.environment["TUFF_KERNEL_BENCH"] == "1" {
-            stderr.write(Data(try runner.benchmarkDecodeKernels().utf8))
-            return RunResult(exitCode: 0)
         }
         let scratch = try RawCompletionScratch(context: context,
                                                vocab: model.config.vocabSize,
@@ -503,6 +502,10 @@ public func run(args: Args,
                              lookahead.precision * 100)
                     + "\(lookahead.readsIssued) prefetch batches"
                     + (lookahead.enabled ? "" : ", turned off") + "\n"
+            }
+            if let staged = runner.expertLookaheadStaged, staged.reads > 0 {
+                lines += "  staged expert reads: \(staged.reads), adopted \(staged.adopted)"
+                    + String(format: " (%.1f%%)\n", Double(staged.adopted) / Double(staged.reads) * 100)
             }
             let pipelines = context.pipelineStatistics
             lines += "  pipelines created: \(pipelines.count) in "

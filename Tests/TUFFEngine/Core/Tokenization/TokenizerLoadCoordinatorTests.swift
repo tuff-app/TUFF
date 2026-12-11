@@ -145,6 +145,10 @@ struct TokenizerLoadRetryTests {
             == GFTokenizerLoadRetry.networkAttempts)
         #expect(GFTokenizerLoadRetry.attemptCount(
             for: .local("/tmp/tokenizer"), networkExhausted: false) == 1)
+        // Once a network load has spent its attempts, a machine with no
+        // network fails fast instead of making every later load wait again.
+        #expect(GFTokenizerLoadRetry.attemptCount(
+            for: .pretrained("some/model"), networkExhausted: true) == 1)
     }
 
     /// Once a network load has spent its attempts, a machine that simply has no

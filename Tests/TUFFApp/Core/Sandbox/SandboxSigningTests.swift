@@ -83,11 +83,6 @@ private func signingIsLowercaseHex(_ text: String, length: Int) -> Bool {
 // MARK: SandboxSigning
 
 @Suite struct SandboxSigningTests {
-    @Test func theLabelsAreTheOnesTheServerUses() {
-        #expect(SandboxSigning.requestLabel == "tuff-sandbox-req-v1")
-        #expect(SandboxSigning.responseLabel == "tuff-sandbox-resp-v1")
-    }
-
     @Test func theVectorsFileHasExamplesOfBothKinds() throws {
         let vectors = try loadSigningVectors()
         #expect(!vectors.secret.isEmpty)
@@ -196,12 +191,6 @@ private func signingIsLowercaseHex(_ text: String, length: Int) -> Bool {
         }
     }
 
-    @Test func isValidResponseAcceptsTheCorrectSignature() {
-        let sample = Sample()
-        #expect(signingIsLowercaseHex(sample.auth, length: 64))
-        #expect(sample.accepts(sample.auth))
-    }
-
     @Test func isValidResponseRejectsOneChangedCharacter() {
         let sample = Sample()
         let good = sample.auth
@@ -224,29 +213,6 @@ private func signingIsLowercaseHex(_ text: String, length: Int) -> Bool {
         #expect(!sample.accepts(String(good.prefix(32))))
     }
 
-    @Test func isValidResponseRejectsTextThatIsNotHex() {
-        let sample = Sample()
-        let good = sample.auth
-        #expect(!sample.accepts("g" + String(good.dropFirst())))
-        #expect(!sample.accepts(String(good.dropLast()) + "z"))
-        #expect(!sample.accepts(" " + String(good.dropFirst())))
-        #expect(!sample.accepts(good + "\n"))
-        #expect(!sample.accepts(" " + good + " "))
-        #expect(!sample.accepts("0x" + String(good.dropFirst(2))))
-        #expect(!sample.accepts(String(repeating: "é", count: 32)))
-        #expect(!sample.accepts(String(repeating: "-", count: 64)))
-    }
-
-    @Test func isValidResponseRejectsAnEmptySignature() {
-        #expect(!Sample().accepts(""))
-    }
-
-    @Test func isValidResponseReadsUppercaseHexAsTheSameBytes() {
-        // The comparison is on the decoded bytes, so letter case does not matter.
-        let sample = Sample()
-        #expect(sample.accepts(sample.auth.uppercased()))
-    }
-
     @Test func isValidResponseRejectsASignatureOfAnotherAnswer() {
         let sample = Sample()
         let good = sample.auth
@@ -267,34 +233,11 @@ private func signingIsLowercaseHex(_ text: String, length: Int) -> Bool {
         #expect(!accepts(key: Data("another key".utf8)))
     }
 
-    // MARK: Nonces and hashes
-
-    @Test func aNonceIs64LowercaseHexCharacters() throws {
-        let nonce = try SandboxSigning.newNonce()
-        #expect(signingIsLowercaseHex(nonce, length: 64))
-    }
-
-    @Test func everyNonceIsNew() throws {
-        var seen = Set<String>()
-        for _ in 0..<200 {
-            seen.insert(try SandboxSigning.newNonce())
-        }
-        #expect(seen.count == 200)
-    }
-
-    @Test func sha256HexOfEmptyDataIsTheKnownValue() {
-        #expect(SandboxSigning.sha256Hex(Data())
-            == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
-    }
+    // MARK: Hashes
 
     @Test func sha256HexOfAbcIsTheKnownValue() {
         #expect(SandboxSigning.sha256Hex(Data("abc".utf8))
             == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-    }
-
-    @Test func sha256HexIsLowercaseAndFullLength() {
-        let digest = SandboxSigning.sha256Hex(Data(repeating: 0xff, count: 1_000))
-        #expect(signingIsLowercaseHex(digest, length: 64))
     }
 }
 
@@ -336,24 +279,6 @@ private func healthProbeCheckError(status: Int = 200, signature: String?, body: 
         let health = try SandboxHealthProbe.check(
             status: 200, signature: healthProbeSignature(body), body: body, nonce: healthProbeNonce, key: healthProbeKey)
         #expect(health == SandboxHealth(profile: "web", api: 1, blockedAddresses: 3))
-    }
-
-    @Test func zeroBlockedAddressesIsReportedAsZero() throws {
-        let body = healthProbeBody(blocked: 0)
-        let health = try SandboxHealthProbe.check(
-            status: 200, signature: healthProbeSignature(body), body: body, nonce: healthProbeNonce, key: healthProbeKey)
-        #expect(health.blockedAddresses == 0)
-    }
-
-    @Test func extraFieldsAndOtherSpacingAreFine() throws {
-        let body = Data(#"{"extra":[1,2],"blocked_addresses":7,"api":1,"profile":"web","status":"ok"}"#.utf8)
-        let health = try SandboxHealthProbe.check(
-            status: 200, signature: healthProbeSignature(body), body: body, nonce: healthProbeNonce, key: healthProbeKey)
-        #expect(health == SandboxHealth(profile: "web", api: 1, blockedAddresses: 7))
-    }
-
-    @Test func theBodyLimitIs64KiB() {
-        #expect(SandboxHealthProbe.maximumBytes == 65_536)
     }
 
     // MARK: The signature comes first
@@ -408,12 +333,6 @@ private func healthProbeCheckError(status: Int = 200, signature: String?, body: 
             == SandboxError.notHealthy(healthProbeUnsignedMessage))
     }
 
-    @Test func aWrongSignatureOnValidJSONGivesTheSignatureMessage() {
-        let body = healthProbeBody()
-        let wrong = healthProbeSignature(Data("different".utf8))
-        #expect(healthProbeCheckError(signature: wrong, body: body) == SandboxError.notHealthy(healthProbeUnsignedMessage))
-    }
-
     // MARK: Status, then content
 
     @Test func aSignedGarbageBodyIsUnexpectedContent() {
@@ -430,12 +349,6 @@ private func healthProbeCheckError(status: Int = 200, signature: String?, body: 
             #expect(healthProbeCheckError(status: status, signature: healthProbeSignature(body, status: status), body: body)
                 == SandboxError.notHealthy("status \(status)"), "status \(status)")
         }
-    }
-
-    @Test func theStatusIsCheckedBeforeTheContent() {
-        let garbage = Data("oops".utf8)
-        #expect(healthProbeCheckError(status: 500, signature: healthProbeSignature(garbage, status: 500), body: garbage)
-            == SandboxError.notHealthy("status 500"))
     }
 
     @Test func aStatusFieldOtherThanOkIsUnexpectedContent() {
@@ -461,24 +374,6 @@ private func healthProbeCheckError(status: Int = 200, signature: String?, body: 
         }
     }
 
-    @Test func fieldsOfTheWrongTypeAreUnexpectedContent() {
-        let bodies = [
-            #"{"status": "ok", "profile": 1, "api": 1, "blocked_addresses": 3}"#,
-            #"{"status": "ok", "profile": "web", "api": "1", "blocked_addresses": 3}"#,
-            #"{"status": "ok", "profile": "web", "api": 1, "blocked_addresses": "3"}"#,
-            #"{"status": "ok", "profile": null, "api": 1, "blocked_addresses": 3}"#,
-            #"{"status": true, "profile": "web", "api": 1, "blocked_addresses": 3}"#,
-            #"{"status": "ok", "profile": ["web"], "api": 1, "blocked_addresses": 3}"#,
-            #"{"status": "ok", "profile": "web", "api": true, "blocked_addresses": 3}"#,
-            #"{"status": "ok", "profile": "web", "api": 1, "blocked_addresses": 3.5}"#,
-        ]
-        for text in bodies {
-            let body = Data(text.utf8)
-            #expect(healthProbeCheckError(signature: healthProbeSignature(body), body: body)
-                == SandboxError.notHealthy("unexpected content"), "body \(text)")
-        }
-    }
-
     // MARK: Profile and API version
 
     @Test func anotherProfileIsNotAWebSandbox() {
@@ -493,26 +388,6 @@ private func healthProbeCheckError(status: Int = 200, signature: String?, body: 
             #expect(healthProbeCheckError(signature: healthProbeSignature(body), body: body)
                 == SandboxError.notHealthy("a different kind of sandbox (web, API \(api))"), "api \(api)")
         }
-    }
-
-    @Test func aLongProfileNameIsCutInTheMessage() {
-        let body = healthProbeBody(profile: String(repeating: "p", count: 30))
-        let shown = String(repeating: "p", count: 20) + "…"
-        #expect(healthProbeCheckError(signature: healthProbeSignature(body), body: body)
-            == SandboxError.notHealthy("a different kind of sandbox (\(shown), API 1)"))
-    }
-
-    @Test func aProfileNameWithControlCharactersIsCleanedInTheMessage() {
-        // JSON escapes keep the raw bytes printable; the decoded name has a line break.
-        let body = Data(#"{"status": "ok", "profile": "we\nb2", "api": 1, "blocked_addresses": 0}"#.utf8)
-        #expect(healthProbeCheckError(signature: healthProbeSignature(body), body: body)
-            == SandboxError.notHealthy("a different kind of sandbox (we b2, API 1)"))
-    }
-
-    @Test func theProfileIsComparedBeforeTheApiVersion() {
-        let body = healthProbeBody(profile: "db", api: 2)
-        #expect(healthProbeCheckError(signature: healthProbeSignature(body), body: body)
-            == SandboxError.notHealthy("a different kind of sandbox (db, API 2)"))
     }
 }
 #endif

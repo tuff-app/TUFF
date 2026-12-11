@@ -13,6 +13,7 @@ import Metal
 final class GDN {
     private let convDecodePSO: MTLComputePipelineState
     private let convPrefillPSO: MTLComputePipelineState
+    private let convPrefillDecodeOrderPSO: MTLComputePipelineState
     private let convTailUpdatePSO: MTLComputePipelineState
     private let qkNormPSO: MTLComputePipelineState
     private let deltaDecodePSO: MTLComputePipelineState
@@ -49,6 +50,7 @@ final class GDN {
         self.groupSize = groupSize
         self.convDecodePSO = try context.pipeline("gdn_conv_mix_decode")
         self.convPrefillPSO = try context.pipeline("gdn_conv_mix_prefill")
+        self.convPrefillDecodeOrderPSO = try context.pipeline("gdn_conv_mix_prefill_decode_order")
         self.convTailUpdatePSO = try context.pipeline("gdn_conv_tail_update")
         self.qkNormPSO = try context.pipeline("gdn_qk_norm")
         self.deltaDecodePSO = try context.pipeline("gdn_delta_step_decode")
@@ -158,9 +160,10 @@ final class GDN {
                            qkvRows: MTLBuffer, qkvRowsOffset: Int = 0,
                            convWeight: MTLBuffer, convWeightOffset: Int,
                            out: MTLBuffer, outOffset: Int = 0,
-                           rows: Int) {
+                           rows: Int, decodeOrder: Bool = false) {
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
-        encoder.setComputePipelineState(convPrefillPSO)
+        let pipeline = decodeOrder ? convPrefillDecodeOrderPSO : convPrefillPSO
+        encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(tail, offset: 0, index: 0)
         encoder.setBuffer(qkvRows, offset: qkvRowsOffset, index: 1)
         encoder.setBuffer(convWeight, offset: convWeightOffset, index: 2)
@@ -171,7 +174,7 @@ final class GDN {
         encoder.setBytes(&channels, length: MemoryLayout<UInt32>.size, index: 4)
         encoder.setBytes(&taps, length: MemoryLayout<UInt32>.size, index: 5)
         encoder.setBytes(&rowCount, length: MemoryLayout<UInt32>.size, index: 6)
-        dispatch2D(encoder, pipeline: convPrefillPSO,
+        dispatch2D(encoder, pipeline: pipeline,
                    width: config.qkvDim, height: rows)
         encoder.endEncoding()
     }

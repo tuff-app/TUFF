@@ -352,7 +352,7 @@ final class DecodeService: @unchecked Sendable {
                 path: outside.path)
         }
         let options = try appRuntimeOptions(request.runtimeOptions)
-        return AppGenerationRequest(
+        var generation = AppGenerationRequest(
             modelDirectory: modelDirectory, prompt: request.prompt,
             systemPrompt: request.systemPrompt ?? "",
             assistantPrefix: request.assistantPrefix ?? "",
@@ -398,6 +398,8 @@ final class DecodeService: @unchecked Sendable {
             conversationKey: request.conversationKey,
             preservesFullHistory: request.preservesFullHistory,
             ignoreEOS: request.ignoreEOS)
+        generation.automaticSpeculation = request.automaticSpeculation ?? true
+        return generation
     }
 
     /// A round as the model reads it. Status and summaries stay in the app;

@@ -562,7 +562,8 @@ public struct TUFFModelDescriptor: Codable, Equatable, Sendable, Identifiable {
         let id = try values.decode(TUFFModelID.self, forKey: .id)
         let defaultMaintenance: TUFFModelMaintenanceStatus
         switch id {
-        case .gptOss_20B, .gptOss_120B, .minimaxM27, .bonsai2_27B, .qwen36_35B_A3B, .qwen38FlashNext:
+        case .gptOss_20B, .gptOss_120B, .minimaxM27, .bonsai2_27B, .qwen36_35B_A3B, .qwen38FlashNext,
+             .ornith15_9B, .ornith15_35B_A3B, .ornith15_122B, .ornith15_397B, .flint40B:
             defaultMaintenance = .legacy
         default: defaultMaintenance = .maintained
         }
@@ -1295,7 +1296,8 @@ public enum TUFFModelCatalog {
                 installedBytes: 912_020_960,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: 16 * oneGiB))])
+                minimumUnifiedMemoryBytes: 16 * oneGiB))],
+        maintenanceStatus: .legacy)
 
     public static let ornith15_35B_A3B = TUFFModelDescriptor(
         id: .ornith15_35B_A3B, selector: "ornith-35b", apiModelID: "ornith-35b",
@@ -1324,7 +1326,8 @@ public enum TUFFModelCatalog {
                 installedBytes: 893_142_496,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: 16 * oneGiB))])
+                minimumUnifiedMemoryBytes: 16 * oneGiB))],
+        maintenanceStatus: .legacy)
 
     public static let ornith15_122B = TUFFModelDescriptor(
         id: .ornith15_122B, selector: "ornith-122b", apiModelID: "ornith-122b",
@@ -1363,7 +1366,8 @@ public enum TUFFModelCatalog {
                 installedBytes: 902_581_728,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: 16 * oneGiB))])
+                minimumUnifiedMemoryBytes: 16 * oneGiB))],
+        maintenanceStatus: .legacy)
 
     public static let qwen38_27B = TUFFModelDescriptor(
         id: .qwen38_27B, selector: "qwen38-27b", apiModelID: "qwen38-27b",
@@ -1428,7 +1432,8 @@ public enum TUFFModelCatalog {
                 installedBytes: 912_020_960,
                 reserveBytes: oneGiB),
             hardware: TUFFModelHardwareRequirements(
-                minimumUnifiedMemoryBytes: 16 * oneGiB))])
+                minimumUnifiedMemoryBytes: 16 * oneGiB))],
+        maintenanceStatus: .legacy)
 
     /// Community abliterated derivative. It shares Gemma's architecture and
     /// engine, but never shares a checkpoint identity, install or settings.
@@ -1490,7 +1495,8 @@ public enum TUFFModelCatalog {
         hardware: .init(minimumUnifiedMemoryBytes: 16 * oneGiB),
         memory: .init(qualifiedDefaultWorkingSetBytes: 5 * oneGiB, expertCacheBytesPerSlot: 80_000_000,
             kvCache: .init(fullAttentionBytesPerToken: 28_672, slidingAttentionBytesPerToken: 71_680, slidingWindowCapacityTokens: 513)),
-        qualification: .requiresRealModelValidation, capabilities: [.textGeneration, .reasoning], reasoningControl: .toggle)
+        qualification: .requiresRealModelValidation, capabilities: [.textGeneration, .reasoning], reasoningControl: .toggle,
+        maintenanceStatus: .legacy)
 
     /// Pinned Flint OptiQ checkpoint (group-64 affine; 8-bit routed experts in
     /// layers 2-12, 4-bit elsewhere). The largest layer slot is 99.4 MB.
@@ -1508,7 +1514,8 @@ public enum TUFFModelCatalog {
             kvCache: .init(fullAttentionBytesPerToken: 28_672, slidingAttentionBytesPerToken: 71_680, slidingWindowCapacityTokens: 513)),
         qualification: .qualified,
         runtimeDefaults: TUFFModelRuntimeDefaults(expertCacheSlots: 16, temperature: 1.0, topK: 20, topP: 0.95),
-        capabilities: [.textGeneration, .reasoning], reasoningControl: .toggle)
+        capabilities: [.textGeneration, .reasoning], reasoningControl: .toggle,
+        maintenanceStatus: .legacy)
 
     /// Inkling 2 Mini from the pinned MLX conversion: 4-bit affine projections
     /// with the routed experts left in the publisher's NVFP4 and MXFP8. Text
@@ -1611,7 +1618,24 @@ public enum TUFFModelCatalog {
         bonsai2_27B,
         inkling2Mini,
     ]
-    public static let `default` = gemma4_26B_A4B
+    public static let `default` = qwen4_35B_A3B
+
+    /// The default before Qwen 4 35B-A3B. Most Macs that ran TUFF before then
+    /// have it installed and never saved a model choice.
+    public static let previousDefault = gemma4_26B_A4B
+
+    /// The model to open when nobody has chosen one: the default if it is
+    /// installed, then the previous default, then the first installed current
+    /// model, then any installed model. With nothing installed it is the
+    /// default, which the app then offers to download.
+    public static func launchDefault(
+        isInstalled: (TUFFModelDescriptor) -> Bool
+    ) -> TUFFModelDescriptor {
+        let preferred = [`default`, previousDefault]
+            + all.filter { $0.maintenanceStatus == .maintained }
+            + all.filter { $0.maintenanceStatus == .legacy }
+        return preferred.first(where: isInstalled) ?? `default`
+    }
 
     public static func model(id: TUFFModelID) -> TUFFModelDescriptor? {
         all.first { $0.id == id }
@@ -1626,6 +1650,101 @@ public enum TUFFModelCatalog {
     public static func model(manifestModelID: String) -> TUFFModelDescriptor? {
         (all + [flint40B]).first {
             $0.source.manifestModelID == manifestModelID
+        }
+    }
+}
+
+/// How an upstream multi-token prediction head is turned into the
+/// `head.safetensors` file the engine reads. Each case is one converter in
+/// TUFFRepack (`MTPHeadConverter`), ported from the scripts in `Scripts/`.
+public enum TUFFMTPHeadFormat: String, Codable, Sendable, CaseIterable {
+    /// A Google Gemma 4 assistant drafter (`google/gemma-4-*-it-assistant`),
+    /// as `Scripts/convert_gemma_drafter.py` writes it.
+    case gemma4Drafter = "gemma4-drafter"
+    /// The `mtp.*` layer of a Qwen 3.5-family checkpoint, as
+    /// `Scripts/convert_mtp_head.py` writes it.
+    case qwen35MTP = "qwen35-mtp"
+    /// The `mtp.*` layer of Qwen 4 35B-A3B, as `Scripts/convert_qwen4_mtp.py`
+    /// writes it.
+    case qwen4MTP = "qwen4-mtp"
+}
+
+/// Where a model's multi-token prediction head comes from. Like every model,
+/// the head is never redistributed: TUFF reads the pinned upstream tensors
+/// and converts them on the Mac, into `<model>.mtp/head.safetensors` beside
+/// the model's `.gturbo` folder.
+public struct TUFFMTPHeadSource: Codable, Equatable, Sendable {
+    public let repoID: String
+    /// A full commit, so the converted bytes never change under a pin.
+    public let revision: String
+    public let format: TUFFMTPHeadFormat
+    /// Upstream bytes the converter reads, measured against the pin.
+    public let approximateDownloadBytes: UInt64
+    /// Size of the converted `head.safetensors`, measured.
+    public let installedBytes: UInt64
+
+    public init(repoID: String, revision: String, format: TUFFMTPHeadFormat,
+                approximateDownloadBytes: UInt64, installedBytes: UInt64) {
+        self.repoID = repoID
+        self.revision = revision
+        self.format = format
+        self.approximateDownloadBytes = approximateDownloadBytes
+        self.installedBytes = installedBytes
+    }
+}
+
+public extension TUFFModelDescriptor {
+    /// The folder the head installs into, beside `installDirectoryName`.
+    var mtpDirectoryName: String {
+        (installDirectoryName as NSString).deletingPathExtension + ".mtp"
+    }
+
+    /// The pinned head for this model, or nil when it has none TUFF uses.
+    ///
+    /// Only current models whose head was measured to help are listed.
+    /// Bonsai has none: drafting loses on ternary weights. Legacy models get
+    /// no new work. Inkling 2 Mini can be added here once it has a head.
+    var mtpHead: TUFFMTPHeadSource? {
+        switch id {
+        case .gemma4_E2B:
+            TUFFMTPHeadSource(
+                repoID: "google/gemma-4-E2B-it-assistant",
+                revision: "2d874ef7d29f9a30599a1e4b3c1cbc9595f005df",
+                format: .gemma4Drafter,
+                approximateDownloadBytes: 154_414_088, installedBytes: 48_283_768)
+        case .gemma4_E4B:
+            TUFFMTPHeadSource(
+                repoID: "google/gemma-4-E4B-it-assistant",
+                revision: "8d0031ea8c2109e2b1e86bb9368a4539b537f80a",
+                format: .gemma4Drafter,
+                approximateDownloadBytes: 155_986_952, installedBytes: 48_775_288)
+        case .gemma4_12B_QAT:
+            TUFFMTPHeadSource(
+                repoID: "google/gemma-4-12B-it-assistant",
+                revision: "3b0b0a4a3b31b5556516329227fb55f275c23c9f",
+                format: .gemma4Drafter,
+                approximateDownloadBytes: 845_713_928, installedBytes: 264_359_328)
+        // Heretic is an abliterated 26B-A4B and drafts with the same head.
+        case .gemma4_26B_A4B, .gemma4_26B_Heretic:
+            TUFFMTPHeadSource(
+                repoID: "google/gemma-4-26B-A4B-it-assistant",
+                revision: "6e5aaaf4c42b98394530b8fda2e95cadd65c151c",
+                format: .gemma4Drafter,
+                approximateDownloadBytes: 839_422_472, installedBytes: 262_393_248)
+        case .qwen38_27B:
+            TUFFMTPHeadSource(
+                repoID: "Qwen/Qwen3.8-27B",
+                revision: "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+                format: .qwen35MTP,
+                approximateDownloadBytes: 849_398_784, installedBytes: 265_528_416)
+        case .qwen4_35B_A3B:
+            TUFFMTPHeadSource(
+                repoID: "Qwen/Qwen4-35B-A3B",
+                revision: "849378c8db0d4537b7c6731738147378729d8920",
+                format: .qwen4MTP,
+                approximateDownloadBytes: 1_717_249_536, installedBytes: 483_300_136)
+        default:
+            nil
         }
     }
 }

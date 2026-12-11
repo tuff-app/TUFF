@@ -93,35 +93,6 @@ public struct VisionPreprocessingReport: Sendable, Equatable {
     public let allocatedBytes: Int
 }
 
-enum VisionStageClass {
-    case patchPosition
-    case attention
-    case linear
-    case elementwise
-    case poolProjector
-}
-
-/// Diagnostic-only attribution produced under TUFF_VISION_STAGE_PROFILE=1,
-/// which splits stage classes into separate command buffers. Its per-buffer sync
-/// overhead makes the totals incomparable to the promotion gpu_ms.
-public struct VisionStageProfile: Sendable, Equatable {
-    public let patchPositionNanoseconds: UInt64
-    public let attentionNanoseconds: UInt64
-    public let attentionPadNanoseconds: UInt64
-    public let attentionCoreNanoseconds: UInt64
-    public let attentionUnpadNanoseconds: UInt64
-    public let linearNanoseconds: UInt64
-    public let elementwiseNanoseconds: UInt64
-    public let poolProjectorNanoseconds: UInt64
-    public let commandBufferCount: Int
-    public let layerCount: Int
-
-    public var totalNanoseconds: UInt64 {
-        patchPositionNanoseconds + attentionNanoseconds + linearNanoseconds
-            + elementwiseNanoseconds + poolProjectorNanoseconds
-    }
-}
-
 public final class VisionRuntime {
     public let config: VisionConfig
 
@@ -132,10 +103,7 @@ public final class VisionRuntime {
     private let primitives: VisionPrimitives
     private let attention: VisionAttention
     private let usesBF16Projector: Bool
-    private let splitsStagesForProfile: Bool
-    private let fusesGeGLU: Bool
     private let unifiedPatchProjectorKernel: MPPPrefillInt4QMM
-    public private(set) var lastStageProfile: VisionStageProfile?
     /// Mapped weight regions retained across images under `.keepReady`. Mapping
     /// and first-touching the 1.08 GB the tower reads costs the same every image
     /// otherwise; holding the mappings pays it once. Pages are clean, file-backed
@@ -213,8 +181,7 @@ public final class VisionRuntime {
     public static func open(
         textModelURL: URL,
         context: MetalContext,
-        visionPackURL: URL? = nil,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        visionPackURL: URL? = nil
     ) throws -> VisionRuntime {
         try requireSupportedDevice(context.device)
         let baseline = try ManifestReader.resolveArchitecture(
@@ -260,60 +227,13 @@ public final class VisionRuntime {
             expectedFamily: textFamily,
             compatibleTextSourceSnapshotHash: source,
             compatibleTextManifestSha256: textManifestSHA)
-        let runtimeEnvironment = resolvedKernelEnvironment(
-            environment, family: textFamily,
-            tensorOps: VisionLinearBF16.supportsTensorOps(context.device))
         return try VisionRuntime(
             context: context,
             store: store,
             useLease: useLease,
             family: textFamily,
             modelVariant: baseline.variant,
-            environment: runtimeEnvironment)
-    }
-
-    /// `tensorOps` false (M1, macOS 15, or `TUFF_VISION_PORTABLE_GEMM=1`)
-    /// keeps every kernel off tensor ops: the portable GEMM and native
-    /// attention.
-    static func resolvedKernelEnvironment(
-        _ environment: [String: String],
-        family: ModelFamily = .gemma4,
-        tensorOps: Bool = true
-    ) -> [String: String] {
-        var runtimeEnvironment = environment
-        if !tensorOps || environment["TUFF_VISION_PORTABLE_GEMM"] == "1" {
-            runtimeEnvironment["TUFF_VISION_PORTABLE_GEMM"] = "1"
-            for key in ["TUFF_VISION_ATTENTION_MPP", "TUFF_VISION_MLX_METALLIB",
-                        "TUFF_VISION_MLX_GEMM_METALLIB"] {
-                runtimeEnvironment.removeValue(forKey: key)
-            }
-            return runtimeEnvironment
-        }
-        if environment["TUFF_VISION_BASELINE_KERNELS"] != "1" {
-            let explicitAttention = [
-                "TUFF_VISION_ATTENTION_Q8",
-                "TUFF_VISION_ATTENTION_Q16",
-                "TUFF_VISION_ATTENTION_MPP",
-                "TUFF_VISION_ATTENTION_PAD80",
-                "TUFF_VISION_MLX_METALLIB",
-            ].contains { environment[$0] != nil }
-            if !explicitAttention {
-                runtimeEnvironment[
-                    family == .gemma4
-                        ? "TUFF_VISION_ATTENTION_MPP"
-                        : "TUFF_VISION_ATTENTION_Q16"] = "1"
-            }
-            let explicitLinear = [
-                "TUFF_VISION_REGISTER_GEMM",
-                "TUFF_VISION_REGISTER_ATTENTION",
-                "TUFF_VISION_REGISTER_MLP",
-                "TUFF_VISION_MLX_GEMM_METALLIB",
-            ].contains { environment[$0] != nil }
-            if !explicitLinear {
-                runtimeEnvironment["TUFF_VISION_REGISTER_GEMM"] = "1"
-            }
-        }
-        return runtimeEnvironment
+            tensorOps: VisionLinearBF16.supportsTensorOps(context.device))
     }
 
     /// Every Apple Silicon GPU. Without tensor ops (M1, or macOS 15), the
@@ -342,7 +262,7 @@ public final class VisionRuntime {
                  useLease: VisionPackUseLease,
                  family: ModelFamily = .gemma4,
                  modelVariant: ModelVariant? = nil,
-                 environment: [String: String]) throws {
+                 tensorOps: Bool) throws {
         self.context = context
         self.store = store
         self.useLease = useLease
@@ -359,39 +279,22 @@ public final class VisionRuntime {
             throw VisionPackError.incompatibleTextArtifact
         }
         let shape = config
-        let linear = try VisionLinearBF16(context: context, environment: environment)
+        // Tensor-ops Macs (Apple8 on macOS 26 or later) run the register GEMM
+        // and, for the Gemma tower's 72-lane heads, the MPP attention kernel
+        // reading the padded head-major layout the GEMM writes. Every other
+        // Mac runs the portable GEMM and the native attention kernel.
+        let linear = try VisionLinearBF16(context: context, portable: !tensorOps)
         self.linear = linear
         self.primitives = try VisionPrimitives(
             context: context,
-            headDimension: shape.headDimension > 0 ? shape.headDimension : 72,
-            environment: environment)
-        // The fused-padded-layout decision has one owner: the attention object,
-        // told here whether the linear path can write the padded head-major
-        // store. Re-deriving the AND at encode time let the two sides disagree
-        // and run a different kernel than the one diagnostics reported.
-        var attentionEnvironment = environment
-        if shape.architecture == .gemma4Unified12B {
-            attentionEnvironment["TUFF_VISION_ATTENTION_Q8"] = "1"
-            attentionEnvironment.removeValue(forKey: "TUFF_VISION_ATTENTION_MPP")
-        }
+            headDimension: shape.headDimension > 0 ? shape.headDimension : 72)
         self.attention = try Self.makeAttention(
-            context: context, config: shape, environment: attentionEnvironment,
-            allowFusedPaddedLayout: linear.supportsPaddedHeadStore(
-                n: shape.hiddenSize, k: shape.hiddenSize)
-                && shape.headDimension == VisionAttention.headDimension)
+            context: context, config: shape,
+            usesTensorOps: Self.attentionUsesTensorOps(tensorOps: tensorOps, config: shape))
         self.usesBF16Projector = context.device.supportsFamily(.apple10)
-            && environment["TUFF_VISION_FP16_PROJECTOR"] != "1"
-        self.splitsStagesForProfile =
-            environment["TUFF_VISION_STAGE_PROFILE"] == "1"
-        self.fusesGeGLU =
-            environment["TUFF_VISION_SPLIT_GEGLU"] != "1"
-        // The reduction runs on the GPU unless the environment says otherwise.
-        // Both paths apply the same weights, so this is where the arithmetic
-        // happens, not which arithmetic it is; the flag exists to fall back if
-        // a device ever disagrees with the CPU oracle.
-        self.imageResize = environment["TUFF_VISION_CPU_RESIZE"] == "1"
-            ? nil
-            : try? VisionResize(context: context)
+        // The reduction runs on the GPU; the CPU resize is the fallback if the
+        // resize pipeline cannot be built.
+        self.imageResize = try? VisionResize(context: context)
         // Built once per runtime; the tensorops library behind it is shared
         // with the linear and attention kernels through
         // `MetalContext.privateLibrary`'s cache instead of compiled per
@@ -405,17 +308,23 @@ public final class VisionRuntime {
             context: context, variant: .apple10BF16Output)
     }
 
+    /// The MPP attention kernel runs only on tensor-ops Macs, and only for the
+    /// Gemma tower's 72-lane heads. Qwen towers, 64-lane heads and the unified
+    /// patch embedder use the native kernels.
+    static func attentionUsesTensorOps(tensorOps: Bool, config: VisionConfig) -> Bool {
+        tensorOps && config.family == .gemma4
+            && config.headDimension == VisionAttention.headDimension
+    }
+
     /// Shared with numerical tests so they exercise the runtime's parameter
     /// wiring, including family-specific scales, rather than just the kernel.
     static func makeAttention(context: MetalContext, config: VisionConfig,
-                              environment: [String: String],
-                              allowFusedPaddedLayout: Bool) throws -> VisionAttention {
-        try VisionAttention(context: context, environment: environment,
+                              usesTensorOps: Bool) throws -> VisionAttention {
+        try VisionAttention(context: context, usesTensorOps: usesTensorOps,
             // Qwen needs 1/sqrt(72), less than one. Clamping it to one
             // distorts every layer while still producing finite features.
             scoreScale: config.attentionScale > 0 ? config.attentionScale : 1,
-            headDimension: max(config.headDimension, 64),
-            allowFusedPaddedLayout: allowFusedPaddedLayout)
+            headDimension: max(config.headDimension, 64))
     }
 
     private let projectorKernel: MPPPrefillInt4QMM
@@ -626,21 +535,15 @@ public final class VisionRuntime {
         }
 
         let wallStarted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        // The QKV projections write the padded head-major layout directly when the
-        // register GEMM and the MPP attention kernel both support it, which removes
-        // the pad/unpad dispatches and the hidden-width K/V scratch. The attention
-        // object owns the decision — it was constructed with the linear path's
-        // capability — so it is read, never re-derived, here.
+        // Under the MPP attention kernel the QKV projections write the padded
+        // head-major layout directly, which removes the hidden-width K/V
+        // scratch. The attention object owns that decision.
         let fusedPaddedLayout = attention.usesFusedPaddedLayout
-        // The up projection folds GeGLU into its epilogue, which removes the
-        // separate elementwise dispatch and the `up` scratch buffer.
-        let fusedGeGLU = fusesGeGLU
-            && linear.supportsFusedGeGLU(n: config.intermediateSize,
-                                         k: config.hiddenSize)
+        // The up projection folds GeGLU into its epilogue, so there is no
+        // separate elementwise dispatch and no `up` scratch buffer.
         let scratch = try VisionScratch(device: context.device, rows: rows,
                                         config: config,
-                                        needsSeparateKV: !fusedPaddedLayout,
-                                        needsSeparateUp: !fusedGeGLU)
+                                        needsSeparateKV: !fusedPaddedLayout)
         let qBuffer = fusedPaddedLayout ? (attention.fusedQ ?? scratch.q) : scratch.q
         let kBuffer = fusedPaddedLayout ? (attention.fusedK ?? scratch.q) : (scratch.k ?? scratch.q)
         let vBuffer = fusedPaddedLayout ? (attention.fusedV ?? scratch.q) : (scratch.v ?? scratch.q)
@@ -668,15 +571,8 @@ public final class VisionRuntime {
             if retainsWeightRegions { cachedRegions[key] = region }
             return region
         }
-        func commitMeasured(_ commandBuffer: MTLCommandBuffer) throws -> UInt64 {
-            let started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            defer {
-                gpuWaitNanoseconds += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - started
-            }
-            return try commitAndMeasure(commandBuffer)
-        }
         var gpuNanoseconds: UInt64 = 0
-        // The non-profile encode pipelines command buffers: the CPU encodes
+        // The encode pipelines command buffers: the CPU encodes
         // the next layer while the GPU executes the previous one, instead of
         // a blocking drain per layer — 29 per image before this. An in-flight
         // entry keeps its mapped weight region alive until its buffer
@@ -707,71 +603,33 @@ public final class VisionRuntime {
         defer {
             for entry in inFlight { entry.buffer.waitUntilCompleted() }
         }
-        var stagePatchPosition: UInt64 = 0
-        var stageAttention: UInt64 = 0
-        var stageLinear: UInt64 = 0
-        var stageElementwise: UInt64 = 0
-        var stagePoolProjector: UInt64 = 0
-        var stageCommandBuffers = 0
-        var stageAttentionPad: UInt64 = 0
-        var stageAttentionCore: UInt64 = 0
-        var stageAttentionUnpad: UInt64 = 0
-        var lastStageElapsed: UInt64 = 0
-        lastStageProfile = nil
-
-        // In stage-profile mode each stage class runs in its own command buffer so
-        // its GPU time is attributable; otherwise `shared` carries the whole layer.
-        func stage(_ kind: VisionStageClass, on shared: MTLCommandBuffer?,
-                   _ body: (MTLCommandBuffer) throws -> Void) throws {
-            if let shared {
-                try body(shared)
-                return
-            }
-            let buffer = try makeCommandBuffer()
-            try body(buffer)
-            let elapsed = try commitMeasured(buffer)
-            gpuNanoseconds += elapsed
-            lastStageElapsed = elapsed
-            stageCommandBuffers += 1
-            switch kind {
-            case .patchPosition: stagePatchPosition += elapsed
-            case .attention: stageAttention += elapsed
-            case .linear: stageLinear += elapsed
-            case .elementwise: stageElementwise += elapsed
-            case .poolProjector: stagePoolProjector += elapsed
-            }
-        }
 
         let patchWeight = Self.patchEmbedderTensorNames[0]
         let positionTable = Self.patchEmbedderTensorNames[1]
         do {
             let fixed = try mapRegion(Self.patchEmbedderTensorNames)
-            let shared = splitsStagesForProfile ? nil : try makeCommandBuffer()
-            try stage(.patchPosition, on: shared) { commandBuffer in
-                try scratch.encodeClear(commandBuffer: commandBuffer)
-                attention.encodeClearPadding(commandBuffer: commandBuffer)
-                primitives.encodeNormalize(commandBuffer: commandBuffer,
-                                           input: patchesBF16,
-                                           output: scratch.normalizedPatches,
-                                           rows: rows, paddedRows: scratch.paddedRows,
-                                           patchDimension: config.patchDimension)
-                linear.encode(
-                    commandBuffer: commandBuffer,
-                    input: scratch.normalizedPatches,
-                    weights: fixed.buffer, weightsOffset: try fixed.offset(of: patchWeight),
-                    output: scratch.hiddenA,
-                    m: scratch.paddedRows, n: config.hiddenSize, k: config.patchDimension)
-                primitives.encodeAddPosition(
-                    commandBuffer: commandBuffer,
-                    hidden: scratch.hiddenA,
-                    table: fixed.buffer, tableOffset: try fixed.offset(of: positionTable),
-                    positions: positionsInt32x2, rows: rows,
-                    width: config.hiddenSize,
-                    positionSize: config.positionEmbeddingSize)
-            }
-            if let shared {
-                try commitPipelined(shared, retaining: fixed)
-            }
+            let commandBuffer = try makeCommandBuffer()
+            try scratch.encodeClear(commandBuffer: commandBuffer)
+            attention.encodeClearPadding(commandBuffer: commandBuffer)
+            primitives.encodeNormalize(commandBuffer: commandBuffer,
+                                       input: patchesBF16,
+                                       output: scratch.normalizedPatches,
+                                       rows: rows, paddedRows: scratch.paddedRows,
+                                       patchDimension: config.patchDimension)
+            linear.encode(
+                commandBuffer: commandBuffer,
+                input: scratch.normalizedPatches,
+                weights: fixed.buffer, weightsOffset: try fixed.offset(of: patchWeight),
+                output: scratch.hiddenA,
+                m: scratch.paddedRows, n: config.hiddenSize, k: config.patchDimension)
+            primitives.encodeAddPosition(
+                commandBuffer: commandBuffer,
+                hidden: scratch.hiddenA,
+                table: fixed.buffer, tableOffset: try fixed.offset(of: positionTable),
+                positions: positionsInt32x2, rows: rows,
+                width: config.hiddenSize,
+                positionSize: config.positionEmbeddingSize)
+            try commitPipelined(commandBuffer, retaining: fixed)
         }
 
         for layer in 0..<config.numLayers {
@@ -783,147 +641,96 @@ public final class VisionRuntime {
                     "layer \(layer) expected 13 tensors, found \(names.count)")
             }
             let weights = try mapRegion(names)
-            let shared = splitsStagesForProfile ? nil : try makeCommandBuffer()
+            let commandBuffer = try makeCommandBuffer()
             func offset(_ suffix: String) throws -> Int {
                 try weights.offset(of: prefix + suffix)
             }
 
-            try stage(.elementwise, on: shared) { commandBuffer in
-                primitives.encodeRMSNorm(
-                    commandBuffer: commandBuffer,
-                    input: scratch.hiddenA, output: scratch.hiddenB,
-                    weightBuffer: weights.buffer,
-                    weightOffset: try offset("input_layernorm.weight"), rows: rows,
-                    width: config.hiddenSize)
-            }
-            try stage(.linear, on: shared) { commandBuffer in
-                for (suffix, output) in [
-                    ("self_attn.q_proj.linear.weight", qBuffer),
-                    ("self_attn.k_proj.linear.weight", kBuffer),
-                    ("self_attn.v_proj.linear.weight", vBuffer),
-                ] {
-                    linear.encode(
-                        commandBuffer: commandBuffer,
-                        input: scratch.hiddenB,
-                        weights: weights.buffer, weightsOffset: try offset(suffix),
-                        output: output,
-                        m: scratch.paddedRows, n: config.hiddenSize, k: config.hiddenSize,
-                        paddedHeadStore: paddedHeadStore)
-                }
-            }
-            try stage(.elementwise, on: shared) { commandBuffer in
-                primitives.encodeQKV(
-                    commandBuffer: commandBuffer,
-                    q: qBuffer, k: kBuffer, v: vBuffer,
-                    weights: weights.buffer,
-                    qWeightOffset: try offset("self_attn.q_norm.weight"),
-                    kWeightOffset: try offset("self_attn.k_norm.weight"),
-                    positions: positionsInt32x2,
-                    rows: rows, heads: config.numHeads,
-                    paddedRowStride: fusedPaddedLayout ? scratch.paddedRows : 0)
-            }
-            let inputRowStride = fusedPaddedLayout ? scratch.paddedRows : 0
-            if let shared {
-                attention.encode(commandBuffer: shared,
-                                 q: qBuffer, k: kBuffer, v: vBuffer,
-                                 output: scratch.attention,
-                                 sequenceLength: rows, numHeads: config.numHeads,
-                                 inputRowStride: inputRowStride)
-            } else {
-                var phaseError: Error?
-                attention.encodePhased(
-                    q: qBuffer, k: kBuffer, v: vBuffer,
-                    output: scratch.attention,
-                    sequenceLength: rows, numHeads: config.numHeads,
-                    inputRowStride: inputRowStride
-                ) { phase, body in
-                    guard phaseError == nil else { return }
-                    do {
-                        try stage(.attention, on: nil) { commandBuffer in
-                            body(commandBuffer)
-                        }
-                        switch phase {
-                        case .pad: stageAttentionPad += lastStageElapsed
-                        case .core: stageAttentionCore += lastStageElapsed
-                        case .unpad: stageAttentionUnpad += lastStageElapsed
-                        }
-                    } catch {
-                        phaseError = error
-                    }
-                }
-                if let phaseError { throw phaseError }
-            }
-            try stage(.linear, on: shared) { commandBuffer in
+            primitives.encodeRMSNorm(
+                commandBuffer: commandBuffer,
+                input: scratch.hiddenA, output: scratch.hiddenB,
+                weightBuffer: weights.buffer,
+                weightOffset: try offset("input_layernorm.weight"), rows: rows,
+                width: config.hiddenSize)
+            for (suffix, output) in [
+                ("self_attn.q_proj.linear.weight", qBuffer),
+                ("self_attn.k_proj.linear.weight", kBuffer),
+                ("self_attn.v_proj.linear.weight", vBuffer),
+            ] {
                 linear.encode(
                     commandBuffer: commandBuffer,
-                    input: scratch.attention,
-                    weights: weights.buffer,
-                    weightsOffset: try offset("self_attn.o_proj.linear.weight"),
-                    output: scratch.q,
-                    m: scratch.paddedRows, n: config.hiddenSize, k: config.hiddenSize)
+                    input: scratch.hiddenB,
+                    weights: weights.buffer, weightsOffset: try offset(suffix),
+                    output: output,
+                    m: scratch.paddedRows, n: config.hiddenSize, k: config.hiddenSize,
+                    paddedHeadStore: paddedHeadStore)
             }
-            try stage(.elementwise, on: shared) { commandBuffer in
-                primitives.encodePostnormResidual(
-                    commandBuffer: commandBuffer,
-                    residual: scratch.hiddenA, branch: scratch.q,
-                    weightBuffer: weights.buffer,
-                    weightOffset: try offset("post_attention_layernorm.weight"),
-                    output: scratch.hiddenB, rows: rows,
-                    width: config.hiddenSize)
-                primitives.encodeRMSNorm(
-                    commandBuffer: commandBuffer,
-                    input: scratch.hiddenB, output: scratch.q,
-                    weightBuffer: weights.buffer,
-                    weightOffset: try offset("pre_feedforward_layernorm.weight"), rows: rows,
-                    width: config.hiddenSize)
-            }
-            try stage(.linear, on: shared) { commandBuffer in
-                linear.encode(
-                    commandBuffer: commandBuffer,
-                    input: scratch.q,
-                    weights: weights.buffer,
-                    weightsOffset: try offset("mlp.gate_proj.linear.weight"),
-                    output: scratch.gate,
-                    m: scratch.paddedRows, n: config.intermediateSize,
-                    k: config.hiddenSize)
-                linear.encode(
-                    commandBuffer: commandBuffer,
-                    input: scratch.q,
-                    weights: weights.buffer,
-                    weightsOffset: try offset("mlp.up_proj.linear.weight"),
-                    output: fusedGeGLU ? scratch.gate : (scratch.up ?? scratch.gate),
-                    m: scratch.paddedRows, n: config.intermediateSize,
-                    k: config.hiddenSize,
-                    fusesGeGLU: fusedGeGLU)
-            }
-            if !fusedGeGLU, let up = scratch.up {
-                try stage(.elementwise, on: shared) { commandBuffer in
-                    primitives.encodeGeGLU(commandBuffer: commandBuffer,
-                                           gate: scratch.gate, up: up,
-                                           count: rows * config.intermediateSize)
-                }
-            }
-            try stage(.linear, on: shared) { commandBuffer in
-                linear.encode(
-                    commandBuffer: commandBuffer,
-                    input: scratch.gate,
-                    weights: weights.buffer,
-                    weightsOffset: try offset("mlp.down_proj.linear.weight"),
-                    output: scratch.q,
-                    m: scratch.paddedRows, n: config.hiddenSize, k: config.intermediateSize)
-            }
-            try stage(.elementwise, on: shared) { commandBuffer in
-                primitives.encodePostnormResidual(
-                    commandBuffer: commandBuffer,
-                    residual: scratch.hiddenB, branch: scratch.q,
-                    weightBuffer: weights.buffer,
-                    weightOffset: try offset("post_feedforward_layernorm.weight"),
-                    output: scratch.hiddenA, rows: rows,
-                    width: config.hiddenSize)
-            }
-            if let shared {
-                try commitPipelined(shared, retaining: weights)
-            }
+            primitives.encodeQKV(
+                commandBuffer: commandBuffer,
+                q: qBuffer, k: kBuffer, v: vBuffer,
+                weights: weights.buffer,
+                qWeightOffset: try offset("self_attn.q_norm.weight"),
+                kWeightOffset: try offset("self_attn.k_norm.weight"),
+                positions: positionsInt32x2,
+                rows: rows, heads: config.numHeads,
+                paddedRowStride: fusedPaddedLayout ? scratch.paddedRows : 0)
+            attention.encode(commandBuffer: commandBuffer,
+                             q: qBuffer, k: kBuffer, v: vBuffer,
+                             output: scratch.attention,
+                             sequenceLength: rows, numHeads: config.numHeads,
+                             inputRowStride: fusedPaddedLayout ? scratch.paddedRows : 0)
+            linear.encode(
+                commandBuffer: commandBuffer,
+                input: scratch.attention,
+                weights: weights.buffer,
+                weightsOffset: try offset("self_attn.o_proj.linear.weight"),
+                output: scratch.q,
+                m: scratch.paddedRows, n: config.hiddenSize, k: config.hiddenSize)
+            primitives.encodePostnormResidual(
+                commandBuffer: commandBuffer,
+                residual: scratch.hiddenA, branch: scratch.q,
+                weightBuffer: weights.buffer,
+                weightOffset: try offset("post_attention_layernorm.weight"),
+                output: scratch.hiddenB, rows: rows,
+                width: config.hiddenSize)
+            primitives.encodeRMSNorm(
+                commandBuffer: commandBuffer,
+                input: scratch.hiddenB, output: scratch.q,
+                weightBuffer: weights.buffer,
+                weightOffset: try offset("pre_feedforward_layernorm.weight"), rows: rows,
+                width: config.hiddenSize)
+            linear.encode(
+                commandBuffer: commandBuffer,
+                input: scratch.q,
+                weights: weights.buffer,
+                weightsOffset: try offset("mlp.gate_proj.linear.weight"),
+                output: scratch.gate,
+                m: scratch.paddedRows, n: config.intermediateSize,
+                k: config.hiddenSize)
+            linear.encode(
+                commandBuffer: commandBuffer,
+                input: scratch.q,
+                weights: weights.buffer,
+                weightsOffset: try offset("mlp.up_proj.linear.weight"),
+                output: scratch.gate,
+                m: scratch.paddedRows, n: config.intermediateSize,
+                k: config.hiddenSize,
+                fusesGeGLU: true)
+            linear.encode(
+                commandBuffer: commandBuffer,
+                input: scratch.gate,
+                weights: weights.buffer,
+                weightsOffset: try offset("mlp.down_proj.linear.weight"),
+                output: scratch.q,
+                m: scratch.paddedRows, n: config.hiddenSize, k: config.intermediateSize)
+            primitives.encodePostnormResidual(
+                commandBuffer: commandBuffer,
+                residual: scratch.hiddenB, branch: scratch.q,
+                weightBuffer: weights.buffer,
+                weightOffset: try offset("post_feedforward_layernorm.weight"),
+                output: scratch.hiddenA, rows: rows,
+                width: config.hiddenSize)
+            try commitPipelined(commandBuffer, retaining: weights)
         }
 
         let outputRows = (patchGridWidth / config.poolingKernel)
@@ -942,70 +749,51 @@ public final class VisionRuntime {
             throw VisionRuntimeError.unsupportedKernel(
                 projectorKernel.unavailableReason ?? "INT4 projector unavailable")
         }
-        let shared = splitsStagesForProfile ? nil : try makeCommandBuffer()
-        var projectorMetadata: MPPPrefillInt4QMM.PathMetadata?
-        try stage(.poolProjector, on: shared) { commandBuffer in
-            if config.usesESeriesVisionTower {
-                primitives.encodePoolNorm(
-                    commandBuffer: commandBuffer,
-                    input: scratch.hiddenA,
-                    output: scratch.attention,
-                    patchWidth: patchGridWidth,
-                    patchHeight: patchGridHeight,
-                    width: config.hiddenSize,
-                    kernel: config.poolingKernel)
-            } else {
-                primitives.encodePool(
-                    commandBuffer: commandBuffer,
-                    input: scratch.hiddenA,
-                    weights: projector.buffer,
-                    stdBiasOffset: try projector.offset(of: "vision_tower.std_bias"),
-                    stdScaleOffset: try projector.offset(of: "vision_tower.std_scale"),
-                    output: scratch.attention,
-                    patchWidth: patchGridWidth, patchHeight: patchGridHeight)
-            }
-            if !usesBF16Projector {
-                primitives.encodeBFloatToHalf(
-                    commandBuffer: commandBuffer,
-                    input: scratch.attention, output: scratch.hiddenB,
-                    count: outputRows * config.hiddenSize)
-            }
-            projectorMetadata = projectorKernel.encode(
+        let commandBuffer = try makeCommandBuffer()
+        if config.usesESeriesVisionTower {
+            primitives.encodePoolNorm(
                 commandBuffer: commandBuffer,
+                input: scratch.hiddenA,
+                output: scratch.attention,
+                patchWidth: patchGridWidth,
+                patchHeight: patchGridHeight,
+                width: config.hiddenSize,
+                kernel: config.poolingKernel)
+        } else {
+            primitives.encodePool(
+                commandBuffer: commandBuffer,
+                input: scratch.hiddenA,
                 weights: projector.buffer,
-                weightsOffset: try projector.offset(
-                    of: "embed_vision.embedding_projection.weight"),
-                scales: projector.buffer,
-                scalesOffset: try projector.offset(
-                    of: "embed_vision.embedding_projection.scales"),
-                biases: projector.buffer,
-                biasesOffset: try projector.offset(
-                    of: "embed_vision.embedding_projection.biases"),
-                x: usesBF16Projector ? scratch.attention : scratch.hiddenB,
-                y: features,
-                m: outputRows, n: config.textHiddenSize, k: config.hiddenSize)
+                stdBiasOffset: try projector.offset(of: "vision_tower.std_bias"),
+                stdScaleOffset: try projector.offset(of: "vision_tower.std_scale"),
+                output: scratch.attention,
+                patchWidth: patchGridWidth, patchHeight: patchGridHeight)
         }
-        guard let projectorMetadata, projectorMetadata.path != .fallback else {
+        if !usesBF16Projector {
+            primitives.encodeBFloatToHalf(
+                commandBuffer: commandBuffer,
+                input: scratch.attention, output: scratch.hiddenB,
+                count: outputRows * config.hiddenSize)
+        }
+        let projectorMetadata = projectorKernel.encode(
+            commandBuffer: commandBuffer,
+            weights: projector.buffer,
+            weightsOffset: try projector.offset(
+                of: "embed_vision.embedding_projection.weight"),
+            scales: projector.buffer,
+            scalesOffset: try projector.offset(
+                of: "embed_vision.embedding_projection.scales"),
+            biases: projector.buffer,
+            biasesOffset: try projector.offset(
+                of: "embed_vision.embedding_projection.biases"),
+            x: usesBF16Projector ? scratch.attention : scratch.hiddenB,
+            y: features,
+            m: outputRows, n: config.textHiddenSize, k: config.hiddenSize)
+        guard projectorMetadata.path != .fallback else {
             throw VisionRuntimeError.unsupportedKernel("INT4 projector fell back")
         }
-        if let shared {
-            try commitPipelined(shared, retaining: projector)
-        }
+        try commitPipelined(commandBuffer, retaining: projector)
         while !inFlight.isEmpty { try drainOldest() }
-        if splitsStagesForProfile {
-            lastStageProfile = VisionStageProfile(
-                patchPositionNanoseconds: stagePatchPosition,
-                attentionNanoseconds: stageAttention,
-                attentionPadNanoseconds: stageAttentionPad,
-                attentionCoreNanoseconds: stageAttentionCore,
-                attentionUnpadNanoseconds: stageAttentionUnpad,
-                linearNanoseconds: stageLinear,
-                elementwiseNanoseconds: stageElementwise,
-                poolProjectorNanoseconds: stagePoolProjector,
-                commandBufferCount: stageCommandBuffers,
-                layerCount: config.numLayers)
-        }
-
         return VisionFeatures(buffer: features,
                               tokenCount: outputRows,
                               hiddenSize: config.textHiddenSize,
@@ -1214,7 +1002,7 @@ public final class VisionRuntime {
         let rows = patchGridWidth * patchGridHeight
         let scratch = try VisionScratch(
             device: context.device, rows: rows, config: config,
-            needsSeparateKV: true, needsSeparateUp: false)
+            needsSeparateKV: true)
         let allocationNanoseconds = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - wallStarted
         var mapNanoseconds: UInt64 = 0
         var waitNanoseconds: UInt64 = 0

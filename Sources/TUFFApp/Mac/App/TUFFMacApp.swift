@@ -51,10 +51,6 @@ struct TUFFMacApp: App {
     private let loadModelRequested: Bool
 
     init() {
-        // Move any models still under the old Application Support directory
-        // before anything resolves a model path or opens a pack.
-        AppSupportMigration.migrateModels(
-            applicationSupport: AppSupportMigration.applicationSupportURL())
         // One serving pool per profile: this window, the foreground server and
         // the optional Background API all attach to the same dedicated host.
         let support = AppSupportMigration.applicationSupportURL()

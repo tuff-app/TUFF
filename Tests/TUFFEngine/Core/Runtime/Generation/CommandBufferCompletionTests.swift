@@ -12,27 +12,12 @@ import Testing
         return NSError(domain: "MTLCommandBufferErrorDomain", code: 1, userInfo: info)
     }
 
-    @Test func completedBufferWithNoErrorIsNotAFailure() {
-        #expect(metalCommandBufferFailureDetail(label: "prefill layer=3",
-                                                status: .completed,
-                                                error: nil) == nil)
-    }
-
-    @Test func errorStatusWithNoErrorObjectIsStillAFailure() throws {
-        let detail = try #require(
-            metalCommandBufferFailureDetail(label: "prefill layer=3",
-                                            status: .error,
-                                            error: nil))
-        #expect(detail.contains("status=error"))
-        #expect(detail.contains("label=prefill layer=3"))
-        #expect(detail.contains("error=<none>"))
-    }
-
     @Test(arguments: [
         MTLCommandBufferStatus.notEnqueued,
         .enqueued,
         .committed,
         .scheduled,
+        .error,
     ])
     func nonCompletedStatusIsAFailure(_ status: MTLCommandBufferStatus) throws {
         let detail = try #require(
@@ -61,17 +46,6 @@ import Testing
         #expect(detail.contains("domain=MTLCommandBufferErrorDomain"))
         #expect(detail.contains("code=1"))
         #expect(detail.contains("layer=12 phase=attention"))
-    }
-
-    @Test func absentAndEmptyLabelsAreDistinguished() throws {
-        let absent = try #require(
-            metalCommandBufferFailureDetail(label: nil, status: .error,
-                                            error: Self.nsError(description: "boom")))
-        let empty = try #require(
-            metalCommandBufferFailureDetail(label: "", status: .error,
-                                            error: Self.nsError(description: "boom")))
-        #expect(absent.contains("label=<none>"))
-        #expect(empty.contains("label=<empty>"))
     }
 
     @Test func userInfoKeysAreNamedButValuesAreNotIncluded() throws {

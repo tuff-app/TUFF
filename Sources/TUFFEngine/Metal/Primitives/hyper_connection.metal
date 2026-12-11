@@ -198,3 +198,223 @@ void hc_down_inject_splitk(
         }
     }
 }
+
+// ============================================================================
+// Speculative verification: hc_down_inject_splitk for up to eight token rows
+// through one weight read. Each row keeps the single-row kernel's arithmetic
+// exactly: the same blocks per SIMD group, FMA chain, affine factoring,
+// simd_sum and split order, so every output equals the decode value.
+// ============================================================================
+constant uint FC_HC_ROWS [[function_constant(32)]];
+
+[[kernel]]
+void hc_down_inject_splitk_rows(
+    device const uint8_t* Wd        [[buffer(0)]],
+    device const bfloat*  sd        [[buffer(1)]],
+    device const bfloat*  bd        [[buffer(2)]],
+    device const uint8_t* Wi        [[buffer(3)]],
+    device const bfloat*  si        [[buffer(4)]],
+    device const bfloat*  bi        [[buffer(5)]],
+    device const half*    x         [[buffer(6)]],
+    device       half*    lowOut    [[buffer(7)]],
+    device       half*    injOut    [[buffer(8)]],
+    constant     uint&    lowRank   [[buffer(9)]],
+    constant     uint&    injectRows [[buffer(10)]],
+    constant     uint&    N         [[buffer(11)]],
+    constant     float&   scale     [[buffer(12)]],
+    constant     uint&    xStride   [[buffer(13)]],
+    constant     uint&    lowStride [[buffer(14)]],
+    constant     uint&    injStride [[buffer(15)]],
+    uint tg_idx [[threadgroup_position_in_grid]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint lane   [[thread_index_in_simdgroup]]
+) {
+    constexpr uint splits = 8;
+    constexpr uint max_rows = 8;
+    const uint R = FC_HC_ROWS;
+    threadgroup float partial[max_rows][splits];
+    if (tg_idx >= lowRank + injectRows) return;
+    const bool isDown = tg_idx < lowRank;
+    const uint row = isDown ? tg_idx : tg_idx - lowRank;
+    const uint G = quant_group_size();
+    const uint n_groups = N / G;
+    const uint row_bytes = N / 2;
+    device const uint8_t* W_row = (isDown ? Wd : Wi) + uint(row) * row_bytes;
+    device const bfloat*  s_row = (isDown ? sd : si) + uint(row) * n_groups;
+    device const bfloat*  b_row = (isDown ? bd : bi) + uint(row) * n_groups;
+    const uint groups_per_block = 256u / G;
+    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint full_blocks = n_groups / groups_per_block;
+
+    float acc[max_rows];
+    for (uint r = 0; r < max_rows; ++r) acc[r] = 0.0f;
+    for (uint blk = sg_idx; blk < full_blocks; blk += splits) {
+        const uint byte_base = blk * 128u + lane * 4u;
+        device const ushort* wp = (device const ushort*)(W_row + byte_base);
+        const uint w4 = uint(wp[0]) | (uint(wp[1]) << 16);
+        const uint g  = blk * groups_per_block + (lane >> lane_shift);
+        const float s = float(s_row[g]);
+        const float b = float(b_row[g]);
+        const uint elem = byte_base * 2u;
+        const uint b0 =  w4        & 0xFFu;
+        const uint b1 = (w4 >> 8)  & 0xFFu;
+        const uint b2 = (w4 >> 16) & 0xFFu;
+        const uint b3 = (w4 >> 24) & 0xFFu;
+        const float q0 = float(b0 & 0x0Fu), q1 = float(b0 >> 4);
+        const float q2 = float(b1 & 0x0Fu), q3 = float(b1 >> 4);
+        const float q4 = float(b2 & 0x0Fu), q5 = float(b2 >> 4);
+        const float q6 = float(b3 & 0x0Fu), q7 = float(b3 >> 4);
+        for (uint r = 0; r < R; ++r) {
+            device const half* xr = x + r * xStride;
+            const half4 xa = *((device const half4*)(xr + elem));
+            const half4 xb = *((device const half4*)(xr + elem + 4u));
+            const float e0 = float(xa.x), e1 = float(xa.y), e2 = float(xa.z), e3 = float(xa.w);
+            const float e4 = float(xb.x), e5 = float(xb.y), e6 = float(xb.z), e7 = float(xb.w);
+            float dot = 0.0f;
+            dot = fma(q0, e0, dot); dot = fma(q1, e1, dot);
+            dot = fma(q2, e2, dot); dot = fma(q3, e3, dot);
+            dot = fma(q4, e4, dot); dot = fma(q5, e5, dot);
+            dot = fma(q6, e6, dot); dot = fma(q7, e7, dot);
+            const float sum = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7;
+            acc[r] = fma(s, dot, acc[r]);
+            acc[r] = fma(b, sum, acc[r]);
+        }
+    }
+    if (sg_idx == 0) {
+        for (uint g = full_blocks * groups_per_block; g < n_groups; ++g) {
+            if (lane >= G / 2u) continue;
+            const float s = float(s_row[g]);
+            const float b = float(b_row[g]);
+            const uint8_t byte = W_row[g * (G / 2u) + lane];
+            for (uint r = 0; r < R; ++r) {
+                device const half* xr = x + r * xStride;
+                const float x0 = float(xr[g * G + lane * 2u]);
+                const float x1 = float(xr[g * G + lane * 2u + 1u]);
+                float dot = fma(float(uint(byte & 0x0Fu)), x0, 0.0f);
+                dot = fma(float(uint(byte >> 4)), x1, dot);
+                acc[r] = fma(s, dot, acc[r]);
+                acc[r] = fma(b, x0 + x1, acc[r]);
+            }
+        }
+    }
+    for (uint r = 0; r < R; ++r) {
+        const float total = simd_sum(acc[r]);
+        if (lane == 0) partial[r][sg_idx] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_idx == 0 && lane < R) {
+        const uint r = lane;
+        float total = 0.0f;
+        for (uint i = 0; i < splits; ++i) total += partial[r][i];
+        if (isDown) {
+            const float v = float(half(total)) * scale;
+            lowOut[r * lowStride + row] = half(v * hc_sigmoid(v));
+        } else {
+            injOut[r * injStride + row] = half(total);
+        }
+    }
+}
+
+// ============================================================================
+// Several token rows per dispatch, for speculative verification. Each kernel
+// below does, per row, exactly what its one-row kernel does; only the
+// addressing adds a row index (the grid's y).
+// ============================================================================
+
+// rmsnorm_bf16w_grouped_centered (rmsnorm.metal) per row: threadgroup
+// (group, row), 256 threads as the one-row encoder dispatches it. The block
+// reduction is a copy of rmsnorm.metal's rms_block_inv.
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void hc_grouped_norm_centered_rows(
+    device const half*   x          [[buffer(0)]],   // [rows, groups * D]
+    device const bfloat* weight     [[buffer(1)]],   // [groups * D]
+    device       half*   out        [[buffer(2)]],   // [rows, groups * D]
+    constant     uint&   D          [[buffer(3)]],
+    constant     float&  eps        [[buffer(4)]],
+    constant     uint&   groups     [[buffer(5)]],
+    uint2 tg                [[threadgroup_position_in_grid]],
+    uint2 lid2              [[thread_position_in_threadgroup]],
+    uint2 lsize2            [[threads_per_threadgroup]],
+    uint  simd_lane_id      [[thread_index_in_simdgroup]],
+    uint  simd_group_id     [[simdgroup_index_in_threadgroup]],
+    uint  simdgroups        [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float partial[8];
+    const uint lid = lid2.x;
+    const uint lsize = lsize2.x;
+    const uint group = tg.x;
+    const uint base = (tg.y * groups + group) * D;
+    device const half*   xg = x + base;
+    device const bfloat* wg = weight + group * D;
+    device       half*   og = out + base;
+
+    float acc = 0.0f;
+    for (uint i = lid; i < D; i += lsize) {
+        float v = float(xg[i]);
+        acc = fma(v, v, acc);
+    }
+    acc = simd_sum(acc);
+    if (simd_lane_id == 0) {
+        partial[simd_group_id] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group_id == 0) {
+        float v = (simd_lane_id < simdgroups) ? partial[simd_lane_id] : 0.0f;
+        v = simd_sum(v);
+        if (simd_lane_id == 0) {
+            float mean_sq = v / float(D);
+            partial[0] = rsqrt(mean_sq + eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = partial[0];
+    for (uint i = lid; i < D; i += lsize) {
+        float xv = float(xg[i]);
+        float wv = 1.0f + float(wg[i]);
+        og[i] = half(xv * inv * wv);
+    }
+}
+
+// hc_combine_fp16 per row. Thread (i, row).
+[[kernel]]
+void hc_combine_rows_fp16(
+    device const half*  up      [[buffer(0)]],   // [rows, G * D]
+    device const half*  normed  [[buffer(1)]],   // [rows, G * D]
+    device       half*  mixed   [[buffer(2)]],   // [rows, D]
+    constant     uint&  d       [[buffer(3)]],
+    constant     uint&  groups  [[buffer(4)]],
+    uint2 gid2 [[thread_position_in_grid]]
+) {
+    const uint gid = gid2.x;
+    if (gid >= d) return;
+    device const half* u = up + gid2.y * groups * d;
+    device const half* n = normed + gid2.y * groups * d;
+    float acc = 0.0f;
+    for (uint g = 0; g < groups; ++g) {
+        const uint index = g * d + gid;
+        acc += hc_sigmoid(float(u[index])) * float(n[index]);
+    }
+    mixed[gid2.y * d + gid] = half(acc / float(groups));
+}
+
+// hc_inject_fp16 per row. Thread (element, row).
+[[kernel]]
+void hc_inject_rows_fp16(
+    device       half*  hyper   [[buffer(0)]],   // [rows, G * D]
+    device const half*  branch  [[buffer(1)]],   // [rows, D]
+    device const half*  injRaw  [[buffer(2)]],   // [rows, G]
+    constant     uint&  d       [[buffer(3)]],
+    constant     uint&  groups  [[buffer(4)]],
+    constant     float& scale   [[buffer(5)]],
+    uint2 gid2 [[thread_position_in_grid]]
+) {
+    const uint total = d * groups;
+    const uint gid = gid2.x;
+    if (gid >= total) return;
+    const uint row = gid2.y;
+    const uint g = gid / d;
+    const uint i = gid - g * d;
+    const float gate = 2.0f * hc_sigmoid(float(injRaw[row * groups + g]) * scale);
+    device half* h = hyper + row * total;
+    h[gid] = half(float(h[gid]) + float(branch[row * d + i]) * gate);
+}

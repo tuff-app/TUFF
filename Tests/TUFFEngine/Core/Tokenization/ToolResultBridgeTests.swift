@@ -171,50 +171,6 @@ import Foundation
             .contains("Actors isolate mutable state."))
     }
 
-    /// Each round of an agent loop continues from the latest call. Earlier
-    /// calls keep their analysis because no final answer follows them yet.
-    @Test func harmonyASecondRoundBridgesFromTheLatestCall() async throws {
-        let tokenizer = try await Self.fixture("HarmonyTokenizer")
-        let secondCall = GFTokenizer.HistoricalToolCall(
-            id: "call_2", name: "web_search", arguments: .object(["query": .string("actor reentrancy")]))
-        let roundOne = Self.cached + [Self.assistant(), Self.result]
-        let second = GFTokenizer.Message(role: .assistant, content: nil,
-                                         thinking: "One more search.", toolCalls: [secondCall])
-        let secondResult = GFTokenizer.Message(role: .tool, content: "[2] Reentrancy.",
-                                               toolCallID: "call_2", name: "web_search")
-        let incoming = roundOne + [second, secondResult]
-        let bridge = try Self.harmonyBridge(tokenizer, cached: roundOne,
-                                            assistant: second, incoming: incoming)
-        let kv = try Self.harmonyKV(tokenizer, roundOne + [second])
-        #expect(kv + bridge == (try Self.harmonyRender(tokenizer, incoming)))
-        #expect(tokenizer.decode(kv, skipSpecialTokens: false).contains("I should look this up."))
-    }
-
-    @Test func harmonyRefusesWhatItCannotBridge() async throws {
-        let tokenizer = try await Self.fixture("HarmonyTokenizer")
-        let incoming = Self.cached + [Self.assistant(), Self.result]
-        // Without the system message's effort and date the render is unknown.
-        #expect(throws: GFTokenizerError.self) {
-            try tokenizer.encodeToolResultContinuation(
-                cachedMessages: Self.cached, assistant: Self.assistant(),
-                incomingMessages: incoming, tools: [Self.searchTool])
-        }
-        // Anything after the result is not a tool-result continuation.
-        #expect(throws: GFTokenizerError.self) {
-            try Self.harmonyBridge(tokenizer, cached: Self.cached, assistant: Self.assistant(),
-                                   incoming: incoming + [.init(role: .user, content: "and?")])
-        }
-        // A client that changed the call sent a different turn.
-        let otherCall = GFTokenizer.Message(
-            role: .assistant, content: nil, thinking: nil,
-            toolCalls: [.init(id: "call_1", name: "web_search",
-                              arguments: .object(["query": .string("swift tasks")]))])
-        #expect(throws: GFTokenizerError.self) {
-            try Self.harmonyBridge(tokenizer, cached: Self.cached, assistant: Self.assistant(),
-                                   incoming: Self.cached + [otherCall, Self.result])
-        }
-    }
-
     /// The cache resumes a GPT-OSS tool round from the KV the call left,
     /// and the effective prompt is exactly the cold render.
     @Test func harmonyToolResultsResumeFromTheCache() async throws {

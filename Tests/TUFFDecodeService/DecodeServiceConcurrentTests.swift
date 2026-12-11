@@ -7,6 +7,7 @@ import TUFFDecodeProtocol
 import TUFFEngineAdapter
 import TUFFModelCatalog
 @testable import TUFFDecodeServiceCore
+import TUFFTestSupport
 
 @Suite(.serialized, .timeLimit(.minutes(3))) struct DecodeServiceConcurrentTests {
     private final class Fake: DecodeServiceInference, @unchecked Sendable {
@@ -156,7 +157,9 @@ import TUFFModelCatalog
         try? output.fileHandleForWriting.close()
     }
 
-    @Test func realSharedModelSessionsWhenExplicitlyRequested() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_SESSION_TEXT_MODEL") || laneProvides("TUFF_PRISM_2B_OUTPUT")))
+
+    func realSharedModelSessionsWhenExplicitlyRequested() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let path = environment["TUFF_SESSION_TEXT_MODEL"]
             ?? environment["TUFF_PRISM_2B_OUTPUT"] else { return }
@@ -221,7 +224,9 @@ import TUFFModelCatalog
         try? output.fileHandleForWriting.close()
     }
 
-    @Test func sharedOwnerPreservesImagePrefillWhenExplicitlyRequested() async throws {
+    @Test(.enabled(if: laneProvides("TUFF_SESSION_VISION_MODEL", "TUFF_SESSION_VISION_IMAGE")))
+
+    func sharedOwnerPreservesImagePrefillWhenExplicitlyRequested() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let path = environment["TUFF_SESSION_VISION_MODEL"],
               let imagePath = environment["TUFF_SESSION_VISION_IMAGE"] else { return }

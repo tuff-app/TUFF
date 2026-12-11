@@ -174,6 +174,35 @@ extension Model {
         return RoutedExpertFetchPlan(layer: layer, cachePlan: cachePlan)
     }
 
+    /// The given experts that are not in memory yet, from `probes` pages per
+    /// mapped expert. See `PreadExpertStreamer.uncachedExperts`.
+    func uncachedRoutedExperts(layer: Int, experts: [Int], probes: Int) throws -> [Int] {
+        try ensureLayerOpened(layer)
+        let streamer = streamersQueue.sync { streamersBox.streamers[layer]! }
+        return streamer.uncachedExperts(experts, probes: probes)
+    }
+
+    /// Asks storage to start reading every given expert without checking
+    /// which are in memory first: advice on cached pages costs about 2 µs
+    /// an expert on an M2, a residency check 8 µs.
+    func adviseAllRoutedExperts(layer: Int, experts: [Int]) throws {
+        try ensureLayerOpened(layer)
+        let streamer = streamersQueue.sync { streamersBox.streamers[layer]! }
+        _ = streamer.adviseExperts(experts: experts)
+    }
+
+    /// A mapped layer's fetch plan from a residency answer already in hand
+    /// (`uncachedRoutedExperts`), so the experts are not probed twice. The
+    /// plan reads `missing` and binds the rest where they lie.
+    func mappedRoutedExpertPlan(layer: Int, experts: [Int], missing: Set<Int>) -> RoutedExpertFetchPlan {
+        let misses = experts.indices.filter { missing.contains(experts[$0]) }
+        var plan = ExpertCachePlan(experts: experts, assignedSlots: Array(experts.indices),
+                                   misses: misses, hits: experts.count - misses.count,
+                                   purpose: .demand)
+        plan.usesSlots = false
+        return RoutedExpertFetchPlan(layer: layer, cachePlan: plan)
+    }
+
     /// Whether a layer's experts are bound straight from its mapped file, so
     /// a read can cover any number of them. False means cache slots.
     func routedExpertsAreMapped(layer: Int) throws -> Bool {
@@ -208,6 +237,38 @@ extension Model {
         let streamer = streamersQueue.sync { streamersBox.streamers[plan.layer]! }
         return try await fetchRoutedExperts(
             streamer: streamer, layer: plan.layer, cachePlan: plan.cachePlan)
+    }
+
+    /// Like `fetchRoutedExperts(plan:)`, but skips the misses at
+    /// `skippingMisses`, whose bytes an adopted staged read supplies.
+    /// `beforeAdmitting` runs on the read thread after the plan's own reads,
+    /// must not return until the staged read has finished, and returns the
+    /// skipped misses whose staged read failed so they are read here.
+    func fetchRoutedExperts(plan: RoutedExpertFetchPlan,
+                            skippingMisses: Set<Int>,
+                            beforeAdmitting: @escaping @Sendable () throws -> Set<Int>)
+        async throws -> [TensorView] {
+        let streamer = try routedExpertStreamer(layer: plan.layer)
+        let cachePlan = plan.cachePlan
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let buffers = try streamer.executeExpertCachePlan(
+                        cachePlan, skippingMisses: skippingMisses,
+                        beforeAdmitting: beforeAdmitting)
+                    continuation.resume(returning: Self.makeExpertViews(
+                        buffers, layer: plan.layer, experts: cachePlan.experts))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// The layer's streamer, opening the layer's file if needed.
+    func routedExpertStreamer(layer: Int) throws -> PreadExpertStreamer {
+        try ensureLayerOpened(layer)
+        return streamersQueue.sync { streamersBox.streamers[layer]! }
     }
 
     /// Retains only the synchronized streamer and immutable plan across the

@@ -21,11 +21,4 @@ public enum OptiQRemoteInstaller {
         let result = try await RemoteStreamingRepacker(options: options).run(progress: progress)
         return URL(fileURLWithPath: result.outputDir, isDirectory: true)
     }
-
-    public static func discardPartial(outputDirectory: URL) throws {
-        guard outputDirectory.isFileURL else {
-            throw RepackError.configurationInvalid(detail: "OptiQ output must be a local directory")
-        }
-        try RemoteStreamingRepacker.discardPartial(outputDirectory: outputDirectory.standardizedFileURL.path)
-    }
 }

@@ -6,69 +6,6 @@ import Testing
 @Suite
 struct QwenRepackPlannerTests {
 
-    @Test func qwenArchInfoLoadsFromSyntheticConfig() throws {
-        let snapshotDir = temporaryRoot("qwen-arch")
-        defer { try? FileManager.default.removeItem(atPath: snapshotDir) }
-        _ = try SyntheticSnapshot.buildQwen(at: snapshotDir)
-
-        let arch = try ArchInfo.load(
-            configPath: (snapshotDir as NSString).appendingPathComponent("config.json"))
-
-        #expect(arch.family == .qwen36)
-        #expect(arch.hiddenSize == 128)
-        #expect(arch.numLayers == 4)
-        #expect(arch.fullAttentionLayerMask == [2, 2, 2, 1])
-        #expect(arch.numExperts == 2)
-        #expect(arch.topKExperts == 2)
-        #expect(arch.moeIntermediateSize == 64)
-        #expect(arch.intermediateSize == 64)
-        #expect(arch.tieWordEmbeddings == false)
-        #expect(arch.attentionKEqV == false)
-        #expect(arch.hiddenActivation == "silu")
-        #expect(arch.ropeTheta == 10_000_000.0)
-        #expect(arch.fullRopeTheta == 10_000_000.0)
-        #expect(arch.partialRotaryFactor == 0.25)
-        #expect(arch.finalLogitSoftcap == 0.0)
-        #expect(arch.attnOutputGate == true)
-        #expect(arch.attentionScale == 0.125)   // 64^-0.5
-        #expect(arch.embeddingScaledBySqrtHidden == false)
-        #expect(arch.routerScaled == false)
-        #expect(arch.ffnSandwichNorms == false)
-        #expect(arch.sharedExpertGated == true)
-        #expect(arch.ropeNeoxSubdim == true)
-        #expect(arch.linearNumKHeads == 2)
-        #expect(arch.linearNumVHeads == 4)
-        #expect(arch.linearKeyHeadDim == 32)
-        #expect(arch.linearValueHeadDim == 32)
-        #expect(arch.linearConvKernelSize == 4)
-    }
-
-    @Test func productionQwenConfigParsesAndCrossChecks() throws {
-        let root = temporaryRoot("qwen-prod")
-        defer { try? FileManager.default.removeItem(atPath: root) }
-        let configPath = (root as NSString).appendingPathComponent("config.json")
-        try writeProductionConfig(to: configPath, mutate: { _ in })
-
-        let arch = try ArchInfo.load(configPath: configPath)
-        #expect(arch.family == .qwen36)
-        #expect(arch.hiddenSize == 2048)
-        #expect(arch.numLayers == 40)
-        #expect(arch.vocabSize == 248_320)
-        #expect(arch.numExperts == 256)
-        #expect(arch.topKExperts == 8)
-        #expect(arch.attentionScale == 0.0625) // 256^-0.5
-        #expect(arch.linearNumKHeads == 16)
-        #expect(arch.linearNumVHeads == 32)
-        #expect(arch.linearKeyHeadDim == 128)
-        #expect(arch.linearValueHeadDim == 128)
-        #expect(arch.linearConvKernelSize == 4)
-        #expect(arch.fullAttentionLayerMask.count == 40)
-        #expect(arch.fullAttentionLayerMask.filter { $0 == 1 }.count == 10)
-        for (i, v) in arch.fullAttentionLayerMask.enumerated() {
-            #expect(v == ((i + 1) % 4 == 0 ? 1 : 2))
-        }
-    }
-
     @Test func productionQwenConfigMismatchIsRejected() throws {
         let root = temporaryRoot("qwen-prod-bad")
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -80,55 +17,6 @@ struct QwenRepackPlannerTests {
         #expect(throws: RepackError.self) {
             _ = try ArchInfo.load(configPath: configPath)
         }
-    }
-
-    @Test func qwenSourceFingerprintIsKnown() {
-        let qwenFingerprint =
-            "0b28df60e33753a14e816d3b31577ae2c93884c58430a4a6de6ae9ea483842ea"
-        #expect(SourceFingerprint.modelID(forIndexSha256: qwenFingerprint)
-            == "qwen3.6-35b-a3b-4bit")
-        #expect(SourceFingerprint.modelID(
-            forIndexSha256: qwenFingerprint,
-            repoID: "mlx-community/Qwen3.6-35B-A3B-4bit")
-            == "qwen3.6-35b-a3b-4bit")
-        #expect(SourceFingerprint.modelID(
-            forIndexSha256: qwenFingerprint,
-            repoID: "mlx-community/gemma-4-26b-a4b-it-4bit") == nil)
-        #expect(SourceFingerprint.modelID(forIndexSha256:
-            "bf198c9f5ea6462addca1966e5dd669c407537a876e82cf06db9084c5c850b13")
-            == "mlx-community/gemma-4-26b-a4b-it-4bit")
-    }
-
-    @Test func qwenClassificationBucketsNames() {
-        let f = RepackModelFamily.qwen36
-        #expect(RepackPlanner.classify(
-            "language_model.model.layers.1.mlp.switch_mlp.gate_proj.weight",
-            numLayers: 4, family: f)
-            == .routedExpert(role: "gate", layer: 1))
-        #expect(RepackPlanner.classify(
-            "language_model.model.layers.2.mlp.switch_mlp.down_proj.weight",
-            numLayers: 4, family: f)
-            == .routedExpert(role: "down", layer: 2))
-        // The shared expert and its gate stay resident.
-        #expect(RepackPlanner.classify(
-            "language_model.model.layers.0.mlp.shared_expert.gate_proj.weight",
-            numLayers: 4, family: f) == .lmResident)
-        #expect(RepackPlanner.classify(
-            "language_model.model.layers.0.mlp.shared_expert_gate.weight",
-            numLayers: 4, family: f) == .lmResident)
-        // Untied head and the DeltaNet bundle are resident.
-        #expect(RepackPlanner.classify(
-            "language_model.lm_head.weight", numLayers: 4, family: f) == .lmResident)
-        #expect(RepackPlanner.classify(
-            "language_model.model.layers.0.linear_attn.conv1d.weight",
-            numLayers: 4, family: f) == .lmResident)
-        // Vision is excluded; unknown prefixes stay unknown.
-        #expect(RepackPlanner.classify(
-            "vision_tower.blocks.0.norm1.weight", numLayers: 4, family: f)
-            == .excludedMultimodal)
-        #expect(RepackPlanner.classify(
-            "model.layers.0.mlp.switch_mlp.gate_proj.weight",
-            numLayers: 4, family: f) == .unknown)
     }
 
     @Test func qwenPlanOrdersResidentsAndSlicesExperts() throws {

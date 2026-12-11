@@ -131,12 +131,15 @@ actor HostServingBackend: ServerInferenceBackend {
             if staged == nil, !request.imageFiles.isEmpty {
                 staged = try HostServingStagedImages.stage(HostServingTranslation.imageSources(request))
             }
-            let payload = try HostServingTranslation.decodeRequest(
+            var payload = try HostServingTranslation.decodeRequest(
                 request, generationID: requestID,
                 maxContextTokens: preparation.maxContextTokens,
                 runtimeOptions: preparation.runtimeOptions,
                 images: staged?.attachments ?? [:],
                 correction: correction)
+            // The app hosts this server, so its "Faster replies" switch applies
+            // here too, read now so a change takes effect on the next request.
+            if !provider.fasterRepliesEnabled() { payload.automaticSpeculation = false }
             if session == nil {
                 // Benchmark output may span multiple model turns and cannot
                 // be rendered back as a single assistant turn.

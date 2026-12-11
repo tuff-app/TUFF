@@ -5,12 +5,6 @@ public struct AppPromptPreset: Identifiable, Decodable, Sendable, Equatable {
     public let title: String
     public let prompt: String
 
-    public init(id: String, title: String, prompt: String) {
-        self.id = id
-        self.title = title
-        self.prompt = prompt
-    }
-
     public static let all: [AppPromptPreset] = loadBundledPrompts()
     public static var primary: [AppPromptPreset] { Array(all.prefix(3)) }
     public static var secondary: [AppPromptPreset] { Array(all.dropFirst(3)) }

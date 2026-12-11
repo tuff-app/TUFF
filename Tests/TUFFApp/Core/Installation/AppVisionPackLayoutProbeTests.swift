@@ -22,18 +22,14 @@ import Testing
         if case .partial(let message) = status {
             Issue.record("a non-.gturbo layout was reported as damaged: \(message)")
         }
-    }
 
-    /// The `.gturbo` layout with no companion beside it is the ordinary
-    /// "not installed yet" case, and has to stay distinguishable from the one
-    /// above — that is the whole point of the new state.
-    @Test func agturboDirectoryWithNoCompanionIsMissingRatherThanUnsupported() throws {
-        let root = try Self.makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let model = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
-        try FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
+        // The `.gturbo` layout with no companion beside it is the ordinary
+        // "not installed yet" case, and has to stay distinguishable from the one
+        // above. That is the whole point of the new state.
+        let hostable = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
+        try FileManager.default.createDirectory(at: hostable, withIntermediateDirectories: true)
 
-        #expect(AppVisionPackInstallationProbe.status(at: model) == .missing)
+        #expect(AppVisionPackInstallationProbe.status(at: hostable) == .missing)
     }
 
     /// A layout with nowhere to put a pack cannot be repaired by downloading

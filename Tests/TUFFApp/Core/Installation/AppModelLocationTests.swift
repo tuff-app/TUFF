@@ -13,7 +13,7 @@ import Testing
         #expect(result.path == "/models/explicit.gturbo")
     }
 
-    @Test func executableAncestorFindsPackageRootOutsideCWD() {
+    @Test func executableAncestorOrCurrentDirectoryFindsPackageRoot() {
         let files: Set<String> = ["/repo/Package.swift", "/repo/Sources/TUFFApp/Mac"]
         let result = AppModelLocation.resolve(
             explicitURL: nil,
@@ -22,17 +22,15 @@ import Testing
             applicationSupportURL: URL(fileURLWithPath: "/support"),
             fileExists: files.contains)
         #expect(result.path == "/repo/scratch/gemma4.gturbo")
-    }
 
-    @Test func currentDirectoryCanBePackageRoot() {
-        let files: Set<String> = ["/repo/Package.swift", "/repo/Sources/TUFFApp/Mac"]
-        let result = AppModelLocation.resolve(
+        // The current directory can be the package root too.
+        let fromCurrentDirectory = AppModelLocation.resolve(
             explicitURL: nil,
             executableURL: nil,
             currentDirectoryURL: URL(fileURLWithPath: "/repo"),
             applicationSupportURL: URL(fileURLWithPath: "/support"),
             fileExists: files.contains)
-        #expect(result.path == "/repo/scratch/gemma4.gturbo")
+        #expect(fromCurrentDirectory.path == "/repo/scratch/gemma4.gturbo")
     }
 
     @Test func standaloneAppFallsBackToApplicationSupport() {

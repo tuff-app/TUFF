@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TUFFAppCore
+import TUFFTestSupport
 
 @Suite(.serialized) @MainActor struct AppleProviderRoutingTests {
     @Test func snapshotsPreserveIncrementallyCompletedGraphemes() throws {
@@ -104,7 +105,9 @@ import Testing
         #expect(!AppInferenceError.invalidRequest("Try a shorter prompt.").isEngineTransportFailure)
     }
 
-    @Test func liveAppModelRoute() async throws {
+    @Test(.enabled(if: laneSwitch("TUFF_TEST_APPLE_LIVE")))
+
+    func liveAppModelRoute() async throws {
         guard ProcessInfo.processInfo.environment["TUFF_TEST_APPLE_LIVE"] == "1" else { return }
         #expect(AppleModelAvailability.current() == .available)
         let model = makeAppModel()

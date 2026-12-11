@@ -7,7 +7,7 @@ import TUFFMacPresentation
 struct CustomCheckpointSettingsView: View {
     @Bindable var model: AppModel
     @State private var name = ""
-    @State private var architecture = TUFFModelCatalog.default.id
+    @State private var architecture = TUFFModelID.gemma4_26B_A4B
     @State private var path = ""
 
     var body: some View {

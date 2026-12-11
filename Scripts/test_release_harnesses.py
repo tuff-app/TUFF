@@ -137,7 +137,7 @@ class HarnessTests(unittest.TestCase):
               '--output','output']
         for option,value in [('--interfaces','typo'),('--modes','typo'),('--shapes','typo'),
                              ('--repeat','0'),('--max-new','0'),('--timeout','0'),('--comparison-repeat','0'),
-                             ('--comparison-lookahead','off'),('--comparison-small-block','off'),
+                             ('--comparison-lookahead','off'),
                              ('--comparison-shared-overlap','off'),('--comparison-slots','16'),
                              ('--comparison-chunk','512'),('--slots','0'),('--chunk','0')]:
             with patch.object(sys,'argv',base+[option,value]),contextlib.redirect_stderr(io.StringIO()):
@@ -179,43 +179,28 @@ class HarnessTests(unittest.TestCase):
         base=['benchmark_inference.py','--cli','fixture.app/TUFFCLI','--model-root','models',
               '--output','output']
         for option,value in [('--comparison-slots','16'),('--comparison-chunk','512'),
-                             ('--comparison-lookahead','off'),('--comparison-small-block','off'),
+                             ('--comparison-lookahead','off'),
                              ('--comparison-shared-overlap','off'),('--shapes','typo'),('--repeat','0'),
                              ('--max-new','0'),('--timeout','0'),('--slots','0'),('--chunk','0')]:
             with patch.object(sys,'argv',base+[option,value]),contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as error: bench.main()
                 self.assertEqual(error.exception.code,2)
 
-    def test_interface_small_block_switch_reaches_the_service_environment(self):
-        args=SimpleNamespace(lookahead=None,small_block='on')
-        self.assertEqual(interfaces.environment_overrides(args),{'TUFF_SMALL_BLOCK_PREFILL':'on'})
+    def test_interface_switches_reach_the_service_environment(self):
         self.assertEqual(interfaces.environment_overrides(SimpleNamespace(lookahead='off')),
                          {'TUFF_EXPERT_LOOKAHEAD':'off'})
         self.assertEqual(interfaces.environment_overrides(SimpleNamespace(lookahead=None,shared_overlap='on')),
                          {'TUFF_SHARED_EXPERT_OVERLAP':'on'})
 
-    def test_small_block_comparison_changes_only_the_named_switch(self):
-        args=SimpleNamespace(lookahead='off',comparison_lookahead=None,
-                             small_block='on',comparison_small_block='off')
-        self.assertEqual(bench.environment_overrides(args,'candidate'),
-                         {'TUFF_EXPERT_LOOKAHEAD':'off','TUFF_SMALL_BLOCK_PREFILL':'on'})
-        self.assertEqual(bench.environment_overrides(args,'reference'),
-                         {'TUFF_EXPERT_LOOKAHEAD':'off','TUFF_SMALL_BLOCK_PREFILL':'off'})
-        unset=SimpleNamespace(lookahead=None,comparison_lookahead=None,
-                              small_block=None,comparison_small_block=None)
-        self.assertEqual(bench.environment_overrides(unset,'primary'),{})
-
     def test_shared_overlap_comparison_changes_only_the_named_switch(self):
         args=SimpleNamespace(lookahead=None,comparison_lookahead=None,
-                             small_block=None,comparison_small_block=None,
                              shared_overlap='on',comparison_shared_overlap='off')
         self.assertEqual(bench.environment_overrides(args,'candidate'),
                          {'TUFF_SHARED_EXPERT_OVERLAP':'on'})
         self.assertEqual(bench.environment_overrides(args,'reference'),
                          {'TUFF_SHARED_EXPERT_OVERLAP':'off'})
         inherited=SimpleNamespace(lookahead=None,comparison_lookahead=None,
-                                  small_block=None,comparison_small_block=None,
-                                  shared_overlap='on',comparison_shared_overlap=None)
+                                       shared_overlap='on',comparison_shared_overlap=None)
         self.assertEqual(bench.environment_overrides(inherited,'reference'),
                          {'TUFF_SHARED_EXPERT_OVERLAP':'on'})
 

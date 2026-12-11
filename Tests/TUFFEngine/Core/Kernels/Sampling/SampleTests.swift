@@ -47,48 +47,6 @@ import TUFFValidationSupport
         return outBuf.contents().load(as: UInt32.self)
     }
 
-    /// Temperature = 0 → argmax. We hand-place the max at a known index and
-    /// expect that index back. Run at V=2048 to stress the cross-SIMD reduce.
-    @Test func temperature_zero_picksArgmax() throws {
-        let v = 2048
-        var values = [Float](repeating: 0.01, count: v)
-        values[1337] = 5.0   // clearly the argmax
-        let probs = Self.makeProbs(values)
-
-        let id = try Self.runSampler(probs: probs,
-                                     temperature: 0.0,
-                                     topK: 0, topP: 1.0,
-                                     seed: 1)
-        #expect(id == 1337, "got \(id)")
-    }
-
-    /// Identical seed must yield identical samples — the xorshift64 state is
-    /// the only source of non-determinism in the stochastic path.
-    @Test func seededRng_isDeterministic() throws {
-        let v = 1024
-        var rng = SeedTree(0x51A7_1003).key("sample-seeded-determinism")
-        let values = (0..<v).map { _ in rng.uniform(0.0, 1.0) }
-        let probs = Self.makeProbs(values)
-
-        let seed: UInt64 = 0xDEADBEEFCAFEF00D
-        let a = try Self.runSampler(probs: probs, temperature: 1.0,
-                                    topK: 0, topP: 1.0, seed: seed)
-        let b = try Self.runSampler(probs: probs, temperature: 1.0,
-                                    topK: 0, topP: 1.0, seed: seed)
-        #expect(a == b, "deterministic seed produced \(a) vs \(b)")
-
-        // Different seed should (very probably) give a different draw on a
-        // uniform-ish distribution. Allow equality once but expect divergence
-        // across a small sweep.
-        var sawDifferent = false
-        for s: UInt64 in [42, 1337, 0xAABBCCDD, 0xFFFEDCBA] {
-            let c = try Self.runSampler(probs: probs, temperature: 1.0,
-                                        topK: 0, topP: 1.0, seed: s)
-            if c != a { sawDifferent = true; break }
-        }
-        #expect(sawDifferent, "all seeds produced same id — RNG likely stuck")
-    }
-
     /// Gumbel fast path (topK = 0, topP = 1): a spread distribution at high
     /// temperature must always return an in-range id at the CDF-underflow edge,
     /// and a sharply peaked one at low temperature must

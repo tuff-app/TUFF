@@ -90,19 +90,22 @@ jobs:
         run: swift package resolve
       - name: Compile package and tests (debug)
         run: Scripts/test.sh --build-only
-      # Check the socket-heavy fixture before the long GPU suites, so hosted
-      # runner resource failures report promptly instead of after the full run.
-      - name: Connection-limit fixture
-        if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
-        run: Scripts/test.sh --filter connectionsBeyondTheCapAreClosed
-      - name: Serial Swift tests
-        id: tests
+      # The fast lane (no GPU, includes the socket-heavy server fixtures) runs
+      # first, so most failures report in minutes instead of after the GPU run.
+      - name: Fast Swift tests
+        id: fast
         if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
         run: |
           set -o pipefail
-          Scripts/test.sh 2>&1 | tee "$RUNNER_TEMP/swift-test.log"
+          Scripts/test.sh fast 2>&1 | tee "$RUNNER_TEMP/swift-test.log"
+      - name: GPU Swift tests
+        id: gpu
+        if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
+        run: |
+          set -o pipefail
+          Scripts/test.sh gpu 2>&1 | tee -a "$RUNNER_TEMP/swift-test.log"
       - name: Name failing tests
-        if: failure() && steps.tests.outcome == 'failure'
+        if: failure() && (steps.fast.outcome == 'failure' || steps.gpu.outcome == 'failure')
         run: |
           {
             echo "### Failing Swift tests"
@@ -167,7 +170,7 @@ jobs:
             echo "| --- | --- |"
             echo "| Repository checks (harness regressions, GitHub configuration, links, brand assets, version) | $REPOSITORY |"
             echo "| Debug compile of the package and tests | $SWIFT |"
-            echo "| Serial Swift tests | $tests |"
+            echo "| Swift tests (fast and GPU lanes) | $tests |"
             echo "| Release build, packaging and updater fixtures | $package |"
             echo
             echo "No model packs, real-model runs or benchmarks run here; those stay with the owner."

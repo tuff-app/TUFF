@@ -47,12 +47,16 @@ import TUFFValidationSupport
         let rngKey = weightByteOffset == 0 ? baseKey : "\(baseKey)-off\(weightByteOffset)"
         var rng = SeedTree(seed).key(rngKey)
 
-        var rows: [Quantization.Int4AffineRow] = []
-        rows.reserveCapacity(m)
-        for _ in 0..<m {
+        // Quantizing every row on the CPU was most of the large cases' time.
+        // A pool of distinct rows repeated with a prime period keeps
+        // neighbouring rows different. Shapes up to 61 rows are unchanged.
+        var pool: [Quantization.Int4AffineRow] = []
+        pool.reserveCapacity(min(m, 61))
+        for _ in 0..<min(m, 61) {
             let raw = (0..<n).map { _ in rng.uniform(-0.5, 0.5) }
-            rows.append(Quantization.quantizeInt4Affine(raw))
+            pool.append(Quantization.quantizeInt4Affine(raw))
         }
+        let rows = (0..<m).map { pool[$0 % pool.count] }
         let (packed, scales, biases) = packWeights(rows)
 
         let xFp32 = (0..<n).map { _ in rng.uniform(-1.0, 1.0) }
@@ -100,16 +104,8 @@ import TUFFValidationSupport
                 "M=\(m) N=\(n): rel=\(rel) maxAbs=\(maxAbs)")
     }
 
-    @Test func gemv_d128_n128() throws {
-        try Self.runAndCompare(m: 128, n: 128, seed: 0xC1)
-    }
-
     @Test func gemv_m1024_n2816() throws {
         try Self.runAndCompare(m: 1024, n: 2816, seed: 0xC2)
-    }
-
-    @Test func gemv_m64_n64() throws {
-        try Self.runAndCompare(m: 64, n: 64, seed: 0xC3)
     }
 
     /// Binds the packed weights at a 2-aligned-but-NOT-4-aligned byte offset
@@ -121,9 +117,12 @@ import TUFFValidationSupport
         try Self.runAndCompare(m: 128, n: 2816, seed: 0xC4, weightByteOffset: 2)
     }
 
-    @Test(arguments: [64, 65, 128, 129] as [Int],
-                     OffByMultiples.multiplesOfGroup.filter { $0 <= 512 })
-    func gemv_sweep(m: Int, n: Int) throws {
+    /// Row counts at and one past a 64-row edge, against widths from one
+    /// group to eight.
+    @Test(arguments: [(64, 64), (65, 128), (128, 128), (129, 192), (64, 320),
+                      (129, 512)] as [(Int, Int)])
+    func gemv_sweep(shape: (Int, Int)) throws {
+        let (m, n) = shape
         let seed: UInt64 = UInt64(m) &* 0x9E37 &+ UInt64(n)
         try Self.runAndCompare(m: m, n: n, seed: seed)
     }

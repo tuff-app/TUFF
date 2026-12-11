@@ -61,97 +61,27 @@ struct ToolActivityEntry: Identifiable, Equatable {
     }
 
     static func entries(from rounds: [AppToolRound]) -> [ToolActivityEntry] {
-        rounds.flatMap { round in
-            zip(round.calls, round.results).map { call, result in
-                let state: AppToolActivity.State = switch result.status {
-                case .succeeded: .succeeded
-                case .failed: .failed
-                case .refused: .refused
-                case .cancelled: .cancelled
-                }
-                return ToolActivityEntry(
-                    id: round.id.uuidString + call.id, name: call.name,
-                    detail: AppToolAnswerSession.detail(for: call), summary: result.summary,
-                    resultText: result.modelText, state: state)
-            }
-        }
-    }
-}
-
-/// What the tools did for an answer, folded to one line until opened: each
-/// call with its query and outcome, then the numbered sources the answer can
-/// cite, each of which opens the page or file it came from.
-struct ToolActivityView: View {
-    let entries: [ToolActivityEntry]
-    let sources: [AppSource]
-    let isRunning: Bool
-    let reduceTransparency: Bool
-    @State private var isExpanded: Bool
-
-    init(entries: [ToolActivityEntry], sources: [AppSource], isRunning: Bool,
-         reduceTransparency: Bool, initiallyExpanded: Bool = false) {
-        self.entries = entries
-        self.sources = sources
-        self.isRunning = isRunning
-        self.reduceTransparency = reduceTransparency
-        _isExpanded = State(initialValue: initiallyExpanded)
+        rounds.flatMap(entries(from:))
     }
 
-    var body: some View {
-        DisclosureGroup(isExpanded: $isExpanded) {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(entries) { entry in
-                    entryRow(entry)
-                        .transition(.opacity)
-                }
-                if !sources.isEmpty {
-                    Divider()
-                    ForEach(sources) { source in
-                        SourceRow(source: source)
-                    }
-                }
+    /// A finished round's calls with their results. Ids are the call ids.
+    static func entries(from round: AppToolRound) -> [ToolActivityEntry] {
+        zip(round.calls, round.results).map { call, result in
+            let state: AppToolActivity.State = switch result.status {
+            case .succeeded: .succeeded
+            case .failed: .failed
+            case .refused: .refused
+            case .cancelled: .cancelled
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 8)
-            .animation(TUFFMotion.standard, value: entries.map(\.id))
-        } label: {
-            HStack(spacing: 6) {
-                if isRunning {
-                    ProgressView().controlSize(.small)
-                        .transition(.opacity)
-                } else {
-                    Image(systemName: headlineSymbol)
-                        .transition(.opacity)
-                }
-                Text(headline)
-                    .contentTransition(.opacity)
-                if !sources.isEmpty {
-                    Text("· \(sources.count) source\(sources.count == 1 ? "" : "s")")
-                        .foregroundStyle(.tertiary)
-                        .contentTransition(.numericText())
-                        .transition(.opacity)
-                }
-            }
-            .appFont(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-            // One call gives way to the next, and to the summary, without
-            // the line jumping.
-            .animation(TUFFMotion.standard, value: headline)
-            .animation(TUFFMotion.standard, value: isRunning)
-            .animation(TUFFMotion.standard, value: sources.count)
-            // On the label, not the group, so the calls, results and sources
-            // inside keep their own text (see ThinkingDisclosure).
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Tool activity")
-            .accessibilityValue(headline)
-            .accessibilityHint("Shows tool calls, results, and any sources")
+            return ToolActivityEntry(
+                id: call.id, name: call.name,
+                detail: AppToolAnswerSession.detail(for: call), summary: result.summary,
+                resultText: result.modelText, state: state)
         }
-        .padding(10)
-        .tuffPanel()
     }
 
     /// The newest running call, or a summary of what ran.
-    var headline: String {
+    static func headline(_ entries: [ToolActivityEntry]) -> String {
         if let running = entries.last(where: { $0.state == .running }) {
             return running.detail.isEmpty ? running.title + "…"
                 : "\(running.title): \(running.detail)"
@@ -178,7 +108,7 @@ struct ToolActivityView: View {
         return done
     }
 
-    private var headlineSymbol: String {
+    static func symbol(_ entries: [ToolActivityEntry]) -> String {
         entries.contains { $0.state == .failed } ? "exclamationmark.triangle.fill"
             : entries.contains { $0.name == AppToolName.runCommand.rawValue } ? "terminal"
             : entries.contains { [AppToolName.listFiles.rawValue, AppToolName.readFile.rawValue,
@@ -186,6 +116,137 @@ struct ToolActivityView: View {
             : entries.contains { $0.name == AppToolName.searchFiles.rawValue }
                 && !entries.contains { $0.name == AppToolName.webSearch.rawValue }
                 ? "doc.text.magnifyingglass" : "globe"
+    }
+}
+
+/// Reasoning and tool calls that came back to back, as one small box folded
+/// to a line until opened. Opened, it lists each step in order: the reasoning
+/// as written, each call with its query and outcome, then any numbered
+/// sources the answer can cite.
+struct ActivityBlockView: View {
+    let steps: [TranscriptStep]
+    let sources: [AppSource]
+    /// The model is still working in this box.
+    let isRunning: Bool
+    @State private var isExpanded: Bool
+
+    init(steps: [TranscriptStep], sources: [AppSource] = [], isRunning: Bool,
+         initiallyExpanded: Bool = false) {
+        self.steps = steps
+        self.sources = sources
+        self.isRunning = isRunning
+        _isExpanded = State(initialValue: initiallyExpanded)
+    }
+
+    private var tools: [ToolActivityEntry] {
+        steps.compactMap { if case .tool(let entry) = $0 { entry } else { nil } }
+    }
+
+    private var hasThinking: Bool {
+        steps.contains { if case .thinking = $0 { true } else { false } }
+    }
+
+    /// What the box says while folded.
+    var headline: String {
+        let tools = tools
+        if isRunning {
+            if tools.contains(where: { $0.state == .running }) { return ToolActivityEntry.headline(tools) }
+            if case .thinking? = steps.last { return "Thinking…" }
+        }
+        if tools.isEmpty { return "Thought" }
+        let used = ToolActivityEntry.headline(tools)
+        guard hasThinking else { return used }
+        return "Thought and " + used.prefix(1).lowercased() + used.dropFirst()
+    }
+
+    private var symbol: String {
+        tools.isEmpty ? "brain" : ToolActivityEntry.symbol(tools)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            if isExpanded {
+                content
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: isExpanded ? .infinity : nil, alignment: .leading)
+        .tuffPanel(radius: 8)
+        .animation(TUFFMotion.standard, value: isExpanded)
+    }
+
+    private var header: some View {
+        Button {
+            isExpanded.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Group {
+                    if isRunning {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: symbol)
+                    }
+                }
+                .frame(width: 12)
+                .transition(.opacity)
+                Text(headline)
+                    .lineLimit(1)
+                    .contentTransition(.opacity)
+                if !sources.isEmpty {
+                    Text("· \(sources.count) source\(sources.count == 1 ? "" : "s")")
+                        .foregroundStyle(.tertiary)
+                        .contentTransition(.numericText())
+                }
+                Image(systemName: "chevron.right")
+                    .imageScale(.small)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .foregroundStyle(.tertiary)
+            }
+            .appFont(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            // One call gives way to the next, and to the summary, without
+            // the line jumping.
+            .animation(TUFFMotion.standard, value: headline)
+            .animation(TUFFMotion.standard, value: isRunning)
+        }
+        .buttonStyle(.plain)
+        // On the header, not the box: a label on the whole box also lands on
+        // the selectable reasoning text, which replaced what VoiceOver read
+        // and crashed TUFF when a client asked that text for its description.
+        .accessibilityLabel(headline)
+        .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+        .accessibilityHint("Shows or hides the reasoning and tool calls for this part of the answer")
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(steps) { step in
+                switch step {
+                case .thinking(_, let text):
+                    Text(text)
+                        .appFont(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                case .tool(let entry):
+                    entryRow(entry)
+                }
+            }
+            if !sources.isEmpty {
+                Divider()
+                ForEach(sources) { source in
+                    SourceRow(source: source)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(TUFFMotion.standard, value: steps.map(\.id))
     }
 
     private func entryRow(_ entry: ToolActivityEntry) -> some View {

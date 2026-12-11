@@ -442,6 +442,93 @@ void router_topk_select_k8_ranked(
     }
 }
 
+// Speculative verification: router_gemv_gemma4_r4 and
+// router_topk_select_k8_ranked for several token rows in one dispatch each.
+// The threadgroup's y (the gemv) or x (the selection) is the row; per row the
+// code is the one-row kernels'.
+kernel void router_gemv_gemma4_r4_rows(
+    device const uint8_t* W [[buffer(0)]],
+    device const bfloat* scales [[buffer(1)]],
+    device const bfloat* biases [[buffer(2)]],
+    device const half* hidden [[buffer(3)]],
+    device const bfloat* effective_scale [[buffer(4)]],
+    device float* out_logits [[buffer(5)]],
+    constant uint& num_experts [[buffer(6)]],
+    constant uint& D [[buffer(7)]],
+    uint2 tg_idx [[threadgroup_position_in_grid]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint row = tg_idx.y;
+    router_gemv_gemma4_body(W, scales, biases,
+                            hidden + row * router_fc_d(D), effective_scale,
+                            out_logits + row * router_fc_num_experts(num_experts),
+                            num_experts, D, 4, tg_idx.x, sg_idx, lane);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void router_topk_select_k8_ranked_rows(
+    device const float* all_logits [[buffer(0)]],
+    device const bfloat* per_expert_scale [[buffer(1)]],
+    device uint* all_indices [[buffer(2)]],
+    device half* all_weights [[buffer(3)]],
+    constant uint& num_experts [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tsize [[threads_per_threadgroup]]
+) {
+    const uint NE = router_fc_num_experts(num_experts);
+    const uint K = streamed_expert_count();
+    device const float* logits = all_logits + row * NE;
+    device uint* out_indices = all_indices + row * K;
+    device half* out_weights = all_weights + row * K;
+    threadgroup uint ranked_idx[kMaxStreamedExperts];
+    threadgroup float ranked_score[kMaxStreamedExperts];
+    if (tid < kMaxStreamedExperts) {
+        ranked_idx[tid] = 0u;
+        ranked_score[tid] = -INFINITY;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint e = tid; e < NE; e += tsize) {
+        const float s = logits[e];
+        if (!(s > -INFINITY)) continue;
+        uint rank = 0u;
+        for (uint j = 0; j < NE; ++j) {
+            const float other = logits[j];
+            rank += (other > s || (other == s && j < e)) ? 1u : 0u;
+        }
+        if (rank < K) {
+            ranked_idx[rank] = e;
+            ranked_score[rank] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0) return;
+
+    uint top_idx[kMaxStreamedExperts];
+    float top_score[kMaxStreamedExperts];
+    for (uint i = 0; i < K; ++i) {
+        top_idx[i] = ranked_idx[i];
+        top_score[i] = ranked_score[i];
+    }
+
+    const float max_s = top_score[0];
+    float sum_exp = 0.0f;
+    float exps[kMaxStreamedExperts];
+    for (uint i = 0; i < K; ++i) {
+        const float ex = fast::exp(top_score[i] - max_s);
+        exps[i] = ex;
+        sum_exp += ex;
+    }
+    for (uint i = 0; i < K; ++i) {
+        const uint expert_idx = top_idx[i];
+        const float weight = exps[i] / sum_exp;
+        out_indices[i] = expert_idx;
+        out_weights[i] = half(weight * float(per_expert_scale[expert_idx]));
+    }
+}
+
 // MiniMax M2.7 chooses experts by sigmoid(logit) plus a learned correction,
 // but combines the selected experts with the uncorrected sigmoid probabilities
 // renormalized over top-k.
@@ -983,4 +1070,464 @@ kernel void moe_phase2_down_reduce_k8(
         for (uint e = 0; e < experts; ++e) { acc += partial[e]; }
         y[d] = half(acc);
     }
+}
+
+// ============================================================================
+// Speculative verification: routed experts for a block of token rows with the
+// decode step's arithmetic.
+//
+// The prefill tile kernels compute each (token, expert) pair with a per-thread
+// row walk and round every expert's down projection to FP16 before the
+// weighted sum, so a verified row drifted from decoding the same token. The
+// kernels below read each bound expert once for all of the block's pairs that
+// route to it and give every pair exactly what
+// `moe_phase1_gate_up_act_u16load` and `moe_phase2_down_reduce_k8` give one
+// decode token: the same per-lane order as their SIMD row helpers, FP32
+// weighted partials, and the sum in router rank order.
+// ============================================================================
+
+struct MoEVerifyPair {
+    uint token;
+    uint expert;
+    uint rank;
+    uint reserved;
+};
+
+struct MoEVerifyTileBlobs {
+    device const uint8_t* blob[kMaxStreamedExperts];
+};
+
+// Phase 2's sum: the residual row (stride 0 for a shared zero row), then each
+// expert's partial in router rank order, rounded once.
+kernel void moe_verify_reduce(
+    device const float* partials [[buffer(0)]],
+    device const half* residual [[buffer(1)]],
+    device half* y [[buffer(2)]],
+    constant uint& D [[buffer(3)]],
+    constant uint& top_k [[buffer(4)]],
+    constant uint& rows [[buffer(5)]],
+    constant uint& residual_stride [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint d = gid.x;
+    const uint t = gid.y;
+    if (d >= D || t >= rows) return;
+    float acc = float(residual[t * residual_stride + d]);
+    for (uint e = 0; e < top_k; ++e) { acc += partials[(t * top_k + e) * D + d]; }
+    y[t * D + d] = half(acc);
+}
+
+// One SIMD group per (expert, row). A SIMD group per (pair, row) read an
+// expert that two block rows route to twice, so the block cost a decode step
+// per row. These walk an expert's row once and carry one accumulator per pair
+// that routes to it, each in exactly the order the decode helpers use
+// (`moe_int4_gate_up_rows_simd_dev_vec_u16load` and
+// `moe_int4_gemv_row_simd_dev_vec`), so every pair's value is the decode
+// value. The pairs of tile slot `s` are `pair_start[s] ..< + pair_count[s]`
+// of the sorted pairs. FC_MOE_VERIFY_PAIRS bounds the pairs per expert, so
+// the accumulators stay in registers.
+constant uint FC_MOE_VERIFY_PAIRS [[function_constant(35)]];
+constant constexpr uint kMoEVerifyMaxPairs = 8;
+
+static inline uint moe_verify_max_pairs() {
+    return is_function_constant_defined(FC_MOE_VERIFY_PAIRS)
+        ? min(FC_MOE_VERIFY_PAIRS, kMoEVerifyMaxPairs) : kMoEVerifyMaxPairs;
+}
+
+struct MoEVerifyExpertParams {
+    uint hidden_stride;
+    uint live_expert_count;
+    uint top_k;
+    uint reserved;
+    uint pair_start[kMaxStreamedExperts];
+    uint pair_count[kMaxStreamedExperts];
+};
+
+kernel void moe_verify_phase1_experts(
+    device const MoEVerifyTileBlobs& routed [[buffer(0)]],
+    constant ExpertOffsets& routed_offsets [[buffer(1)]],
+    device const half* hidden [[buffer(2)]],
+    device half* acts [[buffer(3)]],
+    constant uint& D [[buffer(4)]],
+    constant uint& F [[buffer(5)]],
+    device const MoEVerifyPair* pairs [[buffer(6)]],
+    constant MoEVerifyExpertParams& p [[buffer(7)]],
+    constant ExpertBitWidths& widths [[buffer(9)]],
+    uint tg_idx [[threadgroup_position_in_grid]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint DD = moe_fc_d(D);
+    const uint FF = moe_fc_f(F);
+    const uint rowg = tg_idx * 8u + sg_idx;
+    if (rowg >= p.live_expert_count * FF) return;
+    const uint slot = rowg / FF;
+    const uint f = rowg % FF;
+    const uint first = p.pair_start[slot];
+    const uint count = min(p.pair_count[slot], moe_verify_max_pairs());
+    if (count == 0u) return;
+
+    device const uint8_t* base = routed.blob[slot];
+    const ExpertOffsets re = routed_offsets;
+    device const uint8_t* gW = base + re.gate_W_off;
+    device const uint8_t* uW = base + re.up_W_off;
+    device const bfloat* gS = (device const bfloat*)(base + re.gate_s_off);
+    device const bfloat* uS = (device const bfloat*)(base + re.up_s_off);
+    device const bfloat* gB = (device const bfloat*)(base + re.gate_b_off);
+    device const bfloat* uB = (device const bfloat*)(base + re.up_b_off);
+
+    if (widths.gate != 4u || widths.up != 4u) {
+        for (uint i = 0; i < count; ++i) {
+            device const half* x = hidden + pairs[first + i].token * p.hidden_stride;
+            const float2 gu = moe_gate_up_rows(gW, gS, gB, uW, uS, uB, x, f, DD, lane, widths);
+            if (lane == 0) acts[(first + i) * FF + f] = half(moe_hidden_activation(gu.x) * gu.y);
+        }
+        return;
+    }
+
+    const uint P = moe_verify_max_pairs();
+    device const half* xs[kMoEVerifyMaxPairs];
+    float g_acc[kMoEVerifyMaxPairs];
+    float u_acc[kMoEVerifyMaxPairs];
+    for (uint i = 0; i < P; ++i) {
+        xs[i] = hidden + pairs[first + min(i, count - 1u)].token * p.hidden_stride;
+        g_acc[i] = 0.0f;
+        u_acc[i] = 0.0f;
+    }
+
+    const uint G = quant_group_size();
+    const uint N = DD;
+    const uint n_groups = N / G;
+    const uint row_bytes = N / 2;
+    device const uint8_t* gW_row = gW + uint(f) * row_bytes;
+    device const uint8_t* uW_row = uW + uint(f) * row_bytes;
+    device const bfloat* gS_row = gS + uint(f) * n_groups;
+    device const bfloat* gB_row = gB + uint(f) * n_groups;
+    device const bfloat* uS_row = uS + uint(f) * n_groups;
+    device const bfloat* uB_row = uB + uint(f) * n_groups;
+    const uint groups_per_block = 256u / G;
+    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint full_blocks = n_groups / groups_per_block;
+    for (uint blk = 0; blk < full_blocks; ++blk) {
+        const uint byte_base = blk * 128u + lane * 4u;
+        device const ushort* gp = (device const ushort*)(gW_row + byte_base);
+        device const ushort* up = (device const ushort*)(uW_row + byte_base);
+        const uint gw4 = uint(gp[0]) | (uint(gp[1]) << 16);
+        const uint uw4 = uint(up[0]) | (uint(up[1]) << 16);
+        const uint g = blk * groups_per_block + (lane >> lane_shift);
+        const float gs = float(gS_row[g]);
+        const float gb = float(gB_row[g]);
+        const float us = float(uS_row[g]);
+        const float ub = float(uB_row[g]);
+        const uint elem = byte_base * 2u;
+        const uint gb0 = gw4 & 0xFFu;
+        const uint gb1 = (gw4 >> 8) & 0xFFu;
+        const uint gb2 = (gw4 >> 16) & 0xFFu;
+        const uint gb3 = (gw4 >> 24) & 0xFFu;
+        const uint ub0 = uw4 & 0xFFu;
+        const uint ub1 = (uw4 >> 8) & 0xFFu;
+        const uint ub2 = (uw4 >> 16) & 0xFFu;
+        const uint ub3 = (uw4 >> 24) & 0xFFu;
+        for (uint i = 0; i < P; ++i) {
+            if (i >= count) continue;
+            device const half* x = xs[i];
+            const half4 xa = *((device const half4*)(x + elem));
+            const half4 xb = *((device const half4*)(x + elem + 4u));
+            const float e0 = float(xa.x), e1 = float(xa.y);
+            const float e2 = float(xa.z), e3 = float(xa.w);
+            const float e4 = float(xb.x), e5 = float(xb.y);
+            const float e6 = float(xb.z), e7 = float(xb.w);
+            const float sum = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7;
+
+            float g_dot = 0.0f;
+            g_dot = fma(float(gb0 & 0x0Fu), e0, g_dot); g_dot = fma(float(gb0 >> 4), e1, g_dot);
+            g_dot = fma(float(gb1 & 0x0Fu), e2, g_dot); g_dot = fma(float(gb1 >> 4), e3, g_dot);
+            g_dot = fma(float(gb2 & 0x0Fu), e4, g_dot); g_dot = fma(float(gb2 >> 4), e5, g_dot);
+            g_dot = fma(float(gb3 & 0x0Fu), e6, g_dot); g_dot = fma(float(gb3 >> 4), e7, g_dot);
+
+            float u_dot = 0.0f;
+            u_dot = fma(float(ub0 & 0x0Fu), e0, u_dot); u_dot = fma(float(ub0 >> 4), e1, u_dot);
+            u_dot = fma(float(ub1 & 0x0Fu), e2, u_dot); u_dot = fma(float(ub1 >> 4), e3, u_dot);
+            u_dot = fma(float(ub2 & 0x0Fu), e4, u_dot); u_dot = fma(float(ub2 >> 4), e5, u_dot);
+            u_dot = fma(float(ub3 & 0x0Fu), e6, u_dot); u_dot = fma(float(ub3 >> 4), e7, u_dot);
+
+            g_acc[i] = fma(gs, g_dot, g_acc[i]);
+            g_acc[i] = fma(gb, sum, g_acc[i]);
+            u_acc[i] = fma(us, u_dot, u_acc[i]);
+            u_acc[i] = fma(ub, sum, u_acc[i]);
+        }
+    }
+    for (uint g = full_blocks * groups_per_block; g < n_groups; ++g) {
+        const float gs = float(gS_row[g]);
+        const float gb = float(gB_row[g]);
+        const float us = float(uS_row[g]);
+        const float ub = float(uB_row[g]);
+        if (lane >= G / 2u) continue;
+        const uint8_t gbv = gW_row[g * (G / 2u) + lane];
+        const uint8_t ubv = uW_row[g * (G / 2u) + lane];
+        for (uint i = 0; i < P; ++i) {
+            if (i >= count) continue;
+            device const half* x = xs[i];
+            const float x0 = float(x[g * G + lane * 2u]);
+            const float x1 = float(x[g * G + lane * 2u + 1u]);
+            const float sum = x0 + x1;
+            float g_dot = fma(float(uint(gbv & 0x0Fu)), x0, 0.0f);
+            g_dot = fma(float(uint(gbv >> 4)), x1, g_dot);
+            float u_dot = fma(float(uint(ubv & 0x0Fu)), x0, 0.0f);
+            u_dot = fma(float(uint(ubv >> 4)), x1, u_dot);
+            g_acc[i] = fma(gs, g_dot, g_acc[i]);
+            g_acc[i] = fma(gb, sum, g_acc[i]);
+            u_acc[i] = fma(us, u_dot, u_acc[i]);
+            u_acc[i] = fma(ub, sum, u_acc[i]);
+        }
+    }
+    for (uint i = 0; i < P; ++i) {
+        if (i >= count) continue;
+        const float gsum = simd_sum(g_acc[i]);
+        const float usum = simd_sum(u_acc[i]);
+        if (lane == 0) acts[(first + i) * FF + f] = half(moe_hidden_activation(gsum) * usum);
+    }
+}
+
+kernel void moe_verify_down_experts(
+    device const MoEVerifyTileBlobs& routed [[buffer(0)]],
+    constant ExpertOffsets& routed_offsets [[buffer(1)]],
+    device const half* acts [[buffer(2)]],
+    device const half* routing_w [[buffer(3)]],
+    device float* partials [[buffer(4)]],
+    constant uint& D [[buffer(5)]],
+    constant uint& F [[buffer(6)]],
+    device const MoEVerifyPair* pairs [[buffer(7)]],
+    constant MoEVerifyExpertParams& p [[buffer(8)]],
+    constant ExpertBitWidths& widths [[buffer(9)]],
+    uint tg_idx [[threadgroup_position_in_grid]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint DD = moe_fc_d(D);
+    const uint FF = moe_fc_f(F);
+    const uint rowg = tg_idx * 8u + sg_idx;
+    if (rowg >= p.live_expert_count * DD) return;
+    const uint slot = rowg / DD;
+    const uint d = rowg % DD;
+    const uint first = p.pair_start[slot];
+    const uint count = min(p.pair_count[slot], moe_verify_max_pairs());
+    if (count == 0u) return;
+
+    device const uint8_t* base = routed.blob[slot];
+    const ExpertOffsets re = routed_offsets;
+    device const uint8_t* dW = base + re.down_W_off;
+    device const bfloat* dS = (device const bfloat*)(base + re.down_s_off);
+    device const bfloat* dB = (device const bfloat*)(base + re.down_b_off);
+
+    if (widths.down != 4u) {
+        for (uint i = 0; i < count; ++i) {
+            const MoEVerifyPair pair = pairs[first + i];
+            const float value = moe_affine_row(dW, dS, dB, acts + (first + i) * FF, d, FF, lane, widths.down);
+            if (lane == 0) {
+                const uint route = pair.token * p.top_k + pair.rank;
+                partials[route * DD + d] = float(routing_w[route]) * value;
+            }
+        }
+        return;
+    }
+
+    const uint P = moe_verify_max_pairs();
+    float acc[kMoEVerifyMaxPairs];
+    for (uint i = 0; i < P; ++i) acc[i] = 0.0f;
+
+    const uint G = quant_group_size();
+    const uint N = FF;
+    const uint n_groups = N / G;
+    const uint row_bytes = N / 2;
+    device const uint8_t* W_row = dW + uint(d) * row_bytes;
+    device const bfloat* s_row = dS + uint(d) * n_groups;
+    device const bfloat* b_row = dB + uint(d) * n_groups;
+    const uint groups_per_block = 256u / G;
+    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint full_blocks = n_groups / groups_per_block;
+    for (uint blk = 0; blk < full_blocks; ++blk) {
+        const uint byte_base = blk * 128u + lane * 4u;
+        const uint w4 = *((device const uint*)(W_row + byte_base));
+        const uint g = blk * groups_per_block + (lane >> lane_shift);
+        const float s = float(s_row[g]);
+        const float b = float(b_row[g]);
+        const uint elem = byte_base * 2u;
+        const uint b0 = w4 & 0xFFu;
+        const uint b1 = (w4 >> 8) & 0xFFu;
+        const uint b2 = (w4 >> 16) & 0xFFu;
+        const uint b3 = (w4 >> 24) & 0xFFu;
+        for (uint i = 0; i < P; ++i) {
+            if (i >= count) continue;
+            device const half* x = acts + (first + i) * FF;
+            const half4 xa = *((device const half4*)(x + elem));
+            const half4 xb = *((device const half4*)(x + elem + 4u));
+            const float e0 = float(xa.x), e1 = float(xa.y);
+            const float e2 = float(xa.z), e3 = float(xa.w);
+            const float e4 = float(xb.x), e5 = float(xb.y);
+            const float e6 = float(xb.z), e7 = float(xb.w);
+            float dot = 0.0f;
+            dot = fma(float(b0 & 0x0Fu), e0, dot); dot = fma(float(b0 >> 4), e1, dot);
+            dot = fma(float(b1 & 0x0Fu), e2, dot); dot = fma(float(b1 >> 4), e3, dot);
+            dot = fma(float(b2 & 0x0Fu), e4, dot); dot = fma(float(b2 >> 4), e5, dot);
+            dot = fma(float(b3 & 0x0Fu), e6, dot); dot = fma(float(b3 >> 4), e7, dot);
+            const float sum = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7;
+            acc[i] = fma(s, dot, acc[i]);
+            acc[i] = fma(b, sum, acc[i]);
+        }
+    }
+    for (uint g = full_blocks * groups_per_block; g < n_groups; ++g) {
+        const float s = float(s_row[g]);
+        const float b = float(b_row[g]);
+        if (lane >= G / 2u) continue;
+        const uint8_t byte = W_row[g * (G / 2u) + lane];
+        for (uint i = 0; i < P; ++i) {
+            if (i >= count) continue;
+            device const half* x = acts + (first + i) * FF;
+            const float x0 = float(x[g * G + lane * 2u]);
+            const float x1 = float(x[g * G + lane * 2u + 1u]);
+            float dot = fma(float(uint(byte & 0x0Fu)), x0, 0.0f);
+            dot = fma(float(uint(byte >> 4)), x1, dot);
+            acc[i] = fma(s, dot, acc[i]);
+            acc[i] = fma(b, x0 + x1, acc[i]);
+        }
+    }
+    for (uint i = 0; i < P; ++i) {
+        if (i >= count) continue;
+        const float value = simd_sum(acc[i]);
+        if (lane == 0) {
+            const MoEVerifyPair pair = pairs[first + i];
+            const uint route = pair.token * p.top_k + pair.rank;
+            partials[route * DD + d] = float(routing_w[route]) * value;
+        }
+    }
+}
+
+// The down projection's input is one short activation row per pair (F
+// halves), read in full for every output row. Here a SIMD group keeps a
+// pair's converted activations and block sums in registers and walks OUT
+// output rows with them, so each activation row is read once per OUT rows.
+// Every (row, pair) value is `moe_int4_gemv_row_simd_dev_vec`'s, in its order.
+// Needs F < 256 * kMoEVerifyDownMaxBlocks (the host checks).
+constant constexpr uint kMoEVerifyDownMaxBlocks = 4;
+constant constexpr uint kMoEVerifyDownMaxTail = 8;
+
+template <uint OUT>
+static inline void moe_verify_down_experts_rows(
+    device const MoEVerifyTileBlobs& routed,
+    constant ExpertOffsets& re,
+    device const half* acts,
+    device const half* routing_w,
+    device float* partials,
+    uint DD, uint FF,
+    device const MoEVerifyPair* pairs,
+    constant MoEVerifyExpertParams& p,
+    uint rowg, uint lane)
+{
+    const uint groups_of_rows = DD / OUT;
+    if (rowg >= p.live_expert_count * groups_of_rows) return;
+    const uint slot = rowg / groups_of_rows;
+    const uint d0 = (rowg % groups_of_rows) * OUT;
+    const uint first = p.pair_start[slot];
+    const uint count = min(p.pair_count[slot], moe_verify_max_pairs());
+    device const uint8_t* base = routed.blob[slot];
+    device const uint8_t* dW = base + re.down_W_off;
+    device const bfloat* dS = (device const bfloat*)(base + re.down_s_off);
+    device const bfloat* dB = (device const bfloat*)(base + re.down_b_off);
+
+    const uint P = moe_verify_max_pairs();
+    const uint G = quant_group_size();
+    const uint N = FF;
+    const uint n_groups = N / G;
+    const uint row_bytes = N / 2;
+    const uint groups_per_block = 256u / G;
+    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint full_blocks = min(n_groups / groups_per_block, kMoEVerifyDownMaxBlocks);
+    const uint tail_start = full_blocks * groups_per_block;
+    const uint tail = min(n_groups - tail_start, kMoEVerifyDownMaxTail);
+    for (uint i = 0; i < P; ++i) {
+        if (i >= count) continue;
+        device const half* x = acts + (first + i) * FF;
+        float e[kMoEVerifyDownMaxBlocks][8];
+        float block_sum[kMoEVerifyDownMaxBlocks];
+        for (uint blk = 0; blk < full_blocks; ++blk) {
+            const uint elem = (blk * 128u + lane * 4u) * 2u;
+            const half4 xa = *((device const half4*)(x + elem));
+            const half4 xb = *((device const half4*)(x + elem + 4u));
+            const float e0 = float(xa.x), e1 = float(xa.y);
+            const float e2 = float(xa.z), e3 = float(xa.w);
+            const float e4 = float(xb.x), e5 = float(xb.y);
+            const float e6 = float(xb.z), e7 = float(xb.w);
+            e[blk][0] = e0; e[blk][1] = e1; e[blk][2] = e2; e[blk][3] = e3;
+            e[blk][4] = e4; e[blk][5] = e5; e[blk][6] = e6; e[blk][7] = e7;
+            block_sum[blk] = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7;
+        }
+        float t0[kMoEVerifyDownMaxTail], t1[kMoEVerifyDownMaxTail];
+        for (uint k = 0; k < tail; ++k) {
+            const uint g = tail_start + k;
+            const bool live = lane < G / 2u;
+            t0[k] = live ? float(x[g * G + lane * 2u]) : 0.0f;
+            t1[k] = live ? float(x[g * G + lane * 2u + 1u]) : 0.0f;
+        }
+        const MoEVerifyPair pair = pairs[first + i];
+        const uint route = pair.token * p.top_k + pair.rank;
+        const float weight = float(routing_w[route]);
+        for (uint o = 0; o < OUT; ++o) {
+            const uint d = d0 + o;
+            device const uint8_t* W_row = dW + uint(d) * row_bytes;
+            device const bfloat* s_row = dS + uint(d) * n_groups;
+            device const bfloat* b_row = dB + uint(d) * n_groups;
+            float acc = 0.0f;
+            for (uint blk = 0; blk < full_blocks; ++blk) {
+                const uint byte_base = blk * 128u + lane * 4u;
+                const uint w4 = *((device const uint*)(W_row + byte_base));
+                const uint g = blk * groups_per_block + (lane >> lane_shift);
+                const float s = float(s_row[g]);
+                const float b = float(b_row[g]);
+                const uint b0 = w4 & 0xFFu;
+                const uint b1 = (w4 >> 8) & 0xFFu;
+                const uint b2 = (w4 >> 16) & 0xFFu;
+                const uint b3 = (w4 >> 24) & 0xFFu;
+                float dot = 0.0f;
+                dot = fma(float(b0 & 0x0Fu), e[blk][0], dot); dot = fma(float(b0 >> 4), e[blk][1], dot);
+                dot = fma(float(b1 & 0x0Fu), e[blk][2], dot); dot = fma(float(b1 >> 4), e[blk][3], dot);
+                dot = fma(float(b2 & 0x0Fu), e[blk][4], dot); dot = fma(float(b2 >> 4), e[blk][5], dot);
+                dot = fma(float(b3 & 0x0Fu), e[blk][6], dot); dot = fma(float(b3 >> 4), e[blk][7], dot);
+                acc = fma(s, dot, acc);
+                acc = fma(b, block_sum[blk], acc);
+            }
+            for (uint k = 0; k < tail; ++k) {
+                const uint g = tail_start + k;
+                const float s = float(s_row[g]);
+                const float b = float(b_row[g]);
+                if (lane >= G / 2u) continue;
+                const uint8_t byte = W_row[g * (G / 2u) + lane];
+                const float x0 = t0[k], x1 = t1[k];
+                float dot = fma(float(uint(byte & 0x0Fu)), x0, 0.0f);
+                dot = fma(float(uint(byte >> 4)), x1, dot);
+                acc = fma(s, dot, acc);
+                acc = fma(b, x0 + x1, acc);
+            }
+            const float value = simd_sum(acc);
+            if (lane == 0) partials[route * DD + d] = weight * value;
+        }
+    }
+}
+
+kernel void moe_verify_down_experts_r8(
+    device const MoEVerifyTileBlobs& routed [[buffer(0)]],
+    constant ExpertOffsets& routed_offsets [[buffer(1)]],
+    device const half* acts [[buffer(2)]],
+    device const half* routing_w [[buffer(3)]],
+    device float* partials [[buffer(4)]],
+    constant uint& D [[buffer(5)]],
+    constant uint& F [[buffer(6)]],
+    device const MoEVerifyPair* pairs [[buffer(7)]],
+    constant MoEVerifyExpertParams& p [[buffer(8)]],
+    uint tg_idx [[threadgroup_position_in_grid]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    moe_verify_down_experts_rows<8>(routed, routed_offsets, acts, routing_w, partials,
+        moe_fc_d(D), moe_fc_f(F), pairs, p, tg_idx * 8u + sg_idx, lane);
 }

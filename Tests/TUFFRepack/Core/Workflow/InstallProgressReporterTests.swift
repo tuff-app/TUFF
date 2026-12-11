@@ -29,15 +29,6 @@ import Testing
         #expect(line == "[install] 572.2 MiB of 1.1 GiB (50%)")
     }
 
-    /// A resumed install has bytes it did not fetch, and saying so is the
-    /// difference between "stalled" and "already had half of it".
-    @Test func aResumedCopySaysWhatWasAlreadyOnDisk() {
-        let line = InstallProgressReporter.line(for: .copyingPayload(
-            reusedBytes: 400_000_000, downloadedThisRunBytes: 200_000_000,
-            totalBytes: 1_200_000_000))
-        #expect(line?.contains("already on disk") == true)
-    }
-
     /// Rate limited within a phase, never across one: a 14.6 GB copy must not
     /// scroll, and a phase change must not be swallowed by the throttle.
     @Test func linesAreThrottledPerPhaseNotGlobally() {
@@ -57,10 +48,5 @@ import Testing
         reporter.report(.copyingPayload(reusedBytes: 0, downloadedThisRunBytes: 3,
                                         totalBytes: 100), now: 3.0)
         #expect(sink.lines.count == 3)
-    }
-
-    @Test func byteFormattingStaysReadable() {
-        #expect(InstallProgressReporter.bytes(512) == "512 B")
-        #expect(InstallProgressReporter.bytes(1_144_373_248) == "1.1 GiB")
     }
 }

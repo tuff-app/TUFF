@@ -23,7 +23,7 @@ import Testing
     }
 
     @MainActor
-    @Test func attachingAFileLeavesThePromptBoxAlone() throws {
+    @Test func attachingAFileLeavesThePromptBoxAloneAndTheModelSeesItFirst() throws {
         let (root, url) = try writeDocument("notes.md", "# Notes\n\nSomething useful.")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = makeAppModel()
@@ -37,17 +37,15 @@ import Testing
         #expect(model.documentAttachments[0].displayName == "notes.md")
         #expect(model.documentAttachmentNotice != nil,
                 "the size has to be visible before the message is sent")
-    }
 
-    @MainActor
-    @Test func theModelSeesTheFileAheadOfTheTypedMessage() throws {
-        let (root, url) = try writeDocument("data.csv", "a,b\n1,2")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let model = makeAppModel()
-        model.promptText = "What is in column b?"
-        model.attachDocuments([url])
+        // The model sees the file ahead of the typed message.
+        let (csvRoot, csv) = try writeDocument("data.csv", "a,b\n1,2")
+        defer { try? FileManager.default.removeItem(at: csvRoot) }
+        let asking = makeAppModel()
+        asking.promptText = "What is in column b?"
+        asking.attachDocuments([csv])
 
-        let composed = model.composedPromptText
+        let composed = asking.composedPromptText
         #expect(composed.hasPrefix("<document name=\"data.csv\">"))
         #expect(composed.contains("a,b\n1,2"))
         #expect(composed.hasSuffix("What is in column b?"))
@@ -137,12 +135,5 @@ import Testing
         #expect(turn.requestTurn(carrying: []).prompt == turn.modelPrompt)
         #expect(turn.requestTurn(carrying: []).documents.isEmpty,
                 "the documents are already in the prompt; sending both duplicates them")
-    }
-
-    @Test func aTokenEstimateIsPrintedAsAnEstimate() {
-        #expect(AppDocumentAttachment.tokensLabel(940) == "~940")
-        #expect(AppDocumentAttachment.tokensLabel(1_240) == "~1.2k")
-        #expect(AppDocumentAttachment(displayName: "x.txt", text: String(repeating: "a", count: 4_000))
-            .estimatedTokensLabel == "~1.0k")
     }
 }

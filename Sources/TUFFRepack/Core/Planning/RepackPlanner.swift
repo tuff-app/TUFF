@@ -145,10 +145,6 @@ struct NgramShardPlan: Sendable {
     let sourceWeight: SourceTensor
     let sourceScales: SourceTensor
     let sourceBiases: SourceTensor
-
-    var weightSize: UInt64 { sourceWeight.sizeBytes }
-    var scaleSize: UInt64 { sourceScales.sizeBytes }
-    var biasSize: UInt64 { sourceBiases.sizeBytes }
 }
 
 /// The n-gram per-layer-embedding table, held in one file outside the resident
@@ -981,10 +977,6 @@ enum RepackPlanner {
 
     /// The n-gram table's own file, beside `model_weights.bin`.
     static let ngramTableFileName = "ngram_ple.bin"
-    /// The checkpoint quantizes the table at group size 32 rather than the
-    /// 64 the rest of the affine weights use; the conversion notes call that
-    /// out as what lets the PLE dimensions be quantized at all.
-    static let ngramGroupSize = 32
 
     private static func canonicalResidentName(
         _ sourceName: String,

@@ -8,8 +8,6 @@ public struct AppWorkspaceEdit: Identifiable, Sendable {
     let original: String?
     let proposed: String
 
-    public var isNewFile: Bool { original == nil }
-
     public struct Line: Sendable {
         public enum Kind: Sendable, Equatable { case unchanged, added, removed, omitted }
         public let kind: Kind

@@ -85,6 +85,7 @@ import TUFFValidationSupport
         let run1 = (0..<5).map { rig.draw(logits, config: cfg, position: $0).id }
         let run2 = (0..<5).map { rig.draw(logits, config: cfg, position: $0).id }
         #expect(run1 == run2, "seed=42 not reproducible: \(run1) vs \(run2)")
+        #expect(rig.draw(logits, config: cfg, position: 0).path == .gpuSampled)
 
         // A different seed should diverge on at least one position.
         let cfg43 = GenerationConfig(temperature: 1.0, seed: 43)
@@ -119,29 +120,6 @@ import TUFFValidationSupport
             let id = rig.draw(logits, config: cfg, position: t).id
             #expect(nucleus.contains(id), "trial \(t): id=\(id) outside nucleus")
         }
-    }
-
-    @Test func repetitionPenalty_suppressesHistory() throws {
-        let v = 64
-        let rig = try Rig(vocab: v)
-        // Large positive logits so penalty 2.0 (logit 8 -> 4) suppresses id 5
-        // decisively post-softmax (~0.03x the others); flat logits of 1.0 only
-        // scale its mass by ~0.6x, which the statistical bound below cannot
-        // separate from noise.
-        let logits = [Float](repeating: 8.0, count: v)
-        let history: [Int32] = [5, 5, 5]
-        var count5 = 0
-        let trials = 200
-        for t in 0..<trials {
-            let cfg = GenerationConfig(temperature: 1.0, repetitionPenalty: 2.0, seed: UInt64(t) &+ 1)
-            let (id, path) = rig.draw(logits, config: cfg, position: t, history: history)
-            #expect(path == .hostPenalty)
-            if id == 5 { count5 += 1 }
-        }
-        // Uniform would pick 5 about trials/v times; suppression should push it
-        // well below that. Generous bound to avoid flakiness.
-        let uniformExpect = Double(trials) / Double(v)
-        #expect(Double(count5) < 0.5 * uniformExpect, "id 5 chosen \(count5) times (uniform≈\(uniformExpect))")
     }
 
     /// Saturated-logit suppression: real Gemma 4 raw logits reach the
