@@ -629,12 +629,44 @@ enum ToolLoopFixtures {
         #expect(text.contains("1. [Tides](https://sea.example/t) (DuckDuckGo)"))
         #expect(text.contains("2. log.md: /tmp/log.md, lines 1-4"))
         #expect(text.contains("Gemma 4 26B, 2026-"))
-        #expect(!text.contains("\u{2014}"))
+        #expect(text.hasPrefix("# When are the tides?\n"))
     }
 
     @Test func fileNamesComeFromTheQuestion() {
         #expect(AppAnswerExport.suggestedFileName(prompt: "When are the tides? /etc/x") == "When are the tides etcx.md")
         #expect(AppAnswerExport.suggestedFileName(prompt: "???") == "TUFF answer.md")
+        #expect(AppAnswerExport.suggestedFileName(prompt: "First\r\nSecond") == "First Second.md")
+        let longName = AppAnswerExport.suggestedFileName(prompt: String(repeating: "海", count: 200))
+        #expect(longName == String(repeating: "海", count: 84) + ".md")
+    }
+
+    @Test func copiedCitationsKeepLabelsAndLinksSeparate() {
+        let answer = "See **this** [1]."
+        #expect(AppAnswerExport.withSources(answer, sources: []) == answer)
+        let text = AppAnswerExport.withSources(answer, sources: [
+            AppSource(id: 1, kind: .web, title: "Sea [2026]", url: "https://sea.example/t)ide",
+                      excerpt: "", origin: "Search"),
+            AppSource(id: 2, kind: .web, title: "Offline", url: "file:///tmp/test",
+                      excerpt: "", origin: "History"),
+            AppSource(id: 3, kind: .file, title: "a*b", filePath: "/private/a*b", location: "page 2",
+                      excerpt: "", origin: "Local files"),
+        ])
+        #expect(text == """
+            See **this** [1].
+
+            **Sources**
+
+            1. [Sea \\[2026\\]](https://sea.example/t%29ide) (Search)
+            2. Offline (History)
+            3. a\\*b: page 2
+            """)
+    }
+
+    @Test func headingSkipsBlankLinesAndStopsAtWindowsLineBreaks() {
+        let prompt = "  \r\n  First line  \r\nSecond line"
+        let text = AppAnswerExport.markdown(prompt: prompt, response: "OK", modelName: "Test", sources: [])
+        #expect(text.hasPrefix("# First line\n"))
+        #expect(text.contains(prompt))
     }
 }
 

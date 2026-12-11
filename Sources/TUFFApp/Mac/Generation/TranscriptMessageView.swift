@@ -179,6 +179,13 @@ struct TranscriptMessageView: View {
                     ? "Copied" : "Copy this answer as Markdown",
                 tint: copied == .markdown ? TUFFMacTheme.accentTextColor : nil,
                 action: { copyResponse(.markdown) })
+                .contextMenu {
+                    if !sources.isEmpty {
+                        Button("Copy Markdown with Sources") {
+                            copyResponse(.markdown, includeSources: true)
+                        }
+                    }
+                }
             MessageActionButton(
                 symbol: "square.and.arrow.down",
                 help: "Save this answer and its sources as a Markdown file",
@@ -293,13 +300,18 @@ struct TranscriptMessageView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let text = AppAnswerExport.markdown(prompt: prompt, response: response,
                                             modelName: modelName, sources: sources)
-        try? text.write(to: url, atomically: true, encoding: .utf8)
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            NSApp.presentError(error)
+        }
     }
 
-    private func copyResponse(_ format: AnswerCopyFormat) {
+    private func copyResponse(_ format: AnswerCopyFormat, includeSources: Bool = false) {
+        let text = includeSources ? AppAnswerExport.withSources(response, sources: sources) : response
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(
-            format.pasteboardText(for: response, renderer: renderer),
+            format.pasteboardText(for: text, renderer: renderer),
             forType: .string)
         copied = format
     }
