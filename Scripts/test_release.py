@@ -87,7 +87,12 @@ class PureHelperTests(unittest.TestCase):
             release.rewrite_site(SITE, "1.2.1")
         with self.assertRaises(release.ReleaseError):
             release.rewrite_site("<p>no links</p>", "1.2.3")
-        self.assertEqual(release.site_version(SITE.replace("1.2.2", "1.2.20")), "1.2.20")
+        with self.assertRaises(release.ReleaseError):
+            release.rewrite_site(SITE.replace("1.2.2", "1.2.20"), "1.2.3")
+
+    def test_each_site_link_moves_on_its_own(self):
+        half = SITE.replace("download/v1.2.2/TUFF-v1.2.2", "download/v1.2.3/TUFF-v1.2.3")
+        self.assertIn("releases/tag/v1.2.3", release.rewrite_site(half, "1.2.3"))
 
     def test_catalog_assets_only_counts_this_release(self):
         catalog = json.dumps({"engines": [
@@ -400,6 +405,36 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(result, 0, output)
         self.assertIn('version "1.2.3"', self.remote_file(self.tap, "Casks/tuff.rb"))
         self.assertEqual(self.git(self.tap, "rev-list", "--count", "origin/main"), "2")
+
+    def test_half_updated_site_is_finished(self):
+        (self.site / "index.html").write_text(
+            SITE.replace("download/v1.2.2/TUFF-v1.2.2", "download/v1.2.3/TUFF-v1.2.3"))
+        self.commit(self.site, "download link only", push=True)
+        result, output = self.run_release(publish=False)
+        self.assertIn("[todo] Update the website links", output)
+        result, output = self.run_release(publish=True)
+        self.assertEqual(result, 0, output)
+        published = self.remote_file(self.site, "index.html")
+        self.assertIn("releases/tag/v1.2.3", published)
+        self.assertNotIn("1.2.2", published)
+
+    def test_unpushed_commits_touching_other_files_are_refused(self):
+        (self.tap / "README.md").write_text("changed")
+        self.commit(self.tap, "TUFF 1.2.3")
+        (self.tap / "README.md").unlink()
+        self.commit(self.tap, "TUFF 1.2.3")
+        result, output = self.run_release(publish=True)
+        self.assertEqual(result, 1)
+        self.assertIn("Homebrew tap clone has commits", output)
+
+    def test_symbols_zip_without_its_folder_is_uploaded(self):
+        symbols = self.dist / "TUFF-v1.2.3-symbols"
+        subprocess.run(["ditto", "-c", "-k", "--keepParent", symbols,
+                        self.dist / "TUFF-v1.2.3-symbols.zip"], check=True)
+        shutil.rmtree(symbols)
+        result, output = self.run_release(publish=True)
+        self.assertEqual(result, 0, output)
+        self.assertIn("TUFF-v1.2.3-symbols.zip", self.published())
 
     def test_engine_assets_are_uploaded(self):
         engines = self.base / "engines"

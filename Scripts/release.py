@@ -66,31 +66,27 @@ def notes_problems(text: str) -> list[str]:
     return problems
 
 
-def site_version(html: str) -> str | None:
-    match = re.search(r"releases/download/v([0-9.]+)/TUFF-v\1-macos-arm64\.zip", html)
-    return match.group(1) if match else None
+SITE_LINKS = [
+    # (pattern with the version as group 1, replacement template, required)
+    (r"github\.com/tuff-app/TUFF/releases/download/v([0-9.]+)/TUFF-v\1-macos-arm64\.zip",
+     "github.com/tuff-app/TUFF/releases/download/v{v}/TUFF-v{v}-macos-arm64.zip", True),
+    (r"github\.com/tuff-app/TUFF/releases/tag/v([0-9.]+)\b",
+     "github.com/tuff-app/TUFF/releases/tag/v{v}", True),
+    (r"Version ([0-9.]+) release notes", "Version {v} release notes", False),
+]
 
 
 def rewrite_site(html: str, version: str) -> str:
-    """Point the download button and release notes link at `version`."""
-    old = site_version(html)
-    if old is None:
-        raise ReleaseError("index.html has no TUFF download link")
-    if old == version:
-        return html
-    if version_tuple(old) > version_tuple(version):
-        raise ReleaseError(f"index.html already links {old}, newer than {version}")
-    escaped = re.escape(old)
-    replacements = [
-        (rf"releases/download/v{escaped}/TUFF-v{escaped}-macos-arm64\.zip",
-         f"releases/download/v{version}/TUFF-v{version}-macos-arm64.zip", True),
-        (rf"releases/tag/v{escaped}\b", f"releases/tag/v{version}", True),
-        (rf"Version {escaped} release notes", f"Version {version} release notes", False),
-    ]
-    for pattern, replacement, required in replacements:
-        html, count = re.subn(pattern, replacement, html)
-        if required and count == 0:
+    """Point the download button and the release notes link at `version`.
+    Each link is checked and moved on its own."""
+    for pattern, template, required in SITE_LINKS:
+        found = re.findall(pattern, html)
+        if required and not found:
             raise ReleaseError(f"index.html has no link matching {pattern}")
+        for old in found:
+            if SEMVER.fullmatch(old) and version_tuple(old) > version_tuple(version):
+                raise ReleaseError(f"index.html already links {old}, newer than {version}")
+        html = re.sub(pattern, template.format(v=version), html)
     return html
 
 
@@ -321,9 +317,15 @@ class Release:
             return True
         if not contains(clone, "origin/main", "HEAD"):
             return False
-        subjects = set(git(clone, "log", "--format=%s", "origin/main..HEAD").splitlines())
-        files = set(git(clone, "diff", "--name-only", "origin/main", "HEAD").splitlines())
-        return subjects == {f"TUFF {self.version}"} and files <= {path}
+        if git(clone, "rev-list", "--merges", "origin/main..HEAD"):
+            return False
+        for commit in git(clone, "rev-list", "origin/main..HEAD").splitlines():
+            subject = git(clone, "log", "-1", "--format=%s", commit)
+            files = set(git(clone, "diff-tree", "--no-commit-id", "--name-only", "-r",
+                            commit).splitlines())
+            if subject != f"TUFF {self.version}" or not files <= {path}:
+                return False
+        return True
 
     # State.
 
@@ -384,7 +386,11 @@ class Release:
 
     def steps(self) -> list[Step]:
         on_main = contains(self.root, self.head, "origin/main")
-        site = site_version(self.published_file(self.site, "index.html")) == self.version
+        published_site = self.published_file(self.site, "index.html")
+        try:
+            site = rewrite_site(published_site, self.version) == published_site
+        except ReleaseError:
+            site = False
         installed = self.installed_version() == self.version and not self.quarantined()
         return [
             Step("Sign the update feed (appcast.xml)", self.is_published(self.appcast),
@@ -412,6 +418,8 @@ class Release:
 
     def zip_symbols(self):
         if not self.symbols.is_dir():
+            if self.symbols_zip.exists():
+                return  # only the zip was kept; upload it as it is
             raise ReleaseError(f"missing {self.symbols}")
         self.symbols_zip.unlink(missing_ok=True)
         run(["ditto", "-c", "-k", "--keepParent", self.symbols, self.symbols_zip])
