@@ -5,23 +5,34 @@ import Testing
 @MainActor
 @Suite struct MemoryFootprintExplanationTests {
     private static let chargedBytes: UInt64 = 168_296_448
+    private static let fileBytes: UInt64 = 9_400_000_000
 
-    @Test func theExplanationIsTheChargedLineAndTheExclusion() {
-        let text = MemoryFootprintExplanation.text(chargedBytes: Self.chargedBytes)
+    @Test func theExplanationGivesTheTotalThenBothParts() {
+        let text = MemoryFootprintExplanation.text(chargedBytes: Self.chargedBytes,
+                                                   modelFileBytes: Self.fileBytes)
         #expect(text == """
-            \(MetricFormat.memory(Self.chargedBytes)) charged to the app \u{2014} the KV cache, \
-            working buffers, expert slots and staged weights.
+            \(MetricFormat.memory(Self.chargedBytes + Self.fileBytes)) in RAM for the model.
 
-            File-backed resident weights and the image tower may be excluded from \
-            this footprint. It is not total RAM use. Auto's calculated allocation \
-            includes mapped weights and staging. File cache usage is shown in \
-            Activity Monitor > Memory > Cached Files.
+            \(MetricFormat.memory(Self.fileBytes)) is the model's weights and experts \
+            in the file cache. Activity Monitor lists these under Cached Files, \
+            and macOS can free them when another app needs the memory.
+
+            \(MetricFormat.memory(Self.chargedBytes)) is charged to TUFF itself: \
+            the KV cache, working buffers and expert slots.
             """)
     }
 
-    @Test func anUnsampledFootprintStillExplainsTheExclusion() {
-        let text = MemoryFootprintExplanation.text(chargedBytes: nil)
-        #expect(text.hasPrefix("\u{2014} charged to the app"))
-        #expect(text.contains(MemoryFootprintExplanation.exclusionNote))
+    @Test func anUnmeasuredModelSaysSoInsteadOfATotal() {
+        let text = MemoryFootprintExplanation.text(chargedBytes: Self.chargedBytes,
+                                                   modelFileBytes: nil)
+        #expect(text.hasPrefix("\(MetricFormat.memory(Self.chargedBytes)) is charged to TUFF"))
+        #expect(text.contains("still being measured"))
+        #expect(!text.contains("in RAM for the model"))
+    }
+
+    @Test func beforeTheFirstReplyTheWeightsAreTheTotal() {
+        let text = MemoryFootprintExplanation.text(chargedBytes: nil, modelFileBytes: Self.fileBytes)
+        #expect(text.hasPrefix("\(MetricFormat.memory(Self.fileBytes)) in RAM for the model."))
+        #expect(text.hasSuffix("is added once the model has answered."))
     }
 }

@@ -680,6 +680,7 @@ public final class AppSharedInferenceStore {
     public var livePrefillTotal = 0
     public var liveMemoryBytes: UInt64?
     public var liveResidentBytes: UInt64?
+    public var liveModelFileBytes: UInt64?
     public var visionTowerMappedBytes: UInt64?
     public var isCancellationPending = false
 

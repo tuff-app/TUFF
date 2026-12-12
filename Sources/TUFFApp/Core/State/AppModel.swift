@@ -423,6 +423,13 @@ public final class AppModel {
         get { inferenceStore.liveResidentBytes }
         set { inferenceStore.liveResidentBytes = newValue }
     }
+    /// Bytes of the loaded model's files (weights, experts, image tower, head)
+    /// in the file cache. Measured with `mincore` every few seconds; see
+    /// `AppModelFileResidency`.
+    public private(set) var liveModelFileBytes: UInt64? {
+        get { inferenceStore.liveModelFileBytes }
+        set { inferenceStore.liveModelFileBytes = newValue }
+    }
     /// Tower weights the inference process is holding mapped, reported
     /// separately because no per-process counter attributes them.
     public private(set) var visionTowerMappedBytes: UInt64? {
@@ -518,6 +525,10 @@ public final class AppModel {
     private var visionInstallTargetDirectory: URL?
     private var pendingExplicitLoadRuntimeKey: AppLoadedRuntimeKey?
     private let memorySampler: AppMemorySampler
+    @ObservationIgnored private let modelFileResidency = AppModelFileResidencyMonitor()
+    /// The folders `liveModelFileBytes` belongs to. Tracked, so a model
+    /// switch hides the old figure at once (see `currentModelMemoryBytes`).
+    private var liveModelFileDirectories: [URL] = []
     private let settingsPersistenceEnabled: Bool
     /// The debounced settings write. See `persistSettingsSoon`.
     @ObservationIgnored private var pendingSettingsSave: Task<Void, Never>?
@@ -1635,6 +1646,34 @@ public final class AppModel {
             loadBlockedReason: loadBlockedReason))
     }
 
+    /// Everything the model has in RAM: what macOS charges the inference
+    /// process (KV cache, buffers, expert slots) plus the model's files in
+    /// the file cache, which macOS lists under Cached Files instead.
+    /// Either part can be missing: the host reports the charged part with
+    /// its first reply, and the files are measured a moment after loading.
+    public var currentModelMemoryBytes: UInt64? {
+        guard loadState.isReady || isRunning else { return nil }
+        let charged = currentProcessMemoryBytes
+        let files = currentModelFileBytes
+        if charged == nil && files == nil { return nil }
+        return (charged ?? 0) &+ (files ?? 0)
+    }
+
+    /// `liveModelFileBytes` while it still belongs to the loaded model: a
+    /// switch to a model the host already holds changes the loaded model
+    /// without a new sample.
+    public var currentModelFileBytes: UInt64? {
+        guard liveModelFileDirectories == residentModelFileDirectories else { return nil }
+        return liveModelFileBytes
+    }
+
+    /// Re-measures the loaded model's cached files, at most every 5 seconds.
+    /// The status strip calls this while a model is loaded: macOS evicts and
+    /// refills the file cache between replies, when nothing else samples.
+    public func refreshModelMemory() {
+        refreshModelFileResidency()
+    }
+
     public var currentProcessMemoryBytes: UInt64? {
         guard loadState.isReady || isRunning else { return nil }
         // `liveMemoryBytes` first because it is a tracked property: reading the
@@ -2289,6 +2328,7 @@ public final class AppModel {
             }
             self.loadedRuntimeKey = nil
             self.liveMemoryBytes = nil
+            self.liveModelFileBytes = nil
             self.loadState = .notLoaded
             self.clearUnloadTask(generation: generation)
         }
@@ -3188,6 +3228,32 @@ public final class AppModel {
             // that includes the mapped weights, and feeding it the footprint
             // made both numbers report the same thing.
             liveResidentBytes = memorySampler.occupiedSample()
+        }
+        refreshModelFileResidency()
+    }
+
+    /// The loaded model's folder with its add-ons. Only the loaded model: the
+    /// footprint beside it comes from that model's inference process, and a
+    /// model the host has since released would otherwise still be counted.
+    private var residentModelFileDirectories: [URL] {
+        loadedRuntimeKey.map {
+            AppModelFileResidency.directories(forModelDirectory: $0.modelDirectory)
+        } ?? []
+    }
+
+    private func refreshModelFileResidency() {
+        let directories = residentModelFileDirectories
+        // A figure measured for another model is wrong for this one; show
+        // none until this model's measurement lands.
+        if directories != liveModelFileDirectories {
+            liveModelFileBytes = nil
+            liveModelFileDirectories = directories
+        }
+        guard !directories.isEmpty else { return }
+        modelFileResidency.refresh(directories: directories) { [weak self] measured, bytes in
+            // A model unloaded or swapped while it was measured keeps no figure.
+            guard let self, measured == self.residentModelFileDirectories else { return }
+            self.liveModelFileBytes = bytes
         }
     }
 

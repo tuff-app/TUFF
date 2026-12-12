@@ -68,6 +68,14 @@ struct StatusHUDView: View {
         .animation(TUFFMotion.standard, value: model.canUnloadModel)
         .animation(TUFFMotion.standard, value: showsMetrics)
         .animation(TUFFMotion.standard, value: noticeCenter.current?.id)
+        // The file cache changes while the model sits idle, when no reply is
+        // sampling, so the memory figure re-measures on its own.
+        .task(id: showsMetrics) {
+            while showsMetrics, !Task.isCancelled {
+                model.refreshModelMemory()
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
         .padding(.leading, 18)
         .padding(.trailing, 14)
         .padding(.vertical, 10)
@@ -115,18 +123,17 @@ struct StatusHUDView: View {
         return "\u{2014}"
     }
 
-    /// `phys_footprint`: what this process is charged. Measured, not assumed —
-    /// the model and image tower weights are memory-mapped and read by the GPU,
-    /// and no per-process counter attributes them: 1,144 MB of tower retained
-    /// moves the footprint by 5 MB. Those bytes are page cache, owned by the
-    /// kernel and reclaimable, so the popover explains them in words and the
-    /// diagnostics section carries their measured row.
+    /// Everything the model has in RAM: the inference process's footprint
+    /// plus the model's files in the file cache. The footprint alone left out
+    /// the mapped weights and cached experts, so a 31 GB model running from
+    /// RAM read under 1 GB.
     private var memoryText: String {
-        MetricFormat.memory(model.currentProcessMemoryBytes)
+        MetricFormat.memory(model.currentModelMemoryBytes)
     }
 
     private var memoryHelp: String {
-        MemoryFootprintExplanation.text(chargedBytes: model.currentProcessMemoryBytes)
+        MemoryFootprintExplanation.text(chargedBytes: model.currentProcessMemoryBytes,
+                                        modelFileBytes: model.currentModelFileBytes)
     }
 
     /// Only while a model is loaded: the last reply's numbers would
