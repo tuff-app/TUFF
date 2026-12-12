@@ -851,7 +851,7 @@ private struct ChatWorkspaceView: View {
                 minWidth: AppWindowLayout.detailMinimumWidth,
                 maxWidth: .infinity,
                 maxHeight: .infinity)
-            .safeAreaInset(edge: .top, spacing: 0) {
+            .overlay(alignment: .top) {
                 StatusHUDView(model: model)
             }
             .ignoresSafeArea(.container, edges: .top)
@@ -877,6 +877,7 @@ private struct ChatWorkspaceView: View {
         Group {
             if model.requiresModelInstallation {
                 ModelInstallView(model: model)
+                    .padding(.top, StatusHUDView.topClearance)
             } else {
                 conversationView
             }
@@ -891,12 +892,25 @@ private struct ChatWorkspaceView: View {
                     // While the sidebar slides, held at the width it had so
                     // the text re-wraps once at the end, not on every frame.
                     OutputPaneView(model: model, bottomInset: conversationChromeHeight)
+                        // The transcript passes under the floating strip and
+                        // fades out behind it, so nothing shows above the
+                        // strip or beside the traffic lights.
+                        .mask(alignment: .top) {
+                            VStack(spacing: 0) {
+                                Color.clear.frame(height: StatusHUDView.top(collapsed: sidebarIsHidden) + 6)
+                                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                                    .frame(height: StatusHUDView.stripHeight * 0.6)
+                                Color.black
+                            }
+                            .animation(TUFFMotion.sidebar, value: sidebarIsHidden)
+                        }
                         .frame(width: frozenTranscriptWidth, alignment: .leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .clipped()
                         .transition(.opacity)
                 } else if conversationChromeHeight > 0 {
                     OutputPaneView(model: model)
+                        .padding(.top, StatusHUDView.topClearance)
                         .frame(height: max(0, geometry.size.height - conversationChromeHeight))
                         .frame(maxHeight: .infinity, alignment: .top)
                         .transition(.opacity)
@@ -1235,7 +1249,7 @@ struct SidebarToggleButton: View {
                 .appFont(.body.weight(.medium))
                 .foregroundStyle(isHovered ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                 .frame(width: size, height: size)
-                .tuffChrome(Circle())
+                .floatingChatHeader(Circle())
                 .contentShape(Circle())
                 .scaleEffect(isHovered ? 1.05 : 1)
         }

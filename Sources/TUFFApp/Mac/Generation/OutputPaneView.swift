@@ -83,6 +83,9 @@ struct OutputPaneView: View {
                 }
                 .padding(.horizontal, StatusHUDView.contentInset)
                 .padding(.vertical, 22)
+                // Reserve the first row inside the scrollable content so later
+                // messages slide behind the floating header without clipping.
+                .padding(.top, model.hasOutputTranscript ? StatusHUDView.topClearance : 0)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)

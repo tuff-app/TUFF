@@ -38,6 +38,12 @@ public struct Args: Codable, Equatable, Sendable {
     /// Resolved by the lightweight host before sending explicit options.
     /// Optional so older JSON argument payloads continue to decode.
     public var automaticMemory: Bool? = nil
+    /// The host plans before the tokenizer is available. New engines can
+    /// refine this provisional plan once the prompt has been rendered.
+    public var plannedWorkloadKey: String? = nil
+    /// The engine identity the host's timing history is kept under. An engine
+    /// process has no catalog to work it out from.
+    public var plannedEngineIdentity: String? = nil
     /// Set by the host when Auto chose the settings: the engine writes a
     /// `CLIRunReport` here so the host can record the run in Auto's history.
     /// Optional, so an engine that predates it simply writes nothing.

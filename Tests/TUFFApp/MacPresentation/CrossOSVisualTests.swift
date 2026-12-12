@@ -23,6 +23,13 @@ import TUFFMacPresentation
         // `TUFF_VISUAL_MODEL=catalog` keeps the default catalog model, whose
         // Generation and Advanced settings have rows the Apple model hides.
         if env["TUFF_VISUAL_MODEL"] != "catalog" { model.selectAppleModel() }
+        if env["TUFF_VISUAL_TRANSCRIPT"] == "1" {
+            model.showPromptExamples = false
+            model.conversationStore.conversation = (1...8).map { index in
+                AppChatTurn(prompt: "How does a language model generate text?",
+                            response: "A language model reads your prompt and predicts what comes next. Each new token becomes part of the context for the next prediction. This is step \(index).")
+            }
+        }
         model.appearanceMode = dark ? .dark : .light
         model.windowTransparency = Double(env["TUFF_VISUAL_TRANSPARENCY"] ?? "0") ?? 0
         let root = RootView(model: model,

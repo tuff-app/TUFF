@@ -439,6 +439,9 @@ actor RealInferenceSession {
                 integrityPolicy: key.options.modelVerification.runtimeValue)
             try Task.checkCancellation()
 
+            // Map resident pages while the runner and tokenizer finish loading.
+            let warmup = loadedModel.startResidentWarmup()
+            defer { if !loadSucceeded { warmup?.cancel() } }
             onState(.loading(.preparingRunner))
             let loadedRunner = try ModelForwardRunner(
                 model: loadedModel,
@@ -507,7 +510,7 @@ actor RealInferenceSession {
             context.logLoadStatistics(key.directory.lastPathComponent)
             onState(.ready(modelDirectory: key.directory,
                            loadSeconds: Date().timeIntervalSince(start)))
-            residentWarmup = loadedModel.startResidentWarmup()
+            residentWarmup = warmup
         } catch is CancellationError {
             throw CancellationError()
         } catch let appError as AppInferenceError {

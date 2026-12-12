@@ -24,13 +24,16 @@ public func run(args: Args, stdout: FileHandle = .standardOutput,
                 throw CocoaError(.fileReadNoSuchFile, userInfo: [NSLocalizedDescriptionKey:
                     "No complete model at \(directory.path)."])
             }
+            // Keep a complete plan on the wire for older engines. A new engine
+            // checks the workload against the actual token count before loading.
+            let key = AppAutoPerformanceRecords.workloadKey(
+                promptTokens: 0, reusedPrefix: false, imageInput: !args.images.isEmpty,
+                sampled: args.temperature > 0)
             guard let catalog = TUFFModelCatalog.model(manifestModelID: summary.modelID)
                     ?? TUFFModelCatalog.all.first(where: { $0.architecture.id.rawValue == summary.architectureID }),
                   let plan = AppAutomaticMemoryPlanner.plan(for: AppModelInstallDescriptor(catalog: catalog),
                     on: .current(), profile: .speed, layoutSummary: summary,
-                    workloadKey: AppAutoPerformanceRecords.workloadKey(
-                        promptTokens: 0, reusedPrefix: false, imageInput: !args.images.isEmpty,
-                        sampled: args.temperature > 0),
+                    workloadKey: key,
                     modelDirectory: directory, contextTokens: args.maxContext,
                     imageInput: !args.images.isEmpty) else {
                 throw CocoaError(.fileReadInvalidFileName, userInfo: [NSLocalizedDescriptionKey:
@@ -42,6 +45,7 @@ public func run(args: Args, stdout: FileHandle = .standardOutput,
             args.prefillChunkTokensAuto = false
             args.denseResidencyPolicy = plan.denseResidencyPolicy
             args.automaticMemory = nil
+            args.plannedWorkloadKey = key
             if let layers = AppAutoPerformanceRecords.residentDenseLayers(
                 plan.denseResidencyPolicy, summary: summary) {
                 let report = FileManager.default.temporaryDirectory
@@ -57,6 +61,11 @@ public func run(args: Args, stdout: FileHandle = .standardOutput,
         }
         defer { learning.map { try? FileManager.default.removeItem(at: $0.report) } }
         let installation = try await InferenceEngineEnvironment.acquireModel(at: URL(fileURLWithPath: args.model))
+        // The engine that will run, named the way its runs are recorded, so
+        // a replan in the engine reads the same history this run adds to.
+        let engineIdentity = installation.lease.manifest.packageID
+            + ":" + installation.lease.manifest.version.directoryName + ":" + installation.identity
+        if args.plannedWorkloadKey != nil { args.plannedEngineIdentity = engineIdentity }
         let window = AppAutoObservationWindow.begin()
         let child = CLIEngineProcess()
         do {
@@ -67,8 +76,7 @@ public func run(args: Args, stdout: FileHandle = .standardOutput,
             } onCancel: { child.cancel() }
             if result.exitCode == 0 {
                 await InferenceEngineEnvironment.markKnownGood(installation, for: URL(fileURLWithPath: args.model))
-                learning?.record(window: window, engineIdentity: installation.lease.manifest.packageID
-                    + ":" + installation.lease.manifest.version.directoryName + ":" + installation.identity)
+                learning?.record(window: window, engineIdentity: engineIdentity)
             }
             await installation.release()
             return result
@@ -99,10 +107,13 @@ private struct CLIAutoLearning {
                 summary: summary, device: .current(), engineIdentity: engineIdentity,
                 modelDirectory: directory),
             observation: window.observation(
-                candidateID: candidateID,
-                workloadKey: AppAutoPerformanceRecords.workloadKey(
+                candidateID: run.candidateID ?? candidateID,
+                // The key the engine planned with, when it says: an image
+                // prompt is planned from an estimate that can land in a
+                // different length band than the rendered count.
+                workloadKey: run.workloadKey ?? AppAutoPerformanceRecords.workloadKey(
                     promptTokens: run.prefillTokens, reusedPrefix: false,
-                    imageInput: imageInput, sampled: sampled),
+                    imageInput: run.imageInput ?? imageInput, sampled: sampled),
                 decodeTokens: run.newTokens, decodeSeconds: run.decodeSeconds,
                 timeToFirstTokenSeconds: run.prefillSeconds))
     }

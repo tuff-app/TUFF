@@ -16,6 +16,28 @@ import TUFFEngine
         #expect(decoded.automaticMemory == nil)
         #expect(decoded.model == arguments.model)
     }
+    /// The host and the engine can be different releases: an older host
+    /// sends no planned workload, and an older engine reports no plan.
+    @Test func plannedWorkloadAndRunReportStayCompatibleAcrossReleases() throws {
+        var args = Args(model: "m")
+        #expect(args.plannedWorkloadKey == nil)
+        args.plannedWorkloadKey = "short"
+        args.plannedEngineIdentity = "gemma-affine:13.2.0:abc"
+        let sent = try JSONDecoder().decode(Args.self, from: JSONEncoder().encode(args))
+        #expect(sent.plannedWorkloadKey == "short")
+        #expect(sent.plannedEngineIdentity == "gemma-affine:13.2.0:abc")
+
+        let older = Data(#"{"prefillTokens":40,"newTokens":8,"prefillSeconds":0.5,"decodeSeconds":0.25}"#.utf8)
+        let report = try JSONDecoder().decode(CLIRunReport.self, from: older)
+        #expect(report.prefillTokens == 40)
+        #expect(report.candidateID == nil && report.imageInput == nil && report.workloadKey == nil)
+        var newer = report
+        newer.candidateID = "c"
+        newer.imageInput = true
+        newer.workloadKey = "long"
+        #expect(try JSONDecoder().decode(CLIRunReport.self, from: JSONEncoder().encode(newer)) == newer)
+    }
+
     @Test func defaultsUseProductionGenerationValues() throws {
         let arguments = try Args.parse(["--model", "m.gturbo", "--prompt", "hi"])
         #expect(arguments.model == "m.gturbo")

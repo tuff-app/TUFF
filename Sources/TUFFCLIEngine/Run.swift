@@ -149,15 +149,80 @@ public func run(args: Args,
             return errored(stderr, "no Metal device", 1)
         }
 
+        // An image prompt that cannot fit is decided by geometry, so decide it
+        // before spending a model load and a GPU encode on it. The plan reads
+        // metadata only, and the same plan is reused at encode time so each
+        // image is opened and parsed once.
+        var promptTokens = promptIds.count
+        var imagePlans: [UUID: VisionImagePlan] = [:]
+        if let multimodalMessages {
+            // Dictionary order depends on a per-process hash seed, so planning
+            // straight from `imageURLs` named a different image on each run when
+            // two were bad. The prompt's own part order is the stable one.
+            let ordered = orderedImageIDs(messages: multimodalMessages, images: imageURLs)
+            // The device from the guard above, not a fresh `MetalContext`:
+            // building one compiles every shader module, and planning never
+            // touches the GPU.
+            let preprocessor = Gemma4ImagePreprocessor(
+                device: device,
+                config: VisionConfig(
+                    family: modelFamily, modelVariant: architecture.variant))
+            var projected = 0
+            for id in ordered {
+                guard let url = imageURLs[id] else { continue }
+                let plan = try preprocessor.plan(fileURL: url)
+                imagePlans[id] = plan
+                projected += plan.geometry.softTokenCount
+                    + VisionImageTokenBudget.markerTokensPerImage
+            }
+            // The text counts too. The tokenizer is already loaded, so this is
+            // free and it closes the common case: a prompt whose text overflows
+            // used to be refused only after the pack opened and every image had
+            // been encoded. A lower bound - the template's framing tokens are
+            // not counted - so it can only refuse what could never fit.
+            for message in multimodalMessages {
+                for part in message.content {
+                    if case .text(let text) = part {
+                        projected += tokenizer.encode(text, addBOS: false).count
+                    }
+                }
+            }
+            promptTokens = projected
+            guard projected < args.maxContext else {
+                return errored(
+                    stderr,
+                    "context overflow: prompt needs at least \(projected) tokens, "
+                        + "which fills the \(args.maxContext)-token context; raise --max-context",
+                    2)
+            }
+        }
+
         var effectiveArgs = args
-        if args.prefillChunkTokensAuto, args.prefillPolicy != .off {
-            let promptTokens = try estimatedPromptTokens(
-                input: input, tokenizer: tokenizer, device: device,
-                family: modelFamily,
-                modelVariant: architecture.variant,
-                reasoning: effectiveThinking,
-                reasoningEffort: args.reasoningEffort,
-                currentDate: currentDate)
+        var candidateID: String?
+        var workloadKey: String?
+        if let plannedKey = args.plannedWorkloadKey {
+            let key = AppAutoPerformanceRecords.workloadKey(
+                promptTokens: promptTokens, reusedPrefix: false, imageInput: input.hasImages,
+                sampled: args.temperature > 0)
+            workloadKey = key
+            if key != plannedKey {
+                guard let summary = AppAutomaticMemoryPlanner.layoutSummary(at: modelURL),
+                      let catalog = TUFFModelCatalog.model(manifestModelID: summary.modelID)
+                        ?? TUFFModelCatalog.all.first(where: { $0.architecture.id.rawValue == summary.architectureID }),
+                      let plan = AppAutomaticMemoryPlanner.plan(
+                        for: AppModelInstallDescriptor(catalog: catalog), on: .current(), profile: .speed,
+                        layoutSummary: summary, workloadKey: key, modelDirectory: modelURL,
+                        contextTokens: args.maxContext,
+                        engineIdentity: args.plannedEngineIdentity, imageInput: input.hasImages) else {
+                    return errored(stderr, "no safe automatic allocation at this context; lower --max-context", 1)
+                }
+                effectiveArgs.expertCacheSlots = plan.expertCacheSlots
+                effectiveArgs.prefillPolicy = plan.expertCacheSlots >= 16 ? .chunked : .off
+                effectiveArgs.prefillChunkTokens = plan.prefillChunkTokens
+                effectiveArgs.denseResidencyPolicy = plan.denseResidencyPolicy
+                candidateID = plan.candidateID
+            }
+        } else if args.prefillChunkTokensAuto, args.prefillPolicy != .off {
             effectiveArgs.prefillChunkTokens =
                 PrefillRuntimeConfig.autoChunkTokens(promptTokens: promptTokens,
                                                      cap: args.prefillChunkMax)
@@ -223,52 +288,6 @@ public func run(args: Args,
             stderr.write(Data((notice + "\n").utf8))
         }
 
-        // An image prompt that cannot fit is decided by geometry, so decide it
-        // before spending a model load and a GPU encode on it. The plan reads
-        // metadata only, and the same plan is reused at encode time so each
-        // image is opened and parsed once.
-        var imagePlans: [UUID: VisionImagePlan] = [:]
-        if let multimodalMessages {
-            // Dictionary order depends on a per-process hash seed, so planning
-            // straight from `imageURLs` named a different image on each run when
-            // two were bad. The prompt's own part order is the stable one.
-            let ordered = orderedImageIDs(messages: multimodalMessages, images: imageURLs)
-            // The device from the guard above, not a fresh `MetalContext`:
-            // building one compiles every shader module, and planning never
-            // touches the GPU.
-            let preprocessor = Gemma4ImagePreprocessor(
-                device: device,
-                config: VisionConfig(
-                    family: modelFamily, modelVariant: architecture.variant))
-            var projected = 0
-            for id in ordered {
-                guard let url = imageURLs[id] else { continue }
-                let plan = try preprocessor.plan(fileURL: url)
-                imagePlans[id] = plan
-                projected += plan.geometry.softTokenCount
-                    + VisionImageTokenBudget.markerTokensPerImage
-            }
-            // The text counts too. The tokenizer is already loaded, so this is
-            // free and it closes the common case: a prompt whose text overflows
-            // used to be refused only after the pack opened and every image had
-            // been encoded. A lower bound - the template's framing tokens are
-            // not counted - so it can only refuse what could never fit.
-            for message in multimodalMessages {
-                for part in message.content {
-                    if case .text(let text) = part {
-                        projected += tokenizer.encode(text, addBOS: false).count
-                    }
-                }
-            }
-            guard projected < args.maxContext else {
-                return errored(
-                    stderr,
-                    "context overflow: prompt needs at least \(projected) tokens, "
-                        + "which fills the \(args.maxContext)-token context; raise --max-context",
-                    2)
-            }
-        }
-
         let densePolicy: DenseResidencyPolicy
         if let explicit = args.denseResidencyPolicy { densePolicy = explicit }
         else if architecture.feedForwardKind == .dense {
@@ -287,6 +306,8 @@ public func run(args: Args,
             expertCachePolicy: runtime.modelExpertCachePolicy,
             integrityPolicy: .fullSha256)
         let weightsLoaded = ContinuousClock.now
+        let residentWarmup = model.startResidentWarmup()
+        defer { residentWarmup?.cancel() }
         if !args.quiet {
             let estimate = AppAutomaticMemoryPlanner.estimatedAllocation(directory: modelURL,
                 context: args.maxContext, options: AppRuntimeOptions(
@@ -313,8 +334,6 @@ public func run(args: Args,
             context: context,
             maxContext: args.maxContext,
             runtimeConfiguration: runtime)
-        let residentWarmup = model.startResidentWarmup()
-        defer { residentWarmup?.cancel() }
         if ProcessInfo.processInfo.environment["TUFF_PHASES"] == "1" {
             let seconds = { (from: ContinuousClock.Instant, to: ContinuousClock.Instant) -> String in
                 let d = from.duration(to: to)
@@ -512,12 +531,15 @@ public func run(args: Args,
                 + String(format: "%.0f", pipelines.seconds * 1000) + " ms\n"
             stderr.write(Data(lines.utf8))
         }
-        if let path = args.runReportPath,
-           let data = try? JSONEncoder().encode(CLIRunReport(
-            prefillTokens: stats.prefillTokens, newTokens: stats.newTokens,
-            prefillSeconds: stats.prefillSeconds, decodeSeconds: stats.decodeSeconds)) {
+        if let path = args.runReportPath {
+            var report = CLIRunReport(
+                prefillTokens: stats.prefillTokens, newTokens: stats.newTokens,
+                prefillSeconds: stats.prefillSeconds, decodeSeconds: stats.decodeSeconds)
+            report.candidateID = candidateID
+            report.imageInput = input.hasImages
+            report.workloadKey = workloadKey
             // Best effort: a missing report only means the run isn't learned from.
-            try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+            try? JSONEncoder().encode(report).write(to: URL(fileURLWithPath: path), options: .atomic)
         }
         if !args.quiet {
             let tokensPerSecond = stats.decodeSeconds > 0
@@ -611,61 +633,6 @@ func orderedImageIDs(messages: [MultimodalMessage],
 /// `RUNTIME_CONTROLS.md` says `--prefill off` disables that path. A flag that is
 /// ignored without a word is worse than one that is refused, so the CLI says it
 /// before the model loads.
-
-/// A prompt-length estimate good enough to choose a chunk size.
-///
-/// Deliberately cheap: it tokenises text and reads image geometry, and never
-/// loads the model. Being a little low only costs one extra chunk.
-func estimatedPromptTokens(
-    input: PromptInput,
-    tokenizer: GFTokenizer,
-    device: MTLDevice,
-    family: ModelFamily = .gemma4,
-    modelVariant: ModelVariant? = nil,
-    reasoning: ChatReasoning = .off,
-    reasoningEffort: GPTOSSReasoningEffort? = nil,
-    currentDate: String? = nil
-) throws -> Int {
-    switch input {
-    case .raw(let text):
-        return tokenizer.encode(text, addBOS: true).count
-    case .messages(let messages):
-        if family == .gptOss {
-            return try tokenizer.encodeHarmonyChat(
-                messages: messages,
-                reasoningEffort: reasoningEffort ?? .medium,
-                currentDate: currentDate ?? HarmonyPromptRenderer.calendarDate()).count
-        }
-        return tokenizer.encode(
-            try tokenizer.applyChatTemplate(
-                messages,
-                modelVariant: modelVariant,
-                reasoning: reasoning),
-            addBOS: false).count
-    case .multimodal(let messages, let images):
-        var total = 0
-        for message in messages {
-            for part in message.content {
-                if case .text(let text) = part {
-                    total += tokenizer.encode(text, addBOS: false).count
-                }
-            }
-        }
-        let preprocessor = Gemma4ImagePreprocessor(
-            device: device,
-            config: VisionConfig(family: family, modelVariant: modelVariant))
-        for url in images.values {
-            // Not `try?`: an image that cannot be planned would count as zero
-            // soft tokens, so `auto` would size the chunk for the text alone and
-            // put the multimodal prompt back on the many-chunk path this flag
-            // exists to avoid. An unplannable image fails the run anyway, and
-            // failing here says why, before the load.
-            total += try preprocessor.plan(fileURL: url).geometry.softTokenCount
-            total += VisionImageTokenBudget.markerTokensPerImage
-        }
-        return total
-    }
-}
 
 func encodeTextChat(
     messages: [GFTokenizer.Message],

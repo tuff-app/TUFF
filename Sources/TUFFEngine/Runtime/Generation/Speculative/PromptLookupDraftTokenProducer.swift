@@ -25,54 +25,41 @@ public final class PromptLookupDraftTokenProducer: DraftTokenProducer,
     public func propose(history: [Int32],
                         maxTokens: Int,
                         startPosition _: Int) async throws -> DraftProposal {
-        guard maxTokens > 0, history.count >= minimumNGram + 1 else {
-            return DraftProposal(tokenIDs: [])
-        }
+        lookup(history: history, pending: nil, maxTokens: maxTokens)
+    }
 
-        let suffixLimit = min(maximumNGram, history.count - 1)
-        for nGram in stride(from: suffixLimit,
-                            through: minimumNGram,
-                            by: -1) {
-            let suffixStart = history.count - nGram
-            let searchStart = max(0, suffixStart - maximumSearchTokens)
-            if suffixStart <= searchStart { continue }
-
-            // Prefer the occurrence with the longest available continuation,
-            // not merely the newest occurrence. The newest match is often
-            // adjacent to the current suffix and can contribute only one or
-            // two tokens even though an older identical context has a full
-            // block behind it.
-            var bestCandidateStart: Int?
-            var bestContinuationCount = 0
-            for candidateStart in stride(from: suffixStart - 1,
-                                          through: searchStart,
-                                          by: -1) {
-                var matches = true
-                for offset in 0..<nGram
-                    where history[candidateStart + offset]
-                    != history[suffixStart + offset] {
-                    matches = false
-                    break
-                }
-                guard matches else { continue }
-
-                let continuationStart = candidateStart + nGram
-                guard continuationStart < history.count else { continue }
-                let continuationCount = min(maxTokens,
-                                            history.count - continuationStart)
-                if continuationCount > bestContinuationCount
-                    || (continuationCount == bestContinuationCount
-                        && candidateStart > (bestCandidateStart ?? -1)) {
-                    bestCandidateStart = candidateStart
-                    bestContinuationCount = continuationCount
-                }
+    /// Match all suffix lengths in one backwards pass. A candidate ending
+    /// d tokens before the current end offers exactly d continuation tokens.
+    /// Treat the pending prediction as a virtual last token to avoid copying
+    /// the conversation on every MTP round.
+    func lookup(history: [Int32], pending: Int32?, maxTokens: Int) -> DraftProposal {
+        let count = history.count + (pending == nil ? 0 : 1)
+        guard maxTokens > 0, count > minimumNGram else { return DraftProposal(tokenIDs: []) }
+        let last = pending ?? history[count - 1]
+        let limit = min(maximumNGram, count - 1)
+        var bestLength = minimumNGram - 1
+        var bestDistance = 0
+        for distance in 1...min(maximumSearchTokens, count - minimumNGram) {
+            let end = count - distance
+            guard end >= bestLength else { break }
+            guard history[end - 1] == last else { continue }
+            var length = 1
+            while length < min(end, limit),
+                  history[end - length - 1] == history[count - length - 1] {
+                length += 1
             }
-            if let bestCandidateStart, bestContinuationCount > 0 {
-                let continuationStart = bestCandidateStart + nGram
-                return DraftProposal(tokenIDs: Array(
-                    history[continuationStart..<(continuationStart + bestContinuationCount)]))
+            // Nearest wins a tie once both matches fill the requested block.
+            if length > bestLength || (length == bestLength && bestDistance > 0 && bestDistance < maxTokens) {
+                bestLength = length
+                bestDistance = distance
+                if length == limit && distance >= maxTokens { break }
             }
         }
-        return DraftProposal(tokenIDs: [])
+        guard bestDistance > 0 else { return DraftProposal(tokenIDs: []) }
+        let start = count - bestDistance
+        let end = start + min(maxTokens, bestDistance)
+        var tokens = Array(history[start..<min(end, history.count)])
+        if end > history.count, let pending { tokens.append(pending) }
+        return DraftProposal(tokenIDs: tokens)
     }
 }

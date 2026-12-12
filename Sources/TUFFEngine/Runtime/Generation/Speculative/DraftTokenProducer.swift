@@ -88,8 +88,7 @@ public final class MTPDraftTokenProducer: DraftTokenProducer, @unchecked Sendabl
                 // Past the head's block only while lookup has been nearly
                 // always right; a longer block costs more to verify.
                 let limit = lookupScore >= 0.9 ? lookupLimit : min(lookupLimit, maxTokens + 1)
-                let found = try await lookup.propose(history: history + [pending],
-                                                     maxTokens: limit - 1, startPosition: 0)
+                let found = lookup.lookup(history: history, pending: pending, maxTokens: limit - 1)
                 if found.count >= 2, found.count >= maxTokens - 1 {
                     lastProposalFromLookup = true
                     return DraftProposal(tokenIDs: [pending] + found.tokenIDs)
