@@ -62,8 +62,10 @@ them.
 7. `python3 Scripts/release.py X --publish` signs the update feed, pushes,
    tags, creates the GitHub release, pins the Homebrew cask, updates the
    website links, upgrades TUFF on this Mac and clears its quarantine flag.
-   If a step fails, fix it and run the same command again. Finished steps are
-   skipped.
+   If a step fails, fix it and run the same command again. A step is skipped
+   only when what's published matches the local files byte for byte. The
+   package must come from the commit being released: `package_app.sh` stamps
+   the commit into the app, and the script refuses anything else.
 8. Remove the release's `.build`, `dist` and any worktree, and run
    `Scripts/dev_cleanup.sh --check`.
 
@@ -81,7 +83,7 @@ developer account.
   the quarantine flag, so updating from inside the app shows no warning.
 - **Homebrew:** Homebrew marks every install and upgrade as quarantined, which
   brings the warning back. The release script clears the flag on Rex's Mac
-  after checking that the download matches the release. The cask doesn't do
-  this for other people.
+  only when the installed app's code signature hash matches the released
+  archive's. The cask doesn't do this for other people.
 
 Don't change the signing or quarantine setup without asking Rex.

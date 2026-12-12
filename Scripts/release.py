@@ -7,8 +7,8 @@
 This covers everything after packaging: the signed update feed, the push and
 tag, the GitHub release, the Homebrew cask, the website links, and the copy of
 TUFF on this Mac. Without --publish it only checks and prints what it would
-do. Every step is skipped when it's already done, so after a failure fix the
-cause and run --publish again.
+do. A step counts as done only when what's published matches the local files
+byte for byte, so after a failure fix the cause and run --publish again.
 
 It expects the tap and website clones next to the main TUFF checkout
 (../homebrew-tap and ../tuff-app.github.io), even when run from a worktree.
@@ -26,9 +26,14 @@ import plistlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Callable
 import urllib.request
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import update_homebrew  # noqa: E402
 
 
 REPOSITORY = "tuff-app/TUFF"
@@ -118,9 +123,22 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def code_directory_hash(app: Path) -> str:
+    """Verify an app's signature and return its CDHash. The signature seals
+    Info.plist, resources and nested code, so two bundles that both verify with
+    the same CDHash have the same contents."""
+    run(["codesign", "--verify", "--deep", "--strict", app])
+    details = subprocess.run(["codesign", "-d", "--verbose=4", str(app)],
+                             capture_output=True, text=True)
+    match = re.search(r"^CDHash=([0-9a-f]+)$", details.stderr, re.M)
+    if not match:
+        raise ReleaseError(f"no code signature hash for {app}")
+    return match.group(1)
+
+
 # Shell helpers.
 
-def run(arguments: list[str], cwd: Path | None = None, check: bool = True,
+def run(arguments: list, cwd: Path | None = None, check: bool = True,
         stream: bool = False) -> str:
     result = subprocess.run([str(part) for part in arguments], cwd=cwd, text=True,
                             capture_output=not stream)
@@ -130,7 +148,7 @@ def run(arguments: list[str], cwd: Path | None = None, check: bool = True,
     return (result.stdout or "").strip()
 
 
-def succeeds(arguments: list[str], cwd: Path | None = None) -> bool:
+def succeeds(arguments: list, cwd: Path | None = None) -> bool:
     return subprocess.run([str(part) for part in arguments], cwd=cwd,
                           capture_output=True).returncode == 0
 
@@ -141,6 +159,12 @@ def git(repo: Path, *arguments: str, check: bool = True) -> str:
 
 def contains(repo: Path, ancestor: str, descendant: str) -> bool:
     return succeeds(["git", "merge-base", "--is-ancestor", ancestor, descendant], cwd=repo)
+
+
+def fetch(url: str) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "tuff-release-check"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read()
 
 
 class Step:
@@ -171,7 +195,8 @@ class Release:
         self.generator = root / ".build/artifacts/sparkle/Sparkle/bin/generate_appcast"
         self.notes: Path | None = None
         self.head = ""
-        self.release_assets: set[str] | None = None
+        # name -> sha256 of the GitHub release's assets, None before it exists.
+        self.release_assets: dict[str, str] | None = None
 
     # Checks. Nothing here changes anything except `git fetch`.
 
@@ -196,16 +221,16 @@ class Release:
         if local_tag and local_tag != self.head:
             found.append(f"local tag {self.tag} points at another commit ({local_tag[:8]})")
 
-        found += self.package_problems()
-        found += self.notes_check()
         if not succeeds(["gh", "auth", "status"]):
             found.append("gh isn't signed in (gh auth login)")
         self.release_assets = self.published_assets()
-        if self.release_assets is None and not self.appcast_current() and not self.generator.exists():
-            found.append("missing the Sparkle appcast tool; run swift package resolve")
+        found += self.package_problems()
+        found += self.notes_check()
+        found += self.release_problems()
 
-        for name, clone in [("Homebrew tap", self.tap), ("website", self.site)]:
-            found += self.clone_problems(name, clone)
+        for name, clone, path in [("Homebrew tap", self.tap, "Casks/tuff.rb"),
+                                  ("website", self.site, "index.html")]:
+            found += self.clone_problems(name, clone, path)
         index = self.site / "index.html"
         if index.exists():
             try:
@@ -215,20 +240,27 @@ class Release:
         return found
 
     def package_problems(self) -> list[str]:
-        found = []
         if not self.archive.exists():
             return [f"missing {self.archive}; package with Scripts/package_app.sh {self.version} {self.dist}"]
+        found = []
         recorded = self.checksum.read_text().split()[0] if self.checksum.exists() else ""
         if recorded != file_sha256(self.archive):
             found.append(f"{self.checksum.name} doesn't match the archive")
-        info = self.dist / "TUFF.app/Contents/Info.plist"
-        if info.exists():
-            built = plistlib.loads(info.read_bytes()).get("CFBundleShortVersionString")
-            if built != self.version:
-                found.append(f"dist/TUFF.app is version {built}")
-        committed = int(git(self.root, "log", "-1", "--format=%ct", "HEAD"))
-        if self.archive.stat().st_mtime < committed:
-            found.append("the archive is older than the last commit; package again")
+        try:
+            with zipfile.ZipFile(self.archive) as package:
+                info = plistlib.loads(package.read("TUFF.app/Contents/Info.plist"))
+        except (KeyError, zipfile.BadZipFile, plistlib.InvalidFileException):
+            return found + [f"{self.archive.name} has no readable TUFF.app/Contents/Info.plist"]
+        for key in ["CFBundleShortVersionString", "CFBundleVersion"]:
+            if info.get(key) != self.version:
+                found.append(f"the packaged app's {key} is {info.get(key)}, not {self.version}")
+        # Once the archive is published, it's the release whatever it was built
+        # from. Before that it has to come from exactly this commit.
+        if not self.is_published(self.archive):
+            built_from = info.get("TUFFSourceCommit")
+            if built_from != self.head:
+                found.append(f"the package was built from {built_from or 'an unknown commit'}, "
+                             f"not {self.head[:8]}; package again")
         if not self.symbols.is_dir() and not self.symbols_zip.exists():
             found.append(f"missing {self.symbols.name}")
         if not self.catalog.exists():
@@ -253,7 +285,23 @@ class Release:
                 return notes_problems(candidate.read_text())
         return [f"missing release notes: docs/RELEASE_{self.version}_NOTES.md"]
 
-    def clone_problems(self, name: str, clone: Path) -> list[str]:
+    def release_problems(self) -> list[str]:
+        """A partly published release is only resumed when what's already up
+        matches the local files."""
+        found = []
+        published = self.release_assets or {}
+        if "appcast.xml" in published and not self.is_published(self.appcast):
+            found.append("the release's appcast.xml differs from dist/appcast.xml (or that's "
+                         "missing); sort it out by hand before going on")
+        elif "appcast.xml" not in published and not self.generator.exists():
+            found.append("missing the Sparkle appcast tool; run swift package resolve")
+        for path in self.assets():
+            if path.name in published and path.name != "appcast.xml" and not self.is_published(path):
+                found.append(f"the release's {path.name} differs from the local file; "
+                             "replace it by hand before going on")
+        return found
+
+    def clone_problems(self, name: str, clone: Path, path: str) -> list[str]:
         if not (clone / ".git").exists():
             return [f"no {name} clone at {clone}"]
         found = []
@@ -262,35 +310,45 @@ class Release:
         if git(clone, "status", "--porcelain", "--untracked-files=no"):
             found.append(f"the {name} clone has uncommitted changes")
         git(clone, "fetch", "--quiet", "origin", "main")
-        if not contains(clone, "HEAD", "origin/main"):
+        if not self.only_own_commits_ahead(clone, path):
             found.append(f"the {name} clone has commits that aren't on GitHub")
         return found
+
+    def only_own_commits_ahead(self, clone: Path, path: str) -> bool:
+        """True when the clone is at or behind GitHub, or ahead only by this
+        release's own unpushed commit (a push that failed last time)."""
+        if contains(clone, "HEAD", "origin/main"):
+            return True
+        if not contains(clone, "origin/main", "HEAD"):
+            return False
+        subjects = set(git(clone, "log", "--format=%s", "origin/main..HEAD").splitlines())
+        files = set(git(clone, "diff", "--name-only", "origin/main", "HEAD").splitlines())
+        return subjects == {f"TUFF {self.version}"} and files <= {path}
 
     # State.
 
     def remote_tag(self) -> str:
-        lines = git(self.root, "ls-remote", "--tags", "origin",
-                    f"refs/tags/{self.tag}", f"refs/tags/{self.tag}^{{}}").splitlines()
         refs = {}
-        for line in lines:
+        for line in git(self.root, "ls-remote", "--tags", "origin", f"refs/tags/{self.tag}",
+                        f"refs/tags/{self.tag}^{{}}").splitlines():
             sha, _, ref = line.partition("\t")
             refs[ref] = sha
         return refs.get(f"refs/tags/{self.tag}^{{}}") or refs.get(f"refs/tags/{self.tag}", "")
 
-    def published_assets(self) -> set[str] | None:
+    def published_assets(self) -> dict[str, str] | None:
         result = subprocess.run(["gh", "release", "view", self.tag, "--repo", REPOSITORY,
                                  "--json", "assets"], capture_output=True, text=True)
         if result.returncode != 0:
             return None
-        return {asset["name"] for asset in json.loads(result.stdout)["assets"]}
+        return {asset["name"]: (asset.get("digest") or "").removeprefix("sha256:")
+                for asset in json.loads(result.stdout)["assets"]}
 
-    def appcast_current(self) -> bool:
-        return (self.appcast.exists()
-                and f"<sparkle:shortVersionString>{self.version}<" in self.appcast.read_text()
-                and self.appcast.stat().st_mtime >= self.archive.stat().st_mtime)
+    def is_published(self, path: Path) -> bool:
+        digest = (self.release_assets or {}).get(path.name)
+        return bool(digest) and path.exists() and digest == file_sha256(path)
 
     def engine_asset_files(self) -> list[Path]:
-        if not self.engine_assets:
+        if not self.engine_assets or not self.engine_assets.is_dir():
             return []
         return sorted(path for path in self.engine_assets.iterdir()
                       if path.suffix in {".tar", ".json"} and path.name != "engine-catalog.json")
@@ -299,8 +357,19 @@ class Release:
         return [self.appcast, self.catalog, self.archive, self.checksum, self.symbols_zip,
                 *self.engine_asset_files()]
 
+    def unpublished_assets(self) -> list[Path]:
+        return [path for path in self.assets() if not self.is_published(path)]
+
     def published_file(self, clone: Path, path: str) -> str:
         return git(clone, "show", f"origin/main:{path}", check=False)
+
+    def cask_is_published(self) -> bool:
+        cask = self.published_file(self.tap, "Casks/tuff.rb")
+        try:
+            return cask == update_homebrew.cask_for_release(cask, self.version,
+                                                            file_sha256(self.archive))
+        except ValueError:
+            return False
 
     def installed_version(self) -> str | None:
         info = self.installed_app / "Contents/Info.plist"
@@ -314,37 +383,37 @@ class Release:
     # Plan.
 
     def steps(self) -> list[Step]:
-        published = self.release_assets is not None
         on_main = contains(self.root, self.head, "origin/main")
-        cask = f'version "{self.version}"' in self.published_file(self.tap, "Casks/tuff.rb")
         site = site_version(self.published_file(self.site, "index.html")) == self.version
         installed = self.installed_version() == self.version and not self.quarantined()
         return [
-            Step("Sign the update feed (appcast.xml)", published or self.appcast_current(),
+            Step("Sign the update feed (appcast.xml)", self.is_published(self.appcast),
                  self.sign_feed),
-            Step("Zip the debug symbols", self.symbols_zip.exists(), self.zip_symbols),
+            Step("Zip the debug symbols", self.is_published(self.symbols_zip), self.zip_symbols),
             Step(f"Push {self.head[:8]} to main", on_main, self.push_main),
             Step(f"Tag {self.tag}", self.remote_tag() == self.head, self.push_tag),
-            Step(f"Create the GitHub release {self.tag}",
-                 published and not self.missing_assets(), self.create_release),
-            Step("Check the live update feed and checksum", False, self.check_live),
-            Step("Pin the Homebrew cask", cask, self.update_cask),
+            Step(f"Create the GitHub release {self.tag} and upload its files",
+                 self.release_assets is not None and not self.unpublished_assets(),
+                 self.create_release),
+            Step("Check the live update feed", False, self.check_live),
+            Step("Pin the Homebrew cask", self.cask_is_published(), self.update_cask),
             Step("Update the website links", site, self.update_site),
             Step("Upgrade TUFF on this Mac and clear its quarantine flag", installed,
                  self.upgrade_local),
         ]
 
-    def missing_assets(self) -> list[Path]:
-        have = self.release_assets or set()
-        return [path for path in self.assets() if path.name not in have]
-
     # Actions.
 
     def sign_feed(self):
+        # Always regenerated until published: the helper signs the feed and
+        # checks it against this archive and the app's public key.
         run([self.root / "Scripts/generate_update_appcast.sh", self.version, self.dist],
             cwd=self.root, stream=True)
 
     def zip_symbols(self):
+        if not self.symbols.is_dir():
+            raise ReleaseError(f"missing {self.symbols}")
+        self.symbols_zip.unlink(missing_ok=True)
         run(["ditto", "-c", "-k", "--keepParent", self.symbols, self.symbols_zip])
 
     def push_main(self):
@@ -361,39 +430,38 @@ class Release:
                  "--title", f"TUFF {self.version}", "--notes-file", self.notes, *self.assets()])
         else:
             run(["gh", "release", "upload", self.tag, "--repo", REPOSITORY,
-                 *self.missing_assets()])
+                 *self.unpublished_assets()])
         self.release_assets = self.published_assets()
-        if self.missing_assets():
-            raise ReleaseError("the release is missing assets: "
-                               + ", ".join(path.name for path in self.missing_assets()))
+        unpublished = self.unpublished_assets()
+        if unpublished:
+            raise ReleaseError("these release files don't match the local ones: "
+                               + ", ".join(path.name for path in unpublished))
 
     def check_live(self):
-        expected = self.checksum.read_text().split()[0]
-        published = fetch(f"{RELEASES}/download/{self.tag}/{self.checksum.name}").split()[0]
-        if published != expected:
-            raise ReleaseError("the published checksum doesn't match the local archive")
+        expected = self.appcast.read_bytes()
         for _ in range(12):
-            feed = fetch(f"{RELEASES}/latest/download/appcast.xml")
-            if f"<sparkle:shortVersionString>{self.version}<" in feed:
+            if fetch(f"{RELEASES}/latest/download/appcast.xml") == expected:
                 return
             time.sleep(5)
-        raise ReleaseError(f"the live update feed doesn't offer {self.version} yet")
+        raise ReleaseError("the live update feed isn't this release's appcast.xml yet")
 
     def update_cask(self):
         git(self.tap, "pull", "--quiet", "--ff-only", "origin", "main")
         run([sys.executable, self.root / "Scripts/update_homebrew.py", "--cask",
              self.tap / "Casks/tuff.rb", self.version, self.archive])
-        git(self.tap, "add", "Casks/tuff.rb")
-        git(self.tap, "commit", "--quiet", "-m", f"TUFF {self.version}")
-        git(self.tap, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        self.commit_and_push(self.tap, "Casks/tuff.rb")
 
     def update_site(self):
         git(self.site, "pull", "--quiet", "--ff-only", "origin", "main")
         index = self.site / "index.html"
         index.write_text(rewrite_site(index.read_text(), self.version))
-        git(self.site, "add", "index.html")
-        git(self.site, "commit", "--quiet", "-m", f"TUFF {self.version}")
-        git(self.site, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        self.commit_and_push(self.site, "index.html")
+
+    def commit_and_push(self, clone: Path, path: str):
+        if git(clone, "status", "--porcelain", "--", path):
+            git(clone, "add", "--", path)
+            git(clone, "commit", "--quiet", "-m", f"TUFF {self.version}")
+        git(clone, "push", "--quiet", "origin", "HEAD:refs/heads/main")
 
     def upgrade_local(self):
         running = app_processes(run(["ps", "-axo", "pid=,args="]))
@@ -408,15 +476,19 @@ class Release:
         run(["brew", "update", "--quiet"], stream=True)
         if self.installed_version() != self.version:
             run(["brew", "upgrade", "--cask", "tuff"], stream=True)
-        if self.installed_version() != self.version:
-            raise ReleaseError(f"{self.installed_app} is still {self.installed_version()}")
-        download = Path(run(["brew", "--cache", "--cask", "tuff"]))
-        if download.exists() and file_sha256(download) != file_sha256(self.archive):
-            raise ReleaseError("Homebrew's download doesn't match the released archive")
-        # Homebrew quarantines every install, and an unnotarized app then
-        # shows macOS's malware warning. This is our own checked build.
+        self.clear_quarantine()
+
+    def clear_quarantine(self):
+        """Homebrew quarantines every install, and an unnotarized app then shows
+        macOS's malware warning. Clear it only when the installed app is the
+        released archive's app."""
+        with tempfile.TemporaryDirectory() as directory:
+            run(["ditto", "-x", "-k", self.archive, directory])
+            released = code_directory_hash(Path(directory) / "TUFF.app")
+        if code_directory_hash(self.installed_app) != released:
+            raise ReleaseError(f"{self.installed_app} isn't the released {self.version}; "
+                               "left it quarantined")
         run(["xattr", "-dr", "com.apple.quarantine", self.installed_app])
-        run(["codesign", "--verify", "--deep", "--strict", self.installed_app])
 
     # Driver.
 
@@ -443,12 +515,6 @@ class Release:
         self.out("Next: Scripts/dev_cleanup.sh --check, and remove this release's .build and dist "
                  "when you're done with them.")
         return 0
-
-
-def fetch(url: str) -> str:
-    request = urllib.request.Request(url, headers={"User-Agent": "tuff-release-check"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return response.read().decode()
 
 
 def main() -> int:

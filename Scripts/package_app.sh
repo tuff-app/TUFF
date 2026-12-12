@@ -282,6 +282,16 @@ for name in tuff TUFFCLI TUFFRepack TUFFServer; do
   fi
 done
 
+# Record the commit this package was built from. Scripts/release.py refuses to
+# publish a package built from any other commit or from uncommitted changes.
+source_commit="$(git -C "$repository_root" rev-parse HEAD 2>/dev/null || true)"
+if [[ -n "$source_commit" ]]; then
+  if [[ -n "$(git -C "$repository_root" status --porcelain --untracked-files=no)" ]]; then
+    source_commit="$source_commit-modified"
+  fi
+  plutil -insert TUFFSourceCommit -string "$source_commit" "$info_plist"
+fi
+
 # Sign after the complete bundle has been assembled so Info.plist and resources
 # are sealed as part of the app rather than leaving a standalone executable
 # signature inside an otherwise unsigned bundle.
