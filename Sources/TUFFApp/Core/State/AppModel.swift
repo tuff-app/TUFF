@@ -115,6 +115,17 @@ public final class AppModel {
     public let deviceCapabilities: TUFFDeviceCapabilities
     private var runsAfterCurrentLoad = false
     private var autoWorkloadKey = "text-cold-short-t0"
+    /// Runs the bounded one-time Auto calibration the first time each model
+    /// loads on this Mac. Enabled whenever settings persistence is active;
+    /// tests can override it directly.
+    @ObservationIgnored var autoCalibratesOnFirstLoad = false
+    /// Optional injectable hooks so unit tests can verify one-time calibration
+    /// gating without touching the user's Application Support directory.
+    @ObservationIgnored var autoCalibrationLayoutProvider: ((URL) -> ModelWeightLayoutSummary?)?
+    @ObservationIgnored var autoCalibrationIsCalibrated: @Sendable (String) -> Bool = AppAutoPerformanceRecords.isCalibrated
+    @ObservationIgnored var autoCalibrationMarkCalibrated: @Sendable (String) -> Void = AppAutoPerformanceRecords.markCalibrated
+    @ObservationIgnored var autoCalibrationRecord: @Sendable (String, InferencePlanObservation) -> Void = AppAutoPerformanceRecords.record
+    @ObservationIgnored var autoCalibrationObservations: @Sendable (String) -> [InferencePlanObservation] = AppAutoPerformanceRecords.observations
 
 
     public var modelPathText: String {
@@ -638,6 +649,7 @@ public final class AppModel {
             retainedConversationBytes: initialPlan?.retainedConversationBytes)
         self.automaticMemory = modelSettings.automaticMemory
         self.automaticMemoryProfile = modelSettings.automaticMemoryProfile
+        self.autoCalibratesOnFirstLoad = settingsPersistenceEnabled
         self.maxContextTokens = modelSettings.contextTokens
         self.temperature = modelSettings.temperature
         self.topKEnabled = modelSettings.topKEnabled
@@ -1156,12 +1168,18 @@ public final class AppModel {
         guard coordinator.id == selectedModelID else {
             if loadState == .notLoaded, !isRunning, !selectedInstall.isInstalled {
                 selectModel(coordinator)
+                if canLoadModel, !isRunning, shouldAutoCalibrateSelectedModel() {
+                    loadModel()
+                }
             }
             return
         }
         modelPathText = coordinator.directoryURL.path
         loadState = .notLoaded
         refreshVisionInstallReadiness()
+        if canLoadModel, !isRunning, shouldAutoCalibrateSelectedModel() {
+            loadModel()
+        }
     }
 
     private var activeRunConversationID: UUID? {
@@ -1789,13 +1807,42 @@ public final class AppModel {
         }
     }
 
+    private func autoCalibrationSummary(at directory: URL) -> ModelWeightLayoutSummary? {
+        if let autoCalibrationLayoutProvider {
+            return autoCalibrationLayoutProvider(directory)
+        }
+        return AppAutomaticMemoryPlanner.layoutSummary(at: directory)
+    }
+
+    private func shouldAutoCalibrateSelectedModel() -> Bool {
+        guard usesLocalRuntime, automaticMemory, autoCalibratesOnFirstLoad,
+              selectedDescriptor.planningCatalogID != nil else { return false }
+        let directory = URL(fileURLWithPath: modelPathText)
+        guard let summary = autoCalibrationSummary(at: directory) else { return false }
+        let engineIdentity: String?
+        if let reporting = client as? any AppInferenceEngineReporting {
+            // Before host attachment, defer to the post-load check so CLI or
+            // server observations under a provisional identity cannot bypass
+            // resolved-identity calibration or learned-plan replanning.
+            guard let resolved = reporting.currentEngineIdentity else { return true }
+            engineIdentity = resolved
+        } else {
+            engineIdentity = nil
+        }
+        let identity = AppAutoPerformanceRecords.identity(
+            summary: summary, device: deviceCapabilities,
+            engineIdentity: engineIdentity,
+            modelDirectory: directory)
+        return !autoCalibrationIsCalibrated(identity)
+    }
+
     public func loadModel() {
         guard canLoadModel else { return }
         // What Auto learned from the answers since the last load.
         if automaticMemory, settingsPersistenceEnabled {
             applySettingsProfile(storedSettingsProfile(for: selectedInstall))
         }
-        beginLoad()
+        beginLoad(calibrate: shouldAutoCalibrateSelectedModel(), automaticCalibration: true)
     }
 
     public func perform(_ action: AppModelAction) {
@@ -2182,7 +2229,7 @@ public final class AppModel {
 
     public func tuneAutomaticMemory() {
         guard canTuneAutomaticMemory else { return }
-        beginLoad(calibrate: true)
+        beginLoad(calibrate: true, automaticCalibration: false)
     }
 
     public var canTuneAutomaticMemory: Bool {
@@ -2190,7 +2237,7 @@ public final class AppModel {
             && !isVisionCompanionOperationInProgress && hardwareRequirementsSatisfied(for: selectedInstall)
     }
 
-    private func beginLoad(calibrate: Bool = false) {
+    private func beginLoad(calibrate: Bool = false, automaticCalibration: Bool = false) {
         guard usesLocalRuntime else { return }
         guard let lifecycle = client as? AppModelLifecycleClient else {
             loadState = .failed(.modelLoadFailed("This client has no model load lifecycle."))
@@ -2213,10 +2260,17 @@ public final class AppModel {
                                         prefillChunkTokens: runtimeOptions.prefillChunkTokens)
         let descriptor = selectedDescriptor
         let device = deviceCapabilities
-        let calibration = calibrate ? AppAutomaticMemoryPlanner.layoutSummary(at: directory) : nil
-        if calibration != nil { toolStore.inferenceActivity.set(true) }
+        let calibration = calibrate ? autoCalibrationSummary(at: directory) : nil
+        let profile = automaticMemoryProfile
+        let workloadKey = autoWorkloadKey
         let baseline = calibration.flatMap { AppAutomaticMemoryPlanner.plan(for: descriptor,
-            on: device, profile: automaticMemoryProfile, layoutSummary: $0) }
+            on: device, profile: profile, layoutSummary: $0, modelDirectory: directory,
+            engineIdentity: (client as? any AppInferenceEngineReporting)?.currentEngineIdentity) }
+        if calibration != nil && baseline != nil { toolStore.inferenceActivity.set(true) }
+        let isCalibrated = autoCalibrationIsCalibrated
+        let markCalibrated = autoCalibrationMarkCalibrated
+        let recordCalibration = autoCalibrationRecord
+        let calibrationObservations = autoCalibrationObservations
         let inferenceClient = client
         let pendingUnload = unloadTask
         loadGeneration &+= 1
@@ -2226,6 +2280,7 @@ public final class AppModel {
         appliedLoadSequence = 0
         loadState = .loading(.validatingDirectory)
         let emitted = Mutex<UInt64>(0)
+        let deferredReadySeconds = Mutex<Double>(0)
         loadTask = Task.detached { [weak self, lifecycle, pendingUnload] in
             do {
                 await pendingUnload?.value
@@ -2234,7 +2289,10 @@ public final class AppModel {
                                                  maxContextTokens: maxContext,
                                                  options: options,
                                                  forceLogitsHead: forceLogitsHead) { [weak self] state in
-                    if calibration != nil && baseline != nil && state.isReady { return }
+                    if calibration != nil && baseline != nil, case .ready(_, let seconds) = state {
+                        deferredReadySeconds.withLock { $0 = seconds }
+                        return
+                    }
                     // Stamped where the phase is emitted, in order; checked
                     // where it is applied, which is not.
                     let sequence = emitted.withLock { value -> UInt64 in
@@ -2247,13 +2305,94 @@ public final class AppModel {
                     }
                 }
                 if let calibration, let baseline {
-                    let tuningSequence = emitted.withLock { $0 += 1; return $0 }
-                    await self?.applyLoadState(.loading(.calibratingAuto), generation: generation, sequence: tuningSequence)
-                    let selected = try await AppAutoCalibrator.run(client: inferenceClient, lifecycle: lifecycle,
-                        directory: directory, descriptor: descriptor, device: device, summary: calibration,
-                        baseline: baseline, options: options, forceLogitsHead: forceLogitsHead)
-                    await self?.acceptAutomaticCalibration(selected, directory: directory,
-                        options: options, forceLogitsHead: forceLogitsHead, generation: generation)
+                    let resolvedEngineIdentity = (inferenceClient as? any AppInferenceEngineReporting)?.currentEngineIdentity
+                    let resolvedIdentity = AppAutoPerformanceRecords.identity(
+                        summary: calibration, device: device,
+                        engineIdentity: resolvedEngineIdentity,
+                        modelDirectory: directory)
+                    if automaticCalibration && isCalibrated(resolvedIdentity) {
+                        // Cold launches attach the host during `ensureLoaded`,
+                        // so replan using the resolved engine identity's saved
+                        // records before publishing ready.
+                        let resolvedPlan = AppAutomaticMemoryPlanner.plan(
+                            for: descriptor, on: device, profile: profile,
+                            layoutSummary: calibration,
+                            observations: calibrationObservations(resolvedIdentity),
+                            workloadKey: workloadKey,
+                            modelDirectory: directory,
+                            engineIdentity: resolvedEngineIdentity)
+                        if let resolvedPlan,
+                           resolvedPlan.contextTokens != maxContext
+                           || resolvedPlan.expertCacheSlots != options.expertCacheSlots
+                           || resolvedPlan.prefillChunkTokens != options.prefillChunkTokens
+                           || resolvedPlan.denseResidencyPolicy != options.denseResidencyPolicy
+                           || resolvedPlan.retainedConversationBytes != options.retainedConversationBytes {
+                            var learnedOptions = options
+                            learnedOptions.expertCacheSlots = resolvedPlan.expertCacheSlots
+                            learnedOptions.prefillChunkTokens = resolvedPlan.prefillChunkTokens
+                            learnedOptions.prefillEnabled = resolvedPlan.expertCacheSlots >= 16
+                            learnedOptions.denseResidencyPolicy = resolvedPlan.denseResidencyPolicy
+                            learnedOptions.retainedConversationBytes = resolvedPlan.retainedConversationBytes
+                            do {
+                                try await lifecycle.ensureLoaded(modelDirectory: directory,
+                                                                 maxContextTokens: resolvedPlan.contextTokens,
+                                                                 options: learnedOptions,
+                                                                 forceLogitsHead: forceLogitsHead,
+                                                                 onState: { _ in })
+                                await self?.acceptAutomaticCalibration(resolvedPlan, directory: directory,
+                                    options: options, forceLogitsHead: forceLogitsHead, generation: generation)
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch {
+                                // Only publish `.ready` after restoring the
+                                // baseline runtime; otherwise propagate failure.
+                                try await lifecycle.ensureLoaded(modelDirectory: directory,
+                                                                 maxContextTokens: maxContext,
+                                                                 options: options,
+                                                                 forceLogitsHead: forceLogitsHead,
+                                                                 onState: { _ in })
+                                let readySequence = emitted.withLock { $0 += 1; return $0 }
+                                let seconds = deferredReadySeconds.withLock { $0 }
+                                await self?.applyLoadState(.ready(modelDirectory: directory, loadSeconds: seconds),
+                                                           generation: generation, sequence: readySequence)
+                            }
+                        } else {
+                            let readySequence = emitted.withLock { $0 += 1; return $0 }
+                            let seconds = deferredReadySeconds.withLock { $0 }
+                            await self?.applyLoadState(.ready(modelDirectory: directory, loadSeconds: seconds),
+                                                       generation: generation, sequence: readySequence)
+                        }
+                    } else {
+                        let tuningSequence = emitted.withLock { $0 += 1; return $0 }
+                        await self?.applyLoadState(.loading(.calibratingAuto), generation: generation, sequence: tuningSequence)
+                        // Record only the resolved identity once tuning starts
+                        // so cancelling never loops and future cold launches
+                        // still replan with the resolved engine identity.
+                        markCalibrated(resolvedIdentity)
+                        do {
+                            let selected = try await AppAutoCalibrator.run(client: inferenceClient, lifecycle: lifecycle,
+                                directory: directory, descriptor: descriptor, device: device, summary: calibration,
+                                baseline: baseline, options: options, forceLogitsHead: forceLogitsHead,
+                                record: recordCalibration, observations: calibrationObservations)
+                            await self?.acceptAutomaticCalibration(selected, directory: directory,
+                                options: options, forceLogitsHead: forceLogitsHead, generation: generation)
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            // Restore the known-good baseline before publishing
+                            // `.ready`; if restoration also fails, propagate so
+                            // we never report `.ready` on an unloaded runtime.
+                            try await lifecycle.ensureLoaded(modelDirectory: directory,
+                                                             maxContextTokens: maxContext,
+                                                             options: options,
+                                                             forceLogitsHead: forceLogitsHead,
+                                                             onState: { _ in })
+                            let readySequence = emitted.withLock { $0 += 1; return $0 }
+                            let seconds = deferredReadySeconds.withLock { $0 }
+                            await self?.applyLoadState(.ready(modelDirectory: directory, loadSeconds: seconds),
+                                                       generation: generation, sequence: readySequence)
+                        }
+                    }
                 }
             } catch is CancellationError {
             } catch let appError as AppInferenceError {
@@ -2279,7 +2418,7 @@ public final class AppModel {
         selected.retainedConversationBytes = plan.retainedConversationBytes
         runtimeOptions = selected
         maxContextTokens = plan.contextTokens
-        autoWorkloadKey = "calibration-short-t\(ProcessInfo.processInfo.thermalState.rawValue)"
+        autoWorkloadKey = "\(InferencePlanSelector.calibrationWorkloadPrefix)\(ProcessInfo.processInfo.thermalState.rawValue)"
         pendingExplicitLoadRuntimeKey = AppLoadedRuntimeKey(modelDirectory: directory,
             maxContextTokens: plan.contextTokens, options: selected, forceLogitsHead: forceLogitsHead)
         applyLoadState(.ready(modelDirectory: directory, loadSeconds: 0), generation: generation)

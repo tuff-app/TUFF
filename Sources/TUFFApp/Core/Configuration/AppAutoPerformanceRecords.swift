@@ -12,7 +12,11 @@ import TUFFRuntimeDescriptions
 /// new identity. Workload classes keep cold/warm and image/text timings apart.
 public enum AppAutoPerformanceRecords {
     private struct Entry: Codable { let identity: String; let date: Date; let observation: InferencePlanObservation }
-    private struct Records: Codable { var schema = 1; var entries: [Entry] = [] }
+    private struct Records: Codable {
+        var schema = 1
+        var entries: [Entry] = []
+        var calibratedIdentities: [String]? = nil
+    }
     private static let lock = Mutex<Void>(())
     private static let maximumBytes = 1 << 20
     private static var url: URL {
@@ -69,28 +73,54 @@ public enum AppAutoPerformanceRecords {
         }
     }
 
+    public static func isCalibrated(identity: String) -> Bool {
+        guard identity.count == 64 else { return false }
+        return lock.withLock { _ in
+            do {
+                let records = try read()
+                if records.calibratedIdentities?.contains(identity) == true {
+                    return true
+                }
+                let cutoff = Date().addingTimeInterval(-30 * 24 * 3600)
+                return records.entries.contains { $0.identity == identity && $0.date > cutoff }
+            } catch {
+                // Corrupt, oversized or unreadable storage: suppress automatic
+                // retries until the user explicitly resets Auto learning.
+                return true
+            }
+        }
+    }
+
+    public static func markCalibrated(identity: String) {
+        guard identity.count == 64 else { return }
+        lock.withLock { _ in
+            _ = try? withFileLock {
+                var records = try read()
+                var list = records.calibratedIdentities ?? []
+                if let existing = list.firstIndex(of: identity) {
+                    list.remove(at: existing)
+                }
+                list.append(identity)
+                if list.count > 128 { list = Array(list.suffix(128)) }
+                records.calibratedIdentities = list
+                try write(records)
+            }
+        }
+    }
+
     public static func record(identity: String, observation: InferencePlanObservation) {
         guard accepts(observation), identity.count == 64 else { return }
         lock.withLock { _ in
             // The app, `tuff prompt` and `tuff serve` all add records, so the
             // read-modify-write is also held against other processes.
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                     withIntermediateDirectories: true)
-            let lockFD = open(url.path + ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            if lockFD >= 0 { flock(lockFD, LOCK_EX) }
-            defer { if lockFD >= 0 { flock(lockFD, LOCK_UN); close(lockFD) } }
             // A corrupt/unknown record remains untouched; Auto safely falls
             // back to calculated allocation until the person resets it.
-            guard var records = try? read() else { return }
-            records.entries.append(.init(identity: identity, date: Date(), observation: observation))
-            records.entries = Array(records.entries.suffix(512))
-            let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-            guard let data = try? encoder.encode(records), data.count <= maximumBytes else { return }
-            do {
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try data.write(to: url, options: .atomic)
-                _ = chmod(url.path, 0o600)
-            } catch {}
+            _ = try? withFileLock {
+                var records = try read()
+                records.entries.append(.init(identity: identity, date: Date(), observation: observation))
+                records.entries = Array(records.entries.suffix(512))
+                try write(records)
+            }
         }
     }
 
@@ -131,8 +161,39 @@ public enum AppAutoPerformanceRecords {
             guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid() else {
                 throw CocoaError(.fileWriteNoPermission)
             }
-            try JSONEncoder().encode(Records()).write(to: url, options: .atomic)
-            guard chmod(url.path, 0o600) == 0 else { throw POSIXError(.EIO) }
+            try withFileLock {
+                try write(Records())
+            }
+        }
+    }
+
+    private static func withFileLock<T>(_ body: () throws -> T) throws -> T {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        let lockFD = open(url.path + ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { close(lockFD) }
+        while flock(lockFD, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { _ = flock(lockFD, LOCK_UN) }
+        return try body()
+    }
+
+    private static func write(_ records: Records) throws {
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(records)
+        guard data.count <= maximumBytes else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        guard chmod(url.path, 0o600) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 
@@ -148,7 +209,8 @@ public enum AppAutoPerformanceRecords {
         let data = try input.read(upToCount: maximumBytes + 1) ?? Data()
         guard data.count <= maximumBytes else { throw CocoaError(.fileReadCorruptFile) }
         let records = try JSONDecoder().decode(Records.self, from: data)
-        guard records.schema == 1, records.entries.count <= 512 else { throw CocoaError(.fileReadCorruptFile) }
+        guard records.schema == 1, records.entries.count <= 512,
+              (records.calibratedIdentities?.count ?? 0) <= 128 else { throw CocoaError(.fileReadCorruptFile) }
         return records
     }
 }

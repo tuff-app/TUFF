@@ -36,7 +36,7 @@ public enum AppAutoCalibrator {
                     forceLogitsHead: Bool,
                     record: @Sendable (String, InferencePlanObservation) -> Void = AppAutoPerformanceRecords.record,
                     observations: @Sendable (String) -> [InferencePlanObservation] = AppAutoPerformanceRecords.observations) async throws -> AppAutomaticMemoryPlan {
-        guard let catalog = descriptor.catalogID.flatMap(TUFFModelCatalog.model(id:)) else { return baseline }
+        guard let catalog = descriptor.planningCatalogID.flatMap(TUFFModelCatalog.model(id:)) else { return baseline }
         let heavy = baseline.streamedBytesPerToken > 512 << 20
         let all = AppAutomaticLayoutPlanner.candidates(catalog: catalog, descriptor: descriptor,
             summary: summary, budget: baseline.safeBudgetBytes, contextOverride: baseline.contextTokens,
@@ -60,14 +60,34 @@ public enum AppAutoCalibrator {
         // adjacent slot counts. Keep the baseline, then try smaller and larger
         // caches (or projection sets), and a different prefill chunk.
         var candidates: [AppAutomaticLayoutPlanner.Candidate] = []
+        func effectiveKey(_ candidate: AppAutomaticLayoutPlanner.Candidate) -> String {
+            let effectiveChunk = candidate.slots >= 16 ? candidate.chunk : 0
+            return "\(candidate.selection.contextTokens)-\(candidate.slots)-\(candidate.denseLayers.count)-\(effectiveChunk)"
+        }
         func append(_ candidate: AppAutomaticLayoutPlanner.Candidate?) {
-            guard let candidate, !candidates.contains(where: { $0.selection.id == candidate.selection.id }) else { return }
+            guard let candidate,
+                  !candidates.contains(where: { effectiveKey($0) == effectiveKey(candidate) }) else { return }
             candidates.append(candidate)
         }
         append(ordered.first)
         let baseLayers = baseline.residentLayerCount ?? summary.layout.denseGroupBytes.count
         if !summary.layout.expertLayers.isEmpty {
-            for target in [max(1, baseline.expertCacheSlots / 2), baseline.expertCacheSlots * 2] {
+            // Probe one cache/residency tradeoff and one distinct prefill chunk
+            // within the 3-candidate budget, so mapped-expert MoEs also probe
+            // prefill chunk size instead of spending every slot on cache counts.
+            let cacheTargets = baseline.expertCacheSlots > 16
+                ? [max(1, baseline.expertCacheSlots / 2), baseline.expertCacheSlots * 2]
+                : [baseline.expertCacheSlots * 2, max(1, baseline.expertCacheSlots / 2)]
+            if let primary = cacheTradeoff(comparable, targetSlots: cacheTargets[0],
+                                           baselineChunk: baseline.prefillChunkTokens),
+               primary.selection.id != baselineID {
+                append(primary)
+            }
+            if baseline.expertCacheSlots >= 16 {
+                append(ordered.first { $0.chunk != baseline.prefillChunkTokens
+                    && $0.slots == baseline.expertCacheSlots && $0.denseLayers.count == baseLayers })
+            }
+            for target in cacheTargets {
                 append(cacheTradeoff(comparable, targetSlots: target,
                     baselineChunk: baseline.prefillChunkTokens))
             }
@@ -76,14 +96,16 @@ public enum AppAutoCalibrator {
                 append(comparable.filter { $0.chunk == baseline.prefillChunkTokens }
                     .min { abs($0.denseLayers.count - target) < abs($1.denseLayers.count - target) })
             }
+            if baseline.expertCacheSlots >= 16 {
+                append(ordered.first { $0.chunk != baseline.prefillChunkTokens
+                    && $0.slots == baseline.expertCacheSlots && $0.denseLayers.count == baseLayers })
+            }
         }
-        append(ordered.first { $0.chunk != baseline.prefillChunkTokens
-            && $0.slots == baseline.expertCacheSlots && $0.denseLayers.count == baseLayers })
         for candidate in ordered where candidates.count < maximumCandidates { append(candidate) }
         candidates = Array(candidates.prefix(maximumCandidates))
         let identity = AppAutoPerformanceRecords.identity(summary: summary, device: device,
             engineIdentity: (client as? any AppInferenceEngineReporting)?.currentEngineIdentity, modelDirectory: directory)
-        let key = "calibration-short-t\(ProcessInfo.processInfo.thermalState.rawValue)"
+        let key = "\(InferencePlanSelector.calibrationWorkloadPrefix)\(ProcessInfo.processInfo.thermalState.rawValue)"
         let deadline = Date().addingTimeInterval(maximumSeconds)
         let timer = Task {
             try? await Task.sleep(for: .seconds(maximumSeconds))
@@ -101,8 +123,15 @@ public enum AppAutoCalibrator {
             probeOptions.modelVerification = .trustedInstall
             probeOptions.denseResidencyPolicy = candidate.denseLayers.count == summary.layout.denseGroupBytes.count
                 ? .resident : .bounded(residentLayers: candidate.denseLayers)
-            try await lifecycle.ensureLoaded(modelDirectory: directory, maxContextTokens: baseline.contextTokens,
-                options: probeOptions, forceLogitsHead: false, onState: { _ in })
+            do {
+                try await lifecycle.ensureLoaded(modelDirectory: directory, maxContextTokens: baseline.contextTokens,
+                    options: probeOptions, forceLogitsHead: false, onState: { _ in })
+            } catch {
+                try Task.checkCancellation()
+                // A candidate that fails to prepare does not break the
+                // already-loaded model; skip it and try the next candidate.
+                continue
+            }
             for probe in 0..<InferencePlanSelector.minimumComparableObservations {
                 if Date() >= deadline { break }
                 try Task.checkCancellation()

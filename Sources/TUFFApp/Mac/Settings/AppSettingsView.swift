@@ -231,19 +231,26 @@ struct AppSettingsView: View {
                 Text(selectedProfile.automaticMemoryProfile.explanation)
                     .settingsNote()
                 DisclosureGroup("Auto tuning") {
-                    Button("Tune Auto on this Mac") { model.tuneAutomaticMemory() }
-                        .disabled(selectedProfileInstall.id != model.selectedModelID || !model.canTuneAutomaticMemory)
-                        .help("Runs local probes for up to 15 seconds. No chats are saved.")
-                    Button("Reset Auto learning") {
-                        do {
-                            try AppAutoPerformanceRecords.reset()
-                            model.updateSettingsProfile(selectedProfile, for: selectedProfileInstall)
-                            autoLearningMessage = "Auto learning reset."
-                        } catch { autoLearningMessage = String(describing: error) }
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            Button("Tune Auto on this Mac") { model.tuneAutomaticMemory() }
+                                .disabled(selectedProfileInstall.id != model.selectedModelID || !model.canTuneAutomaticMemory)
+                                .help("Runs local probes for up to 15 seconds. No chats are saved.")
+                            Button("Reset Auto learning") {
+                                do {
+                                    try AppAutoPerformanceRecords.reset()
+                                    model.updateSettingsProfile(selectedProfile, for: selectedProfileInstall)
+                                    autoLearningMessage = "Auto learning reset."
+                                } catch { autoLearningMessage = String(describing: error) }
+                            }
+                        }
+                        Text("Auto runs a short one-time tune the first time each model loads and keeps learning from chats.")
+                            .settingsNote()
+                        if let autoLearningMessage {
+                            Text(autoLearningMessage).appFont(.caption).foregroundStyle(TUFFDesign.secondaryTextColor)
+                        }
                     }
-                    if let autoLearningMessage {
-                        Text(autoLearningMessage).appFont(.caption).foregroundStyle(TUFFDesign.secondaryTextColor)
-                    }
+                    .padding(.top, 8)
                 }
             }
             Group {

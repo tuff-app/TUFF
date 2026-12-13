@@ -54,6 +54,10 @@ public struct InferencePlanSelection: Codable, Sendable, Equatable {
 public enum InferencePlanSelector {
     public static let minimumComparableObservations = 3
     public static let equivalentPerformanceFraction = 0.05
+    /// Workload key prefix used by bounded Auto calibration probes. Real chats
+    /// fall back to these measurements until they have enough comparable runs
+    /// of their own, without mixing calibration and real-chat timings.
+    public static let calibrationWorkloadPrefix = "calibration-short-t"
     /// Paging below this is noise. The swap counters are system-wide, so a
     /// little paging by another app during an answer must not quarantine a
     /// choice; thrashing pages far more than this.
@@ -93,19 +97,70 @@ public enum InferencePlanSelector {
                 && $0.peakAllocatedBytes <= budgetBytes
         }
         guard !legal.isEmpty else { throw InferencePlanningError.insufficientBudget }
-        var scored: [(InferencePlanCandidate, Double, InferencePlanEvidence)] = []
+        let validTiming: (InferencePlanObservation) -> Bool = {
+            $0.decodeTokens > 0 && $0.decodeSeconds.isFinite && $0.decodeSeconds > 0
+                && $0.timeToFirstTokenSeconds.isFinite && $0.timeToFirstTokenSeconds >= 0
+        }
         var pressured: Set<String> = []
         for candidate in legal {
             // Allocation health also matters when prefill was cancelled before
             // any decode token. It is independent of cold/warm speed classes.
             if isQuarantined(candidate.id, observations: observations) {
                 pressured.insert(candidate.id)
-                continue
             }
+        }
+        let unpressured = legal.filter { !pressured.contains($0.id) }
+        // When every choice was seen under pressure, the pressure came from
+        // the Mac rather than from a choice. Plan as if nothing had been
+        // observed instead of leaving the model with no plan at all.
+        guard !unpressured.isEmpty else {
+            return try select(candidates: candidates, workloadKey: workloadKey, objective: objective,
+                budgetBytes: budgetBytes, requiredContextTokens: requiredContextTokens,
+                expectedOutputTokens: expectedOutputTokens, fallbackID: fallbackID)
+        }
+        let maxContext = unpressured.map(\.contextTokens).max()!
+        let eligible = objective == .context
+            ? unpressured.filter { $0.contextTokens == maxContext }
+            : unpressured
+        // Prefer real-chat observations for `workloadKey` once any eligible plan
+        // has enough comparable runs. Before then, fall back to Auto
+        // calibration observations so one-time tuning guides real chats too.
+        let matchingWorkload: (InferencePlanObservation) -> Bool = {
+            let hasExact = eligible.contains { candidate in
+                observations.filter {
+                    $0.candidateID == candidate.id && $0.workloadKey == workloadKey && validTiming($0)
+                }.count >= minimumComparableObservations
+            }
+            if hasExact || workloadKey.hasPrefix(calibrationWorkloadPrefix) {
+                return { $0.workloadKey == workloadKey }
+            }
+            if let thermalTag = Self.thermalTag(in: workloadKey) {
+                let thermalCalibration = "\(calibrationWorkloadPrefix)\(thermalTag)"
+                let hasThermalCal = eligible.contains { candidate in
+                    observations.filter {
+                        $0.candidateID == candidate.id && $0.workloadKey == thermalCalibration && validTiming($0)
+                    }.count >= minimumComparableObservations
+                }
+                if hasThermalCal {
+                    return { $0.workloadKey == thermalCalibration }
+                }
+            }
+            let hasAnyCal = eligible.contains { candidate in
+                observations.filter {
+                    $0.candidateID == candidate.id
+                        && $0.workloadKey.hasPrefix(calibrationWorkloadPrefix)
+                        && validTiming($0)
+                }.count >= minimumComparableObservations
+            }
+            if hasAnyCal {
+                return { $0.workloadKey.hasPrefix(calibrationWorkloadPrefix) }
+            }
+            return { $0.workloadKey == workloadKey }
+        }()
+        var scored: [(InferencePlanCandidate, Double, InferencePlanEvidence)] = []
+        for candidate in eligible {
             let comparable = observations.filter {
-                $0.candidateID == candidate.id && $0.workloadKey == workloadKey
-                    && $0.decodeTokens > 0 && $0.decodeSeconds.isFinite && $0.decodeSeconds > 0
-                    && $0.timeToFirstTokenSeconds.isFinite && $0.timeToFirstTokenSeconds >= 0
+                $0.candidateID == candidate.id && matchingWorkload($0) && validTiming($0)
             }
             let perToken: Double?
             let ttft: Double?
@@ -130,17 +185,6 @@ public enum InferencePlanSelector {
             guard score.isFinite else { continue }
             scored.append((candidate, score, evidence))
         }
-        let unpressured = legal.filter { !pressured.contains($0.id) }
-        // When every choice was seen under pressure, the pressure came from
-        // the Mac rather than from a choice. Plan as if nothing had been
-        // observed instead of leaving the model with no plan at all.
-        guard !unpressured.isEmpty else {
-            return try select(candidates: candidates, workloadKey: workloadKey, objective: objective,
-                budgetBytes: budgetBytes, requiredContextTokens: requiredContextTokens,
-                expectedOutputTokens: expectedOutputTokens, fallbackID: fallbackID)
-        }
-        let maxContext = unpressured.map(\.contextTokens).max()!
-        if objective == .context { scored.removeAll { $0.0.contextTokens < maxContext } }
         // Do not claim an unobserved prediction beat measured evidence when
         // comparable measured candidates already exist.
         if scored.contains(where: { $0.2 == .observed }) {
@@ -157,8 +201,6 @@ public enum InferencePlanSelector {
             }[0]
             return InferencePlanSelection(candidate: selected.0, evidence: selected.2)
         }
-        let eligible = objective == .context
-            ? unpressured.filter { $0.contextTokens == maxContext } : unpressured
         let fallback = eligible.first { $0.id == fallbackID }
             ?? eligible.sorted {
                 if $0.peakAllocatedBytes != $1.peakAllocatedBytes {
@@ -167,6 +209,16 @@ public enum InferencePlanSelector {
                 return $0.id < $1.id
             }[0]
         return InferencePlanSelection(candidate: fallback, evidence: .fallback)
+    }
+
+    private static func thermalTag(in workloadKey: String) -> String? {
+        for part in workloadKey.split(separator: "-") where part.hasPrefix("t") {
+            let digits = part.dropFirst()
+            if !digits.isEmpty, digits.allSatisfy(\.isNumber) {
+                return String(digits)
+            }
+        }
+        return nil
     }
 
     private static func median(_ values: [Double]) -> Double {

@@ -265,16 +265,24 @@ public final class ServingHostInferenceClient: AppModelLifecycleClient, AppPoole
                 var overflowed = false
                 do {
                     for try await event in inner {
-                        if !overflowed, case .dropped = continuation.yield(event) {
+                        if case .dropped = continuation.yield(event) {
                             overflowed = true
                             cancel(requestID: requestID)
-                            continuation.finish(throwing: PrivateServingIPCClientError.slowConsumer)
+                            break
                         }
                     }
                 }
-                catch { continuation.finish(throwing: error); await closeLegacy(sessionID, requestID); return }
-                continuation.finish()
+                catch {
+                    await closeLegacy(sessionID, requestID)
+                    continuation.finish(throwing: error)
+                    return
+                }
                 await closeLegacy(sessionID, requestID)
+                if overflowed {
+                    continuation.finish(throwing: PrivateServingIPCClientError.slowConsumer)
+                } else {
+                    continuation.finish()
+                }
             }
             continuation.onTermination = { [weak self] termination in
                 if case .cancelled = termination { self?.cancel(requestID: requestID); task.cancel() }
