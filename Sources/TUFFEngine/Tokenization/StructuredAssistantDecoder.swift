@@ -104,6 +104,13 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
         return channel == .thought
     }
 
+    /// Whether the model has opened a tool call and is still writing its payload.
+    public var isInToolCall: Bool {
+        if let harmonyDecoder { return harmonyDecoder.isInToolCall }
+        if let inklingDecoder { return inklingDecoder.isInToolCall }
+        return toolTokens != nil
+    }
+
     public func consume(tokenID: Int32, delta: String) throws -> [StructuredAssistantEvent] {
         let wasReasoning = isInReasoning
         let events = try consumeToken(tokenID: tokenID, delta: delta)

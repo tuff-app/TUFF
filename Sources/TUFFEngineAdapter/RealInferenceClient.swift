@@ -1110,6 +1110,11 @@ actor RealInferenceSession {
                                 tokenID: tokenID, delta: delta),
                             index,
                             progress.elapsedDecodeSeconds)
+                        if !request.ignoreEOS, !progress.reportedPreparingToolCall,
+                           assistantDecoder.isInToolCall {
+                            progress.reportedPreparingToolCall = true
+                            continuation.yield(.preparingToolCall)
+                        }
                     } catch {
                         progress.assistantDecodeError = error
                     }
@@ -1389,6 +1394,7 @@ private final class ProgressState: @unchecked Sendable {
     var responseText = ""
     var thinkingText = ""
     var toolCalls: [AppToolCall] = []
+    var reportedPreparingToolCall = false
     var cachedPromptTokens: Int?
     var cacheSource: ConversationStateStore.Source = .cold
     var speculation: (drafted: Int, accepted: Int, paused: Bool)?

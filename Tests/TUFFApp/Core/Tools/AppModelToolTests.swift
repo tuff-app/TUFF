@@ -238,4 +238,25 @@ import TUFFEngine
         #expect(AppToolSupport.forModel(.gptOss_120B).allowsTools)
         #expect(!AppToolSupport.unavailable("x").allowsTools)
     }
+
+    @MainActor
+    @Test func preparingToolCallShowsRunningActivityImmediatelyAndReplacesInPlace() async throws {
+        let transport = FixtureHTTPTransport { _ in .html(DuckDuckGoFixtures.ordinary) }
+        let client = ScriptedInferenceClient([
+            [ToolLoopFixtures.token("Checking now."), .preparingToolCall,
+             .toolCalls([ToolLoopFixtures.search("swift actors")]),
+             .finished(ToolLoopFixtures.diagnostics(stop: .toolCalls))],
+            ToolLoopFixtures.answer("Done [1]."),
+        ])
+        let model = readyModel(client: client, transport: transport)
+        model.webSearchEnabled = true
+        model.promptText = "What are Swift actors?"
+        model.run()
+        try await waitUntilIdle(model)
+
+        #expect(model.outputToolActivities.count == 1)
+        #expect(model.outputToolActivities.first?.name == "web_search")
+        #expect(model.outputToolActivities.first?.state == .succeeded)
+        #expect(model.conversation.first?.toolRounds.first?.content == "Checking now.")
+    }
 }

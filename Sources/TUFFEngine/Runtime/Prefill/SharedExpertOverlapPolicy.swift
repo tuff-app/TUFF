@@ -9,7 +9,8 @@ import Foundation
 /// can be measured with both schedules; it is not an app setting.
 public struct SharedExpertOverlapPolicy: Sendable, Equatable {
     public static let environmentKey = "TUFF_SHARED_EXPERT_OVERLAP"
-    static let qualifiedVariants: Set<ModelVariant> = [.gemma4_26B_A4B, .qwen38FlashNext]
+    static let qualifiedVariants: Set<ModelVariant> = [.gemma4_26B_A4B, .qwen38FlashNext, .qwen4_35B_A3B]
+    static let defaultEnabledVariants: Set<ModelVariant> = [.qwen4_35B_A3B]
 
     public let enabled: Bool
 
@@ -21,15 +22,25 @@ public struct SharedExpertOverlapPolicy: Sendable, Equatable {
     }
 
     public init(environment: [String: String], variant: ModelVariant) {
-        self.enabled = environment[Self.environmentKey] == "on"
-            && Self.qualifiedVariants.contains(variant)
+        let value = environment[Self.environmentKey]
+        if value == "off" {
+            self.enabled = false
+        } else if value == "on" {
+            self.enabled = Self.qualifiedVariants.contains(variant)
+        } else {
+            self.enabled = Self.defaultEnabledVariants.contains(variant)
+        }
     }
 
     /// The value a run reports in its resolved settings.
     public static func resolvedSetting(environment: [String: String],
                                        variant: ModelVariant) -> String {
-        guard environment[environmentKey] == "on" else { return "off" }
-        return qualifiedVariants.contains(variant) ? "on" : "off (model not qualified)"
+        let value = environment[environmentKey]
+        if value == "off" { return "off" }
+        if value == "on" {
+            return qualifiedVariants.contains(variant) ? "on" : "off (model not qualified)"
+        }
+        return defaultEnabledVariants.contains(variant) ? "on" : "off"
     }
 
     func admits(speculativeVerification: Bool) -> Bool {

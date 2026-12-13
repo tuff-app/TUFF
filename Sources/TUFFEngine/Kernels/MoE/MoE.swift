@@ -70,6 +70,10 @@ final class MoE {
     /// Affine group size these pipelines decode.
     let groupSize: Int
 
+    static let fastDecodeEnabled =
+        ProcessInfo.processInfo.environment["TUFF_MOE_FAST_DECODE"] != "off"
+
+    private let useFastDecode: Bool
     private let routerGemvPSO: MTLComputePipelineState
     private let routerGemvSpecializedPSO: MTLComputePipelineState
     private let routerSelectK8PSO: MTLComputePipelineState
@@ -108,11 +112,17 @@ final class MoE {
     /// Experts `routerLogits` can hold.
     private let routerLogitCapacity: Int
     private let phase1U16PSO: MTLComputePipelineState
+    private let phase1U16Aligned4PSO: MTLComputePipelineState
     private let phase1U16SpecializedPSO: MTLComputePipelineState
+    private let phase1U16SpecializedAligned4PSO: MTLComputePipelineState
     private let phase1SubsetU16PSO: MTLComputePipelineState
+    private let phase1SubsetU16Aligned4PSO: MTLComputePipelineState
     private let phase1SubsetU16SpecializedPSO: MTLComputePipelineState
+    private let phase1SubsetU16SpecializedAligned4PSO: MTLComputePipelineState
     private let phase2ReduceK8PSO: MTLComputePipelineState
+    private let phase2ReduceK8Aligned4PSO: MTLComputePipelineState
     private let phase2ReduceK8SpecializedPSO: MTLComputePipelineState
+    private let phase2ReduceK8SpecializedAligned4PSO: MTLComputePipelineState
     private let routedArgEncoder: MTLArgumentEncoder
     private let reusableRoutedArgBuffer: MTLBuffer
 
@@ -205,6 +215,7 @@ final class MoE {
             wantsRanked = ProcessInfo.processInfo.environment["TUFF_ROUTER_SELECT"] != "serial"
         }
         if wantsRanked,
+           specializedNumExperts <= 512,
            let ranked = try? context.pipeline(
                "router_topk_select_k8_ranked", constants: expertCountConstants),
            let rankedSpecialized = try? context.pipeline(
@@ -228,29 +239,50 @@ final class MoE {
         self.routerSelectMiniMaxK8SpecializedPSO = try context.pipeline(
             "router_topk_select_minimax_k8",
             constants: routerConstants)
+        let useFast = Self.fastDecodeEnabled && !floatIntermediate && !wideIntermediate
+        self.useFastDecode = useFast
         let phase1Name = floatIntermediate ? "flint_moe_phase1_float"
             : (wideIntermediate ? "flint_moe_phase1_bf16" : "moe_phase1_gate_up_act_u16load")
         let phase1SubsetName = floatIntermediate ? "flint_moe_phase1_subset_float"
             : (wideIntermediate ? "flint_moe_phase1_subset_bf16" : "moe_phase1_gate_up_act_subset_u16load")
         let phase2Name = floatIntermediate ? "flint_moe_phase2_float"
-            : (wideIntermediate ? "flint_moe_phase2_bf16" : "moe_phase2_down_reduce_k8")
+            : (wideIntermediate ? "flint_moe_phase2_bf16"
+               : (useFast ? "moe_phase2_down_reduce_nobarrier_r2" : "moe_phase2_down_reduce_k8"))
+        let alignedConst = [DequantInt4GEMV.aligned4Constant]
         self.phase1U16PSO = try context.pipeline(
             phase1Name,
             constants: activationConstants + expertConstants)
+        self.phase1U16Aligned4PSO = try context.pipeline(
+            phase1Name,
+            constants: activationConstants + expertConstants + alignedConst)
         self.phase1U16SpecializedPSO = try context.pipeline(
             phase1Name,
             constants: moeConstants)
+        self.phase1U16SpecializedAligned4PSO = try context.pipeline(
+            phase1Name,
+            constants: moeConstants + alignedConst)
         self.phase1SubsetU16PSO = try context.pipeline(
             phase1SubsetName,
             constants: activationConstants + expertConstants)
+        self.phase1SubsetU16Aligned4PSO = try context.pipeline(
+            phase1SubsetName,
+            constants: activationConstants + expertConstants + alignedConst)
         self.phase1SubsetU16SpecializedPSO = try context.pipeline(
             phase1SubsetName,
             constants: moeConstants)
+        self.phase1SubsetU16SpecializedAligned4PSO = try context.pipeline(
+            phase1SubsetName,
+            constants: moeConstants + alignedConst)
         self.phase2ReduceK8PSO = try context.pipeline(
             phase2Name, constants: expertConstants)
+        self.phase2ReduceK8Aligned4PSO = try context.pipeline(
+            phase2Name, constants: expertConstants + alignedConst)
         self.phase2ReduceK8SpecializedPSO = try context.pipeline(
             phase2Name,
             constants: moeConstants)
+        self.phase2ReduceK8SpecializedAligned4PSO = try context.pipeline(
+            phase2Name,
+            constants: moeConstants + alignedConst)
 
         // One float per expert. Fixed at 256 while that was the most any
         // checkpoint routed over; Qwen3.8 Flash Next has 512 per layer, and a
@@ -312,7 +344,9 @@ final class MoE {
                                       numExperts: UInt32,
                                       specialized: Bool) {
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
-        let ranked = specialized ? routerSelectK8RankedSpecializedPSO : routerSelectK8RankedPSO
+        let ranked = numExperts <= 512
+            ? (specialized ? routerSelectK8RankedSpecializedPSO : routerSelectK8RankedPSO)
+            : nil
         Self.encodeRouterSelect(
             encoder,
             pso: ranked ?? (specialized ? routerSelectK8SpecializedPSO : routerSelectK8PSO),
@@ -382,7 +416,7 @@ final class MoE {
         pairs: [(serial: MTLComputePipelineState, ranked: MTLComputePipelineState)],
         device: MTLDevice, numExperts: Int, topK: Int
     ) -> Bool {
-        guard numExperts > 0, topK > 0 else { return false }
+        guard numExperts > 0, numExperts <= 512, topK > 0 else { return false }
         var state: UInt64 = 0xD1B5_4A32_D192_ED03 &+ UInt64(numExperts * 31 + topK)
         func unit() -> Float {
             state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
@@ -480,7 +514,7 @@ final class MoE {
                                 outIndices: MTLBuffer, outWeights: MTLBuffer,
                                 numExperts: UInt32, d: UInt32, topK: UInt32,
                                 rowCount: Int) -> Bool {
-        guard numExperts == realDecodeNumExperts, d == realDecodeD, topK == realDecodeTopK,
+        guard numExperts == realDecodeNumExperts, numExperts <= 512, d == realDecodeD, topK == realDecodeTopK,
               routerSelectK8RankedSpecializedPSO != nil,
               logits.length >= rowCount * Int(numExperts) * MemoryLayout<Float>.stride,
               let pipelines = routerRowsPSOs,
@@ -556,8 +590,9 @@ final class MoE {
         }
 
         if let encoder = commandBuffer.makeComputeCommandEncoder() {
-            let ranked = useSpecialized ? routerSelectK8RankedSpecializedPSO
-                : routerSelectK8RankedPSO
+            let ranked = numExperts <= 512
+                ? (useSpecialized ? routerSelectK8RankedSpecializedPSO : routerSelectK8RankedPSO)
+                : nil
             Self.encodeRouterSelect(
                 encoder,
                 pso: ranked ?? (useSpecialized ? routerSelectK8SpecializedPSO : routerSelectK8PSO),
@@ -661,10 +696,13 @@ final class MoE {
         var intermediate = f
         var expertCount = topK
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        let aligned4 = DequantInt4GEMV.alignedU32Enabled
+            && ((routedOffsets.gateWOff | routedOffsets.upWOff) & 3) == 0
+            && routedBlobs.allSatisfy { ($0.gpuAddress & 3) == 0 }
+        let spec = useRealDecodeConstants(d: d, f: f)
         encoder.setComputePipelineState(
-            useRealDecodeConstants(d: d, f: f)
-                ? phase1U16SpecializedPSO
-                : phase1U16PSO)
+            aligned4 ? (spec ? phase1U16SpecializedAligned4PSO : phase1U16Aligned4PSO)
+                     : (spec ? phase1U16SpecializedPSO : phase1U16PSO))
         encoder.setBuffer(routedArgBuffer, offset: 0, index: 0)
         for buffer in routedBlobs { encoder.useResource(buffer, usage: .read) }
         var offsets = routedOffsets
@@ -705,10 +743,13 @@ final class MoE {
         var expertCount = topK
         var active = activeCount
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        let aligned4 = DequantInt4GEMV.alignedU32Enabled
+            && ((routedOffsets.gateWOff | routedOffsets.upWOff) & 3) == 0
+            && routedBlobs.allSatisfy { ($0.gpuAddress & 3) == 0 }
+        let spec = useRealDecodeConstants(d: d, f: f)
         encoder.setComputePipelineState(
-            useRealDecodeConstants(d: d, f: f)
-                ? phase1SubsetU16SpecializedPSO
-                : phase1SubsetU16PSO)
+            aligned4 ? (spec ? phase1SubsetU16SpecializedAligned4PSO : phase1SubsetU16Aligned4PSO)
+                     : (spec ? phase1SubsetU16SpecializedPSO : phase1SubsetU16PSO))
         encoder.setBuffer(routedArgBuffer, offset: 0, index: 0)
         for slot in activeSlotIndices {
             encoder.useResource(routedBlobs[Int(slot)], usage: .read)
@@ -751,10 +792,13 @@ final class MoE {
         var dimension = d
         var intermediate = f
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        let aligned4 = DequantInt4GEMV.alignedU32Enabled
+            && (routedOffsets.downWOff & 3) == 0
+            && routedBlobs.allSatisfy { ($0.gpuAddress & 3) == 0 }
+        let spec = useRealDecodeConstants(d: d, f: f)
         encoder.setComputePipelineState(
-            useRealDecodeConstants(d: d, f: f)
-                ? phase2ReduceK8SpecializedPSO
-                : phase2ReduceK8PSO)
+            aligned4 ? (spec ? phase2ReduceK8SpecializedAligned4PSO : phase2ReduceK8Aligned4PSO)
+                     : (spec ? phase2ReduceK8SpecializedPSO : phase2ReduceK8PSO))
         encoder.setBuffer(routedArgBuffer, offset: 0, index: 0)
         for buffer in routedBlobs { encoder.useResource(buffer, usage: .read) }
         var offsets = routedOffsets
@@ -774,6 +818,14 @@ final class MoE {
         // `partial[8]` and `partial[9]` holding whatever the threadgroup
         // memory happened to contain while experts eight and nine were never
         // computed at all.
+        if useFastDecode {
+            // 4 SIMDs/TG, 2 output rows per SIMD (8 output rows per TG).
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (Int(d) + 7) / 8, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            encoder.endEncoding()
+            return
+        }
         let simdWidth = 32
         let threads = Int(topKExpertCount) * simdWidth
         precondition(threads <= phase2ReduceK8PSO.maxTotalThreadsPerThreadgroup,

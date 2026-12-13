@@ -479,6 +479,7 @@ public final class AppModel {
         var elapsedDecodeSeconds = 0.0
         var prefillDone = 0
         var prefillTotal = 0
+        var preparingToolCallPlaceholderID: String?
 
         init(conversationID: UUID, runtimeKey: AppLoadedRuntimeKey,
              modelProfileKey: String, scopedClient: any AppInferenceClient) {
@@ -3938,15 +3939,31 @@ public final class AppModel {
                 outputThinkingText += token.textDelta
                 handlingAnswerRun?.currentGenerationThinking += token.textDelta
             }
+        case .preparingToolCall:
+            handlingAnswerRun?.phase = .tools
+            if isSelectedRun { phase = .tools }
+            let current = conversationStore.outputFinishedToolActivityCount
+            var activities = conversationStore.outputToolActivities
+            if !activities[current...].contains(where: { $0.state == .running }) {
+                let placeholderID = UUID().uuidString
+                handlingAnswerRun?.preparingToolCallPlaceholderID = placeholderID
+                activities.append(AppToolActivity(
+                    id: placeholderID,
+                    name: "", title: "Using a tool", detail: "", state: .running, summary: ""))
+                conversationStore.outputToolActivities = activities
+            }
         case .toolCalls:
             // Calls reach the app through the answer runner, which runs them.
             break
         case .finished(let diagnostics):
+            removePreparingToolActivity()
             if isSelectedRun { visionTowerMappedBytes = diagnostics.visionTowerMappedBytes }
             finishSuccessfully(diagnostics)
         case .cancelled(let diagnostics):
+            removePreparingToolActivity()
             finishCancelled(diagnostics)
         case .failed(let appError, let partial):
+            removePreparingToolActivity()
             diagnostics = partial
             materializeServiceTranscript()
             finishWithError(appError)
@@ -4384,6 +4401,7 @@ public final class AppModel {
         case .inference(let inference):
             apply(inference)
         case .generationStarted(let round):
+            removePreparingToolActivity()
             handlingAnswerRun?.phase = .prefill
             if conversationStore.selectedConversationID == conversationID {
                 phase = .prefill
@@ -4408,11 +4426,16 @@ public final class AppModel {
             let current = conversationStore.outputFinishedToolActivityCount
             if let index = activities[current...].firstIndex(where: { $0.id == activity.id }) {
                 activities[index] = activity
+            } else if let placeholderID = handlingAnswerRun?.preparingToolCallPlaceholderID,
+                      let placeholder = activities[current...].firstIndex(where: { $0.id == placeholderID }) {
+                handlingAnswerRun?.preparingToolCallPlaceholderID = nil
+                activities[placeholder] = activity
             } else {
                 activities.append(activity)
             }
             conversationStore.outputToolActivities = activities
         case .toolRoundFinished(let round, let sources):
+            removePreparingToolActivity()
             conversationStore.outputToolRounds.append(round)
             conversationStore.outputFinishedToolActivityCount = conversationStore.outputToolActivities.count
             conversationStore.outputSources = sources
@@ -4421,6 +4444,7 @@ public final class AppModel {
             outputThinkingText = ""
             handlingAnswerRun?.currentGenerationThinking = ""
         case .retryingMalformedToolCall:
+            removePreparingToolActivity()
             outputText = ""
             conversationStore.outputToolActivities.append(AppToolActivity(
                 id: "retry-\(conversationStore.outputToolActivities.count)", name: "",
@@ -4439,7 +4463,18 @@ public final class AppModel {
         }
     }
 
+    private func removePreparingToolActivity() {
+        guard let placeholderID = handlingAnswerRun?.preparingToolCallPlaceholderID else { return }
+        handlingAnswerRun?.preparingToolCallPlaceholderID = nil
+        let current = conversationStore.outputFinishedToolActivityCount
+        var activities = conversationStore.outputToolActivities
+        guard let index = activities[current...].firstIndex(where: { $0.id == placeholderID }) else { return }
+        activities.remove(at: index)
+        conversationStore.outputToolActivities = activities
+    }
+
     private func finishCancelledWithoutDiagnostics() {
+        removePreparingToolActivity()
         guard let run = handlingAnswerRun, !run.hasHandledTerminalEvent else { return }
         run.hasHandledTerminalEvent = true
         if run.conversationID == conversationStore.selectedConversationID { error = .cancelled }

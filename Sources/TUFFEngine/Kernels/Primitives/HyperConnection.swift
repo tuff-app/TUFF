@@ -11,11 +11,16 @@ import Metal
 ///
 /// See `hyper_connection.metal` for the arithmetic and where each step sits.
 final class HyperConnection {
+    static let fuseInjectNormEnabled =
+        ProcessInfo.processInfo.environment["TUFF_HC_FUSE_INJECT_NORM"] != "off"
 
     private let lowRankSiluPSO: MTLComputePipelineState
     private let combinePSO: MTLComputePipelineState
     private let injectPSO: MTLComputePipelineState
+    private let injectAndNormPSO: MTLComputePipelineState
+    private let injectAndNormRowsPSO: MTLComputePipelineState
     private let downInjectPSO: MTLComputePipelineState
+    private let downInjectAligned4PSO: MTLComputePipelineState
     private let groupedNormRowsPSO: MTLComputePipelineState
     private let combineRowsPSO: MTLComputePipelineState
     private let injectRowsPSO: MTLComputePipelineState
@@ -23,6 +28,7 @@ final class HyperConnection {
     private let groupConstants: [MetalFunctionConstant]
     /// `hc_down_inject_splitk_rows` by row count, built on first use.
     private var downInjectRowsPSOs: [Int: MTLComputePipelineState] = [:]
+    private var downInjectRowsAligned4PSOs: [Int: MTLComputePipelineState] = [:]
 
     /// `groupSize` is the INT4 affine group of the model's projections, which
     /// `encodeDownInject` dequantizes.
@@ -37,8 +43,14 @@ final class HyperConnection {
         self.lowRankSiluPSO = try context.pipeline("hc_lowrank_silu_fp16")
         self.combinePSO = try context.pipeline("hc_combine_fp16")
         self.injectPSO = try context.pipeline("hc_inject_fp16")
+        self.injectAndNormPSO = try context.pipeline("hc_inject_and_norm_grouped_centered",
+            constants: [], maxTotalThreadsPerThreadgroup: 256)
+        self.injectAndNormRowsPSO = try context.pipeline("hc_inject_and_norm_grouped_centered_rows",
+            constants: [], maxTotalThreadsPerThreadgroup: 256)
         self.downInjectPSO = try context.pipeline("hc_down_inject_splitk",
             constants: groupConstants, maxTotalThreadsPerThreadgroup: 256)
+        self.downInjectAligned4PSO = try context.pipeline("hc_down_inject_splitk",
+            constants: groupConstants + [DequantInt4GEMV.aligned4Constant], maxTotalThreadsPerThreadgroup: 256)
         self.groupedNormRowsPSO = try context.pipeline("hc_grouped_norm_centered_rows")
         self.combineRowsPSO = try context.pipeline("hc_combine_rows_fp16")
         self.injectRowsPSO = try context.pipeline("hc_inject_rows_fp16")
@@ -135,14 +147,20 @@ final class HyperConnection {
                               streamCount: Int,
                               rowCount: Int) throws {
         precondition((1...8).contains(rowCount))
+        let aligned4 = DequantInt4GEMV.isAligned4(down.buffer, offset: Int(down.offset))
+            && (inject == nil || DequantInt4GEMV.isAligned4(inject!.buffer, offset: Int(inject!.offset)))
         let pipeline: MTLComputePipelineState
-        if let cached = downInjectRowsPSOs[rowCount] {
+        if aligned4, let cached = downInjectRowsAligned4PSOs[rowCount] {
+            pipeline = cached
+        } else if !aligned4, let cached = downInjectRowsPSOs[rowCount] {
             pipeline = cached
         } else {
+            let extra = aligned4 ? [DequantInt4GEMV.aligned4Constant] : []
             pipeline = try context.pipeline("hc_down_inject_splitk_rows",
-                constants: groupConstants + [MetalFunctionConstant(index: 32, value: .uint32(UInt32(rowCount)))],
+                constants: groupConstants + [MetalFunctionConstant(index: 32, value: .uint32(UInt32(rowCount)))] + extra,
                 maxTotalThreadsPerThreadgroup: 256)
-            downInjectRowsPSOs[rowCount] = pipeline
+            if aligned4 { downInjectRowsAligned4PSOs[rowCount] = pipeline }
+            else { downInjectRowsPSOs[rowCount] = pipeline }
         }
         guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
         enc.setComputePipelineState(pipeline)
@@ -194,7 +212,9 @@ final class HyperConnection {
                           stackedWidth: Int,
                           streamCount: Int) {
         guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
-        enc.setComputePipelineState(downInjectPSO)
+        let aligned4 = DequantInt4GEMV.isAligned4(down.buffer, offset: Int(down.offset))
+            && (inject == nil || DequantInt4GEMV.isAligned4(inject!.buffer, offset: Int(inject!.offset)))
+        enc.setComputePipelineState(aligned4 ? downInjectAligned4PSO : downInjectPSO)
         enc.setBuffer(down.buffer, offset: Int(down.offset), index: 0)
         enc.setBuffer(down.buffer, offset: Int(down.scaleOffset), index: 1)
         enc.setBuffer(down.buffer, offset: Int(down.biasOffset), index: 2)
@@ -285,6 +305,71 @@ final class HyperConnection {
         enc.setBytes(&groups, length: MemoryLayout<UInt32>.size, index: 4)
         enc.setBytes(&scale, length: MemoryLayout<Float>.size, index: 5)
         dispatch(enc, pipeline: injectPSO, threads: hiddenSize * streamCount)
+        enc.endEncoding()
+    }
+
+    /// Fused `encodeInject` + `RMSNorm.encodeBF16WGroupedCentered` for one token.
+    func encodeInjectAndGroupedNorm(commandBuffer: MTLCommandBuffer,
+                                    hyper: MTLBuffer,
+                                    branch: MTLBuffer, branchOffset: Int = 0,
+                                    injectionRaw: MTLBuffer,
+                                    weight: MTLBuffer, weightOffset: Int,
+                                    out: MTLBuffer,
+                                    hiddenSize: Int,
+                                    streamCount: Int,
+                                    eps: Float) {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+        enc.setComputePipelineState(injectAndNormPSO)
+        enc.setBuffer(hyper, offset: 0, index: 0)
+        enc.setBuffer(branch, offset: branchOffset, index: 1)
+        enc.setBuffer(injectionRaw, offset: 0, index: 2)
+        enc.setBuffer(weight, offset: weightOffset, index: 3)
+        enc.setBuffer(out, offset: 0, index: 4)
+        var d = UInt32(hiddenSize)
+        var epsVar = eps
+        var groups = UInt32(streamCount)
+        var scale = 1.0 / Float(streamCount)
+        enc.setBytes(&d, length: 4, index: 5)
+        enc.setBytes(&epsVar, length: 4, index: 6)
+        enc.setBytes(&groups, length: 4, index: 7)
+        enc.setBytes(&scale, length: 4, index: 8)
+        let width = min(injectAndNormPSO.maxTotalThreadsPerThreadgroup, 256)
+        precondition(width == 256, "inject+grouped norm needs 256-thread threadgroups")
+        enc.dispatchThreadgroups(MTLSize(width: streamCount, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+        enc.endEncoding()
+    }
+
+    /// Fused `encodeInjectRows` + `encodeGroupedNormRows` for speculative verify.
+    func encodeInjectAndGroupedNormRows(commandBuffer: MTLCommandBuffer,
+                                        hyper: MTLBuffer,
+                                        branch: MTLBuffer,
+                                        injectionRaw: MTLBuffer,
+                                        weight: MTLBuffer, weightOffset: Int,
+                                        out: MTLBuffer,
+                                        hiddenSize: Int,
+                                        streamCount: Int,
+                                        rowCount: Int,
+                                        eps: Float) {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+        enc.setComputePipelineState(injectAndNormRowsPSO)
+        enc.setBuffer(hyper, offset: 0, index: 0)
+        enc.setBuffer(branch, offset: 0, index: 1)
+        enc.setBuffer(injectionRaw, offset: 0, index: 2)
+        enc.setBuffer(weight, offset: weightOffset, index: 3)
+        enc.setBuffer(out, offset: 0, index: 4)
+        var d = UInt32(hiddenSize)
+        var epsVar = eps
+        var groups = UInt32(streamCount)
+        var scale = 1.0 / Float(streamCount)
+        enc.setBytes(&d, length: 4, index: 5)
+        enc.setBytes(&epsVar, length: 4, index: 6)
+        enc.setBytes(&groups, length: 4, index: 7)
+        enc.setBytes(&scale, length: 4, index: 8)
+        let width = min(injectAndNormRowsPSO.maxTotalThreadsPerThreadgroup, 256)
+        precondition(width == 256, "inject+grouped norm rows need 256-thread threadgroups")
+        enc.dispatchThreadgroups(MTLSize(width: streamCount, height: rowCount, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
         enc.endEncoding()
     }
 

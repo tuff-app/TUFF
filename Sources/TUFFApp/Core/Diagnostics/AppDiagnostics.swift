@@ -162,6 +162,8 @@ public enum AppInferenceEvent: Equatable, Sendable {
     case memorySample
     case token(AppTokenEvent)
     case thinking(AppTokenEvent)
+    /// The model opened a tool call and is still writing its arguments.
+    case preparingToolCall
     /// Calls the model made, emitted before `.finished`. The calls are
     /// complete and parsed; nothing has been executed.
     case toolCalls([AppToolCall])

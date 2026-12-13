@@ -222,6 +222,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     /// output unchanged. `TUFF_PREFILL_READAHEAD=off` turns it off.
     private let prefillReadsAhead =
         ProcessInfo.processInfo.environment["TUFF_PREFILL_READAHEAD"] != "off"
+    private static let prefillWholeLayerReadAhead =
+        ProcessInfo.processInfo.environment["TUFF_PREFILL_WHOLE_LAYER_READAHEAD"] != "off"
 
     /// Prefill lookahead: layer L+1's router output for every prompt row.
     private var prefillLookaheadRoutes: (ids: MTLBuffer, weights: MTLBuffer)?
@@ -321,6 +323,16 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     private static let rdadviseAdaptiveByteCap: UInt64 = 384 * 1_048_576
     private static let rdadviseAdaptiveSlowCallNanos: UInt64 = 1_000_000
     private static let prefillRoutedTileSchedulerConfig = PrefillRoutedTileSchedulerConfig()
+    private static let prefillNgramBatch =
+        ProcessInfo.processInfo.environment["TUFF_PREFILL_NGRAM_BATCH"] != "off"
+    private static let prefillMappedPipeline =
+        ProcessInfo.processInfo.environment["TUFF_PREFILL_MAPPED_PIPELINE"] != "off"
+    private static let prefillMappedTileExperts = max(
+        8, min(128, Int(ProcessInfo.processInfo.environment["TUFF_PREFILL_MAPPED_TILE_EXPERTS"] ?? "") ?? 32))
+    private static let prefillChainTail =
+        ProcessInfo.processInfo.environment["TUFF_PREFILL_CHAIN_TAIL"] != "off"
+    private static let verifyAsyncReadAhead =
+        ProcessInfo.processInfo.environment["TUFF_VERIFY_ASYNC_READAHEAD"] != "off"
 
     /// Per-layer `router.scale * D^-0.5` pre-folded into one BF16 buffer
     /// allocation per layer. ~168 KB total at 30 layers × 2816 BF16 — bounded
@@ -2197,6 +2209,15 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         // prompt is timed as prefill.
         prefillClock.active = speculativeTargetTokens == nil
         defer { prefillClock.active = false }
+        if speculativeTargetTokens == nil, let profiler = GPUOpProfiler.shared {
+            profiler.install(device: ctx.device, queue: ctx.queue)
+            profiler.beginStep()
+        }
+        defer {
+            if speculativeTargetTokens == nil {
+                GPUOpProfiler.shared?.endStep(kind: "prefill \(tokens.count) tok")
+            }
+        }
         let kvPosition = kv?.position ?? 0
         guard kvPosition == startPosition else {
             throw PrefillError.chunkedUnsupported(
@@ -2213,7 +2234,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 "chunked prefill token count \(tokens.count) exceeds scratch chunk size \(scratch.layout.chunkTokens)")
         }
         let ngramGather = startNgramGather(tokens: tokens)
-        defer { ngramGather?.wait() }
+        defer {
+            ngramGather?.wait()
+            model.cancelRoutedExpertReadAhead()
+        }
         if let kv, kv.fp16RingEnabled, let ringLayer = (0..<cfg.numLayers).first(where: {
             kv.ringCapacity(layer: $0) > 0
         }) {
@@ -2379,8 +2403,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                   xStrideElements: Int,
                                   yStrideElements: Int) {
             // Every dense projection of two or more tokens with contiguous rows
-            // takes the MPP path; a shape MPP cannot tile falls through to the
-            // QMM below.
+            // takes the MPP path.
             if PrefillBatchingPolicy.batchesProjections(
                    tokenCount: tokenCount,
                    speculativeVerification: isSpeculativeVerification),
@@ -2677,10 +2700,34 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         // What a pipelined verification layer's routed buffers read (tile
         // fetches, argument and metadata buffers), held until the block ends.
         var verifyRetained: [Any] = []
+        // Previous layer's routed buffers when normal prefill chains `tailCB`
+        // into layer L+1's attention CB; drained right after L+1's CB commits.
+        var prefillPrevInFlight: [MTLCommandBuffer] = []
+        var prefillPrevRetained: [Any] = []
         // A throw leaves nothing reading freed scratch.
         defer {
+            for buffer in prefillPrevInFlight { waitUntilCompleted(buffer) }
+            withExtendedLifetime(prefillPrevRetained) {}
             for buffer in verifyInFlight { waitUntilCompleted(buffer) }
             withExtendedLifetime(verifyRetained) {}
+        }
+        func drainPrefillPrevLayer() throws {
+            guard !prefillPrevInFlight.isEmpty else { return }
+            let buffers = prefillPrevInFlight
+            let retained = prefillPrevRetained
+            prefillPrevInFlight.removeAll(keepingCapacity: true)
+            prefillPrevRetained.removeAll(keepingCapacity: true)
+            var firstError: Error?
+            withExtendedLifetime(retained) {
+                for buffer in buffers {
+                    do {
+                        try waitForCompletion(buffer)
+                    } catch {
+                        if firstError == nil { firstError = error }
+                    }
+                }
+            }
+            if let firstError { throw firstError }
         }
         func finishStagedDenseChunkLayer(_ layer: Int) throws {
             guard model.stagesDenseLayers || debugChunkLayerSink != nil else {
@@ -2708,6 +2755,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             if cfg.feedForwardKind == .mixtureOfExperts {
                 model.beginOpeningRoutedExpertStreamer(layer: L)
             }
+            if model.stagesDenseLayers {
+                try drainPrefillPrevLayer()
+            }
             try model.prepareDenseLayer(L)
             let views = layerViews[L]
             let isLinear = cfg.layerIsLinear(L)
@@ -2723,16 +2773,147 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 // dilated convolution sees the same window a sequential decode
                 // would.
                 if cfg.ngramEmbedding.isEnabled, L == cfg.ngramEmbedding.layer {
-                    let stride = D * streams * MemoryLayout<Float16>.stride
                     let rows = try ngramGather!.values()
                     let width = cfg.ngramEmbedding.embedDim
-                    for index in tokens.indices.map({ $0 - tokens.startIndex }) {
-                        try encodeNgramPLE(cb, layer: L,
-                                           gathered: rows[(index * width)..<((index + 1) * width)],
-                                           residual: scratch.hidden,
-                                           residualOffset: index * stride,
-                                           embeddingStaging: scratch.ngramEmbedding,
-                                           embeddingRow: index)
+                    let stacked = D * streams
+                    let canBatchNgram = Self.prefillNgramBatch
+                        && !isSpeculativeVerification
+                        && t >= 2
+                        && prefillHyperConnection != nil
+                        && ngramPLE != nil
+                        && pleConvHistory != nil
+                        && scratch.ngramEmbedding.length >= rows.count * MemoryLayout<Float16>.stride
+                    if canBatchNgram,
+                       let ple = ngramPLE,
+                       let hc = prefillHyperConnection,
+                       let history = pleConvHistory {
+                        let ngram = cfg.ngramEmbedding
+                        let capacity = scratch.ngramEmbedding.length / MemoryLayout<Float16>.stride
+                        scratch.ngramEmbedding.contents().withMemoryRebound(
+                            to: Float16.self, capacity: capacity
+                        ) { destination in
+                            rows.withUnsafeBufferPointer { source in
+                                if let base = source.baseAddress {
+                                    destination.update(from: base, count: rows.count)
+                                }
+                            }
+                        }
+                        // Reuse dead prefill scratch buffers (zero extra RAM):
+                        // normed = keys [t, S*D], hcMixed = values [t, D],
+                        // hcMixUp = queries [t, S*D], h1 = gated [t, S*D],
+                        // h2 = normedConv [t, S*D], denseX = convOut [t, S*D].
+                        // Keep the exact FP32 factored GEMV arithmetic decode
+                        // uses for both n-gram projections so residual and conv
+                        // history stay bit-identical to token-by-token decode.
+                        func encodeNgramGEMV(_ weights: TensorView,
+                                             x: MTLBuffer, y: MTLBuffer,
+                                             rows: Int, columns: Int) {
+                            let half = MemoryLayout<Float16>.stride
+                            var offset = 0
+                            while offset < t {
+                                let count = min(DequantInt4GEMV.maximumSharedRows, t - offset)
+                                let xOff = offset * columns * half
+                                let yOff = offset * rows * half
+                                if count >= 2,
+                                   int4.encodeRows(commandBuffer: cb,
+                                                   weights: weights.buffer,
+                                                   weightsOffset: Int(weights.offset),
+                                                   scales: weights.buffer,
+                                                   scalesOffset: Int(weights.scaleOffset),
+                                                   biases: weights.buffer,
+                                                   biasesOffset: Int(weights.biasOffset),
+                                                   x: x, xOffset: xOff, xStride: columns,
+                                                   y: y, yOffset: yOff, yStride: rows,
+                                                   m: UInt32(rows), n: UInt32(columns),
+                                                   rowCount: count) {
+                                    offset += count
+                                } else {
+                                    int4.encode(commandBuffer: cb,
+                                                weights: weights.buffer,
+                                                weightsOffset: Int(weights.offset),
+                                                scales: weights.buffer,
+                                                scalesOffset: Int(weights.scaleOffset),
+                                                biases: weights.buffer,
+                                                biasesOffset: Int(weights.biasOffset),
+                                                x: x, xOffset: xOff,
+                                                y: y, yOffset: yOff,
+                                                m: UInt32(rows), n: UInt32(columns))
+                                    offset += 1
+                                }
+                            }
+                        }
+                        let keyProjection = try model.ngramKeyProjection(layer: L)
+                        encodeNgramGEMV(keyProjection, x: scratch.ngramEmbedding, y: scratch.normed,
+                                        rows: stacked, columns: width)
+                        let keyNorm = try model.ngramKeyNorm(layer: L)
+                        hc.encodeGroupedCenteredNorm(commandBuffer: cb,
+                                                     x: scratch.normed,
+                                                     weight: keyNorm.buffer,
+                                                     weightOffset: Int(keyNorm.offset),
+                                                     out: scratch.normed,
+                                                     tokens: t, hiddenSize: D,
+                                                     streamCount: streams, eps: 1e-6)
+                        let valueProjection = try model.ngramValueProjection(layer: L)
+                        encodeNgramGEMV(valueProjection, x: scratch.ngramEmbedding, y: scratch.hcMixed,
+                                        rows: D, columns: width)
+                        let queryNorm = try model.ngramQueryNorm(layer: L)
+                        hc.encodeGroupedCenteredNorm(commandBuffer: cb,
+                                                     x: scratch.hidden,
+                                                     weight: queryNorm.buffer,
+                                                     weightOffset: Int(queryNorm.offset),
+                                                     out: scratch.hcMixUp,
+                                                     tokens: t, hiddenSize: D,
+                                                     streamCount: streams, eps: 1e-6)
+                        ple.encodeGateValuesRows(commandBuffer: cb,
+                                                 keys: scratch.normed,
+                                                 queries: scratch.hcMixUp,
+                                                 values: scratch.hcMixed,
+                                                 out: scratch.h1,
+                                                 tokens: t, hiddenSize: D,
+                                                 streamCount: streams)
+                        let convNorm = try model.ngramConvNorm(layer: L)
+                        hc.encodeGroupedCenteredNorm(commandBuffer: cb,
+                                                     x: scratch.h1,
+                                                     weight: convNorm.buffer,
+                                                     weightOffset: Int(convNorm.offset),
+                                                     out: scratch.h2,
+                                                     tokens: t, hiddenSize: D,
+                                                     streamCount: streams, eps: 1e-6)
+                        let historyRows = (ngram.convKernelSize - 1) * ngram.ngramSize + 1
+                        let convWeight = try model.ngramConv1D(layer: L)
+                        ple.encodeDepthwiseConvPrefill(commandBuffer: cb,
+                                                       history: history,
+                                                       current: scratch.h2,
+                                                       weight: convWeight.buffer,
+                                                       weightOffset: Int(convWeight.offset),
+                                                       out: scratch.denseX,
+                                                       tokens: t, width: stacked,
+                                                       taps: ngram.convKernelSize,
+                                                       dilation: ngram.ngramSize,
+                                                       historyLength: historyRows)
+                        ple.encodeHistoryUpdate(commandBuffer: cb,
+                                                history: history,
+                                                current: scratch.h2,
+                                                tokens: t, width: stacked,
+                                                length: historyRows)
+                        elementwise!.encodeResidualAdd(commandBuffer: cb,
+                                                       hidden: scratch.hidden,
+                                                       delta: scratch.h1,
+                                                       count: t * stacked)
+                        elementwise!.encodeResidualAdd(commandBuffer: cb,
+                                                       hidden: scratch.hidden,
+                                                       delta: scratch.denseX,
+                                                       count: t * stacked)
+                    } else {
+                        let stride = D * streams * MemoryLayout<Float16>.stride
+                        for index in tokens.indices.map({ $0 - tokens.startIndex }) {
+                            try encodeNgramPLE(cb, layer: L,
+                                               gathered: rows[(index * width)..<((index + 1) * width)],
+                                               residual: scratch.hidden,
+                                               residualOffset: index * stride,
+                                               embeddingStaging: scratch.ngramEmbedding,
+                                               embeddingRow: index)
+                        }
                     }
                 }
                 // The two hyper-connection modules carry the only norms in the
@@ -3482,32 +3663,40 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         topK: UInt32(cfg.topKExperts))
                 }
             } else {
-            prefillRouter.encodeGemma4Block(
-                        commandBuffer: cb,
-                        weights: views.router!.buffer,
-                        weightsOffset: Int(views.router!.offset),
-                        scales: views.router!.buffer,
-                        scalesOffset: Int(views.router!.scaleOffset),
-                        biases: views.router!.buffer,
-                        biasesOffset: Int(views.router!.biasOffset),
-                        hidden: cfg.ffnSandwichNorms ? scratch.routerX : ffnInput,
-                        effectiveScale: effectiveScaleBuffers[L],
-                        perExpertScale: perExpertScale.buffer,
-                        perExpertScaleOffset: perExpertScale.offset,
-                        outIndices: scratch.routeIDs,
-                        outWeights: scratch.routeWeights,
-                        queryCount: UInt32(t),
-                        numExperts: UInt32(cfg.numExperts),
-                        d: UInt32(D),
-                        topK: UInt32(cfg.topKExperts),
-                        hiddenStrideElements: UInt32(D))
+                prefillRouter.encodeGemma4Block(
+                    commandBuffer: cb,
+                    weights: views.router!.buffer,
+                    weightsOffset: Int(views.router!.offset),
+                    scales: views.router!.buffer,
+                    scalesOffset: Int(views.router!.scaleOffset),
+                    biases: views.router!.buffer,
+                    biasesOffset: Int(views.router!.biasOffset),
+                    hidden: cfg.ffnSandwichNorms ? scratch.routerX : ffnInput,
+                    effectiveScale: effectiveScaleBuffers[L],
+                    perExpertScale: perExpertScale.buffer,
+                    perExpertScaleOffset: perExpertScale.offset,
+                    outIndices: scratch.routeIDs,
+                    outWeights: scratch.routeWeights,
+                    queryCount: UInt32(t),
+                    numExperts: UInt32(cfg.numExperts),
+                    d: UInt32(D),
+                    topK: UInt32(cfg.topKExperts),
+                    hiddenStrideElements: UInt32(D))
             }
             // Prefill lookahead: layer L+1's router over this layer's input
             // predicts which experts the next layer reads, so those reads go
-            // to the file cache while this layer's tiles run. See
-            // `prefillReadsAhead`.
+            // to the file cache while this layer's tiles run. On large chunks
+            // where almost every expert in layer L+1 will be routed anyway
+            // (t * topK >= 4 * numExperts), skip the lookahead router and read
+            // the whole next layer sequentially in disk order instead.
+            let wholeLayerLookahead = Self.prefillWholeLayerReadAhead
+                && prefillReadsAhead
+                && !isSpeculativeVerification
+                && !model.stagesDenseLayers
+                && L + 1 < cfg.numLayers
+                && t * cfg.topKExperts >= 4 * cfg.numExperts
             var prefillLookahead: (ids: MTLBuffer, weights: MTLBuffer)?
-            if prefillReadsAhead, !isSpeculativeVerification || pipelinesVerifyRouted,
+            if !wholeLayerLookahead, prefillReadsAhead, !isSpeculativeVerification || pipelinesVerifyRouted,
                !model.stagesDenseLayers, L + 1 < cfg.numLayers,
                let nextRouter = try? model.router(layer: L + 1),
                let buffers = prefillLookaheadBuffers(ids: scratch.routeIDs, weights: scratch.routeWeights) {
@@ -3554,24 +3743,30 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                 topK: UInt32(cfg.topKExperts))
                         }
                     } else {
-                    prefillRouter.encodeGemma4Block(
-                        commandBuffer: cb,
-                        weights: nextRouter.buffer, weightsOffset: Int(nextRouter.offset),
-                        scales: nextRouter.buffer, scalesOffset: Int(nextRouter.scaleOffset),
-                        biases: nextRouter.buffer, biasesOffset: Int(nextRouter.biasOffset),
-                        hidden: cfg.ffnSandwichNorms ? scratch.routerX : ffnInput,
-                        effectiveScale: effectiveScaleBuffers[L + 1],
-                        perExpertScale: nextScale.buffer, perExpertScaleOffset: nextScale.offset,
-                        outIndices: buffers.ids, outWeights: buffers.weights,
-                        queryCount: UInt32(t), numExperts: UInt32(cfg.numExperts),
-                        d: UInt32(D), topK: UInt32(cfg.topKExperts),
-                        hiddenStrideElements: UInt32(D))
+                        prefillRouter.encodeGemma4Block(
+                            commandBuffer: cb,
+                            weights: nextRouter.buffer, weightsOffset: Int(nextRouter.offset),
+                            scales: nextRouter.buffer, scalesOffset: Int(nextRouter.scaleOffset),
+                            biases: nextRouter.buffer, biasesOffset: Int(nextRouter.biasOffset),
+                            hidden: cfg.ffnSandwichNorms ? scratch.routerX : ffnInput,
+                            effectiveScale: effectiveScaleBuffers[L + 1],
+                            perExpertScale: nextScale.buffer, perExpertScaleOffset: nextScale.offset,
+                            outIndices: buffers.ids, outWeights: buffers.weights,
+                            queryCount: UInt32(t), numExperts: UInt32(cfg.numExperts),
+                            d: UInt32(D), topK: UInt32(cfg.topKExperts),
+                            hiddenStrideElements: UInt32(D))
                     }
                 }
                 prefillLookahead = buffers
             }
 
                     cb.commit()
+                    do {
+                        try drainPrefillPrevLayer()
+                    } catch {
+                        waitUntilCompleted(cb)
+                        throw error
+                    }
                     try waitForCompletion(cb)
 
                     let routeCount = t * cfg.topKExperts
@@ -3591,7 +3786,30 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                                    weights: routeWeights,
                                                                    queryCount: t,
                                                                    topK: cfg.topKExperts)
-                    func readAheadNextLayer() throws {
+                    // A mapped layer binds its experts where they lie, so a
+                    // pipelined tile can take many experts without conflicting
+                    // on cache slots.
+                    let verifyMapsExperts = try pipelinesVerifyRouted
+                        && model.routedExpertsAreMapped(layer: L)
+                    let prefillMapsBatched = try !isSpeculativeVerification
+                        && !model.stagesDenseLayers
+                        && Self.prefillMappedPipeline
+                        && routedPhaseObserver == nil
+                        && PrefillBatchingPolicy.batchesRoutedExperts(
+                            tokenCount: tokens.count,
+                            speculativeVerification: false)
+                        && prefillBatchedRouted != nil
+                        && prefillBatchedRoutedScratch != nil
+                        && model.routedExpertsAreMapped(layer: L)
+                    func readAheadNextLayer(lowPriority: Bool = true) throws {
+                        if wholeLayerLookahead {
+                            let offsets = model.routedExpertPhysicalOffsets(layer: L + 1)
+                            let ordered = (0..<cfg.numExperts).sorted { offsets[$0] < offsets[$1] }
+                            try model.readAheadRoutedExperts(
+                                layer: L + 1, experts: ordered,
+                                lowPriority: lowPriority)
+                            return
+                        }
                         guard let prefillLookahead, !isSpeculativeVerification || verifyReadsAheadNow else { return }
                         let predictedPtr = prefillLookahead.ids.contents()
                             .bindMemory(to: UInt32.self, capacity: routeCount)
@@ -3606,27 +3824,26 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         })
                         let offsets = model.routedExpertPhysicalOffsets(layer: L + 1)
                         let ordered = predicted.sorted { offsets[$0] < offsets[$1] }
-                        if pipelinesVerifyRouted, try model.routedExpertsAreMapped(layer: L + 1) {
-                            // Mapped: ask storage to start the reads and go on.
+                        if pipelinesVerifyRouted,
+                           try model.routedExpertsAreMapped(layer: L + 1) {
+                            // Mapped verification: ask storage to start the reads and go on.
                             try model.adviseAllRoutedExperts(layer: L + 1, experts: ordered)
                             return
                         }
                         try model.readAheadRoutedExperts(
                             layer: L + 1, experts: ordered,
-                            lowPriority: true)
+                            lowPriority: lowPriority)
                     }
                     // A pipelined verification layer reads ahead after its own
-                    // fetches, as decode's lookahead does: started together,
-                    // the two split the SSD and this layer waits longer.
-                    if !pipelinesVerifyRouted { try readAheadNextLayer() }
-                    // A mapped layer binds its experts where they lie, so a
-                    // pipelined verification tile can take every expert the
-                    // kernel binds and no tile waits for another.
-                    let verifyMapsExperts = try pipelinesVerifyRouted
-                        && model.routedExpertsAreMapped(layer: L)
+                    // fetches. Normal prefill starts background read-ahead for
+                    // layer L+1 at low priority right away so GPU command-buffer
+                    // submission never stalls behind high-priority page fills.
+                    if !pipelinesVerifyRouted { try readAheadNextLayer(lowPriority: true) }
                     let schedulerConfig = Self.prefillRoutedTileSchedulerConfig
                     let routeTileExpertCount: Int
-                    if let slotCount = model.routedExpertCacheSlotCount(layer: L) {
+                    if prefillMapsBatched {
+                        routeTileExpertCount = 16
+                    } else if let slotCount = model.routedExpertCacheSlotCount(layer: L) {
                         guard schedulerConfig.fitsSlotBudget(slotCount: slotCount) else {
                             throw PrefillError.chunkedUnsupported(
                                 "prefill routed tile depth \(schedulerConfig.maxPendingDepth) with \(schedulerConfig.tileExperts) experts/tile needs \((schedulerConfig.maxPendingDepth + 1) * schedulerConfig.tileExperts) slots, has \(slotCount)")
@@ -3638,12 +3855,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         routeTileExpertCount = verifyMapsExperts
                             ? MoEVerifyRows.maxTileExperts : schedulerConfig.tileExperts
                     }
-                    // A pipelined verification layer puts the experts already
-                    // in memory first, so their work reaches the GPU while the
-                    // rest are read.
+                    // Mapped layers put experts already in memory first, so
+                    // their tiles run on the GPU while misses fault in from SSD.
                     var expertSortKeys = model.routedExpertPhysicalOffsets(layer: L)
                     var verifyMissing: Set<Int> = []
-                    if verifyMapsExperts {
+                    if verifyMapsExperts || prefillMapsBatched {
                         verifyMissing = Set(try model.uncachedRoutedExperts(
                             layer: L, experts: Array(Set(routeIDs.map { Int($0) })),
                             probes: Self.verifyResidencyProbes))
@@ -3671,15 +3887,13 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     if let sharedProj = sharedExpertProjections[L] {
                     if sharedGateBeforeHalf {
                         let view = sharedProj.scalarGate!
-                        for row in 0..<t {
-                            int8ScalarGate!.encode(commandBuffer: sharedCB,
-                                weights: view.buffer, weightsOffset: Int(view.offset),
-                                scales: view.buffer, scalesOffset: Int(view.scaleOffset),
-                                biases: view.buffer, biasesOffset: Int(view.biasOffset),
-                                x: ffnInput, xOffset: row * D * 2,
-                                y: scratch.sharedScalarGate, yOffset: row * 2,
-                                m: 1, n: UInt32(D))
-                        }
+                        int8ScalarGate!.encodeScalarGateRows(
+                            commandBuffer: sharedCB,
+                            weights: view.buffer, weightsOffset: Int(view.offset),
+                            scales: view.buffer, scalesOffset: Int(view.scaleOffset),
+                            biases: view.buffer, biasesOffset: Int(view.biasOffset),
+                            x: ffnInput, y: scratch.sharedScalarGate,
+                            rows: UInt32(t), n: UInt32(D), xStride: UInt32(D))
                     }
                     try prefillSharedExpert.encodeBlock(commandBuffer: sharedCB,
                                                         x: cfg.ffnSandwichNorms
@@ -3711,33 +3925,24 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                eps: eps)
                     } else if cfg.sharedExpertGated && !sharedGateBeforeHalf {
                         // out = sigmoid(shared_expert_gate(moeX)) * shared_mlp(moeX),
-                        // per chunk row.
+                        // batched across all chunk rows in two dispatches.
                         let gateView = sharedProj.scalarGate!
-                        let halfBytes = MemoryLayout<Float16>.stride
-                        for row in 0..<t {
-                            int8ScalarGate!.encode(
-                                commandBuffer: sharedCB,
-                                weights: gateView.buffer,
-                                weightsOffset: Int(gateView.offset),
-                                scales: gateView.buffer,
-                                scalesOffset: Int(gateView.scaleOffset),
-                                biases: gateView.buffer,
-                                biasesOffset: Int(gateView.biasOffset),
-                                x: ffnInput,
-                                xOffset: row * D * halfBytes,
-                                y: scratch.sharedScalarGate,
-                                yOffset: row * halfBytes,
-                                m: 1, n: UInt32(D))
-                        }
-                        for row in 0..<t {
-                            elementwise!.encodeSigmoidScalarMul(
-                                commandBuffer: sharedCB,
-                                y: scratch.h1,
-                                yOffset: row * D * halfBytes,
-                                gate: scratch.sharedScalarGate,
-                                gateOffset: row * halfBytes,
-                                count: D)
-                        }
+                        int8ScalarGate!.encodeScalarGateRows(
+                            commandBuffer: sharedCB,
+                            weights: gateView.buffer,
+                            weightsOffset: Int(gateView.offset),
+                            scales: gateView.buffer,
+                            scalesOffset: Int(gateView.scaleOffset),
+                            biases: gateView.buffer,
+                            biasesOffset: Int(gateView.biasOffset),
+                            x: ffnInput,
+                            y: scratch.sharedScalarGate,
+                            rows: UInt32(t), n: UInt32(D), xStride: UInt32(D))
+                        elementwise!.encodeSigmoidScalarMulRows(
+                            commandBuffer: sharedCB,
+                            y: scratch.h1,
+                            gate: scratch.sharedScalarGate,
+                            rows: t, width: D)
                     }
                     }
                     sharedCB.commit()
@@ -3757,6 +3962,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     var sharedInFlight: MTLCommandBuffer? = pipelinesVerifyRouted ? nil : sharedCB
                     if pipelinesVerifyRouted { verifyInFlight.append(sharedCB) }
                     var pendingTiles: [PendingPrefillTile] = []
+                    var mappedPendingCBs: [MTLCommandBuffer] = []
                     let metadata: PrefillGroupedRoutedMoEStreamedMetadataBuffers
                     do {
                     try routedPhaseObserver?(.sharedSubmitted(layer: L))
@@ -3792,8 +3998,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     // away; the rest of the layer's go to the file cache in the
                     // background, in tile order, so later fetches copy from
                     // memory and the SSD keeps several reads in flight.
-                    if prefillReadsAhead, routes.tiles.count > 1,
-                       !isSpeculativeVerification || pipelinesVerifyRouted {
+                    let mappedResidentCount = prefillMapsBatched
+                        ? routes.groups.prefix { !verifyMissing.contains(Int($0.expert)) }.count
+                        : 0
+                    if prefillReadsAhead, !prefillMapsBatched,
+                       !isSpeculativeVerification || pipelinesVerifyRouted,
+                       routes.tiles.count > 1 {
                         let firstTile = Int(routes.tiles[0].groupCount)
                         try model.readAheadRoutedExperts(
                             layer: L, experts: routes.groups.dropFirst(firstTile).map { Int($0.expert) })
@@ -3834,8 +4044,77 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                             }
                         }
                     }
+                    if prefillMapsBatched,
+                       let batchedRouted = prefillBatchedRouted,
+                       let batchedScratch = prefillBatchedRoutedScratch {
+                        // Mapped experts live in read-only mmap pages (no cache
+                        // slots to conflict on), so every tile can be fetched
+                        // and committed in sequence without draining the GPU
+                        // between tiles. Submit all resident experts first so
+                        // the GPU stays busy while missing experts read ahead
+                        // asynchronously in the background.
+                        let tileSize = Self.prefillMappedTileExperts
+                        let residentSpan = routes.groups.prefix(mappedResidentCount)
+                        let missingSpan = routes.groups.dropFirst(mappedResidentCount)
+                        // Start background read-ahead for missing experts past
+                        // the first missing tile (or all missing experts while
+                        // resident experts run on GPU), avoiding blocking
+                        // F_RDADVISE and double-reading tile 0.
+                        if prefillReadsAhead && !missingSpan.isEmpty {
+                            let aheadStart = residentSpan.isEmpty
+                                ? min(tileSize, missingSpan.count)
+                                : 0
+                            let ahead = missingSpan.dropFirst(aheadStart)
+                            if !ahead.isEmpty {
+                                try model.readAheadRoutedExperts(
+                                    layer: L, experts: ahead.map { Int($0.expert) })
+                            }
+                        }
+                        for (spanIndex, span) in [residentSpan, missingSpan].enumerated() where !span.isEmpty {
+                            var cursor = span.startIndex
+                            while cursor < span.endIndex {
+                                let end = min(cursor + tileSize, span.endIndex)
+                                let part = span[cursor..<end]
+                                cursor = end
+                                try Task.checkCancellation()
+                                let readStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                                let views: [TensorView]
+                                if spanIndex == 0 {
+                                    // Already verified resident above: bind straight
+                                    // to mmap buffers without re-probing.
+                                    let plan = model.mappedRoutedExpertPlan(
+                                        layer: L, experts: part.map { Int($0.expert) }, missing: [])
+                                    views = try model.routedExpertBuffers(for: plan)
+                                } else {
+                                    // Fresh residency check per tile so experts
+                                    // already pulled in by read-ahead are zero-cost hits.
+                                    views = try await model.fetchRoutedExperts(
+                                        layer: L, experts: part.map { Int($0.expert) })
+                                }
+                                prefillClock.expertRead(nanos: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - readStart)
+                                guard let tileCB = makePrefillCommandBuffer(
+                                    "prefill start=\(startPosition) count=\(tokens.count) layer=\(L) phase=routed_tile") else {
+                                    throw ModelError.residentBufferWrapFailed
+                                }
+                                try batchedRouted.encodeTile(
+                                    commandBuffer: tileCB,
+                                    hidden: ffnInput,
+                                    hiddenStrideElements: D,
+                                    sortedPairs: metadata.sortedPairs,
+                                    groups: Array(part),
+                                    views: views,
+                                    offsets: routedOffsets,
+                                    routePartials: scratch.routePartials,
+                                    scratch: batchedScratch,
+                                    d: D, f: cfg.moeIntermediateSize, topK: cfg.topKExperts)
+                                tileCB.commit()
+                                mappedPendingCBs.append(tileCB)
+                            }
+                        }
+                        // Done with mapped batched tiles for layer L.
+                    }
                     let routedTileScheduler = PrefillRoutedTileScheduler(config: schedulerConfig)
-                    for (tileIndex, tile) in verifyMapsExperts ? [] : Array(routes.tiles.enumerated()) {
+                    for (tileIndex, tile) in (verifyMapsExperts || prefillMapsBatched) ? [] : Array(routes.tiles.enumerated()) {
                         let expertIDs = try PrefillStreamedTileBinding.expertIDs(
                             forTile: tileIndex,
                             routes: routes)
@@ -3991,6 +4270,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                             try drainOldestPendingTile()
                         }
                     }
+                    // Stop any remaining layer-L read-ahead now that all
+                    // layer-L demand fetches (mapped or ordinary) have returned.
+                    if prefillReadsAhead && !isSpeculativeVerification {
+                        model.cancelRoutedExpertReadAhead(layer: L)
+                    }
                     if pipelinesVerifyRouted {
                         try readAheadNextLayer()
                         // The next use of this layer's slots is the next
@@ -4002,10 +4286,30 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         }
                         pendingTiles.removeAll()
                     }
-                    // A layer with no routed tiles still joins the shared expert.
-                    try joinSharedExpert()
-                    while !pendingTiles.isEmpty {
-                        try drainOldestPendingTile()
+                    let chainTailIntoNextLayer = Self.prefillChainTail
+                        && !model.stagesDenseLayers
+                        && !isSpeculativeVerification
+                        && debugChunkLayerSink == nil
+                        && routedPhaseObserver == nil
+                        && L + 1 < cfg.numLayers
+                    if prefillMapsBatched && chainTailIntoNextLayer {
+                        if let shared = sharedInFlight {
+                            sharedInFlight = nil
+                            prefillPrevInFlight.append(shared)
+                        }
+                        prefillPrevInFlight.append(contentsOf: mappedPendingCBs)
+                        mappedPendingCBs.removeAll()
+                        prefillPrevRetained.append(metadata)
+                    } else {
+                        // A layer with no routed tiles still joins the shared expert.
+                        try joinSharedExpert()
+                        for tileCB in mappedPendingCBs {
+                            try waitForCompletion(tileCB)
+                        }
+                        mappedPendingCBs.removeAll()
+                        while !pendingTiles.isEmpty {
+                            try drainOldestPendingTile()
+                        }
                     }
                     } catch {
                         // Join every buffer still submitted, retaining what it
@@ -4013,6 +4317,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         var joins: [() throws -> Void] = []
                         if let shared = sharedInFlight {
                             joins.append { [self] in try waitForCompletion(shared) }
+                        }
+                        for tileCB in mappedPendingCBs {
+                            joins.append { [self] in try waitForCompletion(tileCB) }
                         }
                         for pending in pendingTiles {
                             joins.append { [self] in
@@ -4022,6 +4329,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                             }
                         }
                         sharedInFlight = nil
+                        mappedPendingCBs.removeAll()
                         pendingTiles.removeAll()
                         PrefillSubmittedWorkDrain.joinAll(joins)
                         try? routedPhaseObserver?(.drainedAfterFailure(layer: L, buffers: joins.count))
@@ -4096,25 +4404,38 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     }
                     if pipelinesVerifyRouted {
                         verifyRetained.append(metadata)
-                        if debugChunkLayerSink == nil, L + 1 < cfg.numLayers {
+                        if !model.stagesDenseLayers, debugChunkLayerSink == nil, L + 1 < cfg.numLayers {
                             cb = tailCB
                             continue
                         }
                         tailCB.commit()
-                        verifyInFlight.append(tailCB)
+                        if model.stagesDenseLayers {
+                            try waitForCompletion(tailCB)
+                        } else {
+                            verifyInFlight.append(tailCB)
+                        }
                         if let sink = debugChunkLayerSink {
                             // A test reading every layer waits for each.
-                            try waitForCompletion(tailCB)
+                            if !model.stagesDenseLayers { try waitForCompletion(tailCB) }
                             sink(L, try readChunkResidualTail(scratch: scratch, tokens: t,
                                                               streams: residualStreams))
-                            if L + 1 < cfg.numLayers {
-                                guard let nextCB = makePrefillCommandBuffer(
-                                    "prefill start=\(startPosition) count=\(tokens.count) layer=\(L + 1) phase=attention") else {
-                                    throw ModelError.residentBufferWrapFailed
-                                }
-                                cb = nextCB
-                            }
                         }
+                        if model.stagesDenseLayers || debugChunkLayerSink != nil, L + 1 < cfg.numLayers {
+                            guard let nextCB = makePrefillCommandBuffer(
+                                "prefill start=\(startPosition) count=\(tokens.count) layer=\(L + 1) phase=attention") else {
+                                throw ModelError.residentBufferWrapFailed
+                            }
+                            cb = nextCB
+                        }
+                        continue
+                    }
+                    if Self.prefillChainTail && !model.stagesDenseLayers && debugChunkLayerSink == nil
+                        && routedPhaseObserver == nil && L + 1 < cfg.numLayers {
+                        // Chain layer L's tail directly into layer L+1's
+                        // attention/router command buffer so the GPU runs
+                        // across the layer boundary without a CPU wait.
+                        tailCB.label = "prefill start=\(startPosition) count=\(tokens.count) layer=\(L + 1) phase=attention"
+                        cb = tailCB
                         continue
                     }
                     tailCB.commit()
@@ -4288,6 +4609,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                  rmsEps: eps)
             }
             finalCB.commit()
+            try drainPrefillPrevLayer()
             try waitForCompletion(finalCB)
             for buffer in verifyInFlight {
                 waitUntilCompleted(buffer)
@@ -4300,6 +4622,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             }
         }
 
+        try drainPrefillPrevLayer()
         for buffer in verifyInFlight {
             waitUntilCompleted(buffer)
             try checkCommandBufferError(buffer)
@@ -4363,6 +4686,17 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             let encodeAndCommitNanos: UInt64
         }
         var pendingRoutedCommand: PendingRoutedCommand?
+        var inflightLayerCBs: [MTLCommandBuffer] = []
+        defer {
+            for cb in inflightLayerCBs {
+                waitUntilCompleted(cb)
+            }
+            if let pending = pendingRoutedCommand {
+                if let sharedCB = pending.sharedCB { waitUntilCompleted(sharedCB) }
+                if let phase1HitCB = pending.phase1HitCB { waitUntilCompleted(phase1HitCB) }
+                waitUntilCompleted(pending.cb)
+            }
+        }
 
         func finishPendingRoutedCommand(_ pending: PendingRoutedCommand,
                                         waitIfNeeded: Bool) throws {
@@ -4901,8 +5235,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 // `hcMixed`, which `ffnInput` resolves to. There is no
                 // post-attention norm: this pair of modules is the only
                 // normalization the layer has.
-                encodeHyperConnectionWrite(cb, branch: oOut)
-                try encodeHyperConnectionRead(cb, slot: .feedForward, layer: L)
+                if HyperConnection.fuseInjectNormEnabled {
+                    try encodeHyperConnectionRead(cb, slot: .feedForward, layer: L, injectBranch: oOut)
+                } else {
+                    encodeHyperConnectionWrite(cb, branch: oOut)
+                    try encodeHyperConnectionRead(cb, slot: .feedForward, layer: L)
+                }
             } else {
                 // Plain pre-norm residual block: hidden += attention branch,
                 // then one post-attention norm feeds router, shared expert,
@@ -4962,8 +5300,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 numExperts: UInt32(cfg.numExperts), d: D, topK: UInt32(cfg.topKExperts))
             }
             // Lookahead: layer L+1's router over this layer's feed-forward
-            // input predicts L+1's experts, so their reads overlap this
-            // layer's work. See `ExpertLookahead`.
+            // input predicts upcoming experts so their reads overlap GPU work.
+            // See `ExpertLookahead`.
             var lookaheadEncoded = false
             var lookaheadDispatch: (() -> Void)?
             func fireLookahead() {
@@ -4974,35 +5312,36 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             // read that was registered but not yet started, so no drain can
             // wait on it forever.
             defer { fireLookahead() }
-            if lookahead.enabled, !model.stagesDenseLayers, L + 1 < cfg.numLayers,
-               let nextRouter = try? model.router(layer: L + 1) {
+            func encodeLookaheadRouter(targetLayer: Int, indicesBuf: MTLBuffer, weightsBuf: MTLBuffer) throws -> Bool {
+                guard targetLayer < cfg.numLayers,
+                      let nextRouter = try? model.router(layer: targetLayer) else { return false }
                 if let flintRouter {
                     // Flint routes on the FP32 normalized residual: this
                     // layer's post-attention norm is the predictor input.
                     flintRouter.encode(commandBuffer: cb, weight: nextRouter.buffer,
                         weightOffset: Int(nextRouter.offset), hidden: flintResidual!.normalized,
-                        indices: lookaheadIndices, weights: lookaheadWeights,
+                        indices: indicesBuf, weights: weightsBuf,
                         hiddenSize: cfg.hiddenSize, experts: cfg.numExperts,
                         topK: cfg.topKExperts, floatInput: true,
                         affineScalesOffset: nextRouter.dtype == 0 ? Int(nextRouter.scaleOffset) : nil,
                         affineBiasesOffset: nextRouter.dtype == 0 ? Int(nextRouter.biasOffset) : nil)
                 } else if cfg.usesSigmoidCorrectionRouter {
-                    let correction = try model.routerCorrectionBias(layer: L + 1)
+                    let correction = try model.routerCorrectionBias(layer: targetLayer)
                     moe.encodeRouterMiniMax(commandBuffer: cb,
                         weights: nextRouter.buffer, weightsOffset: Int(nextRouter.offset),
                         scales: nextRouter.buffer, scalesOffset: Int(nextRouter.scaleOffset),
                         biases: nextRouter.buffer, biasesOffset: Int(nextRouter.biasOffset),
                         hidden: ffnInput,
-                        effectiveScale: effectiveScaleBuffers[L + 1],
+                        effectiveScale: effectiveScaleBuffers[targetLayer],
                         correctionBias: correction.buffer,
                         correctionBiasOffset: Int(correction.offset),
-                        outIndices: lookaheadIndices, outWeights: lookaheadWeights,
+                        outIndices: indicesBuf, outWeights: weightsBuf,
                         numExperts: UInt32(cfg.numExperts), d: D,
                         topK: UInt32(cfg.topKExperts))
                 } else {
                     let nextScale: (buffer: MTLBuffer, offset: Int)
                     if cfg.routerScaled {
-                        let view = try model.routerPerExpertScale(layer: L + 1)
+                        let view = try model.routerPerExpertScale(layer: targetLayer)
                         nextScale = (view.buffer, Int(view.offset))
                     } else {
                         nextScale = (onesPerExpertScale!, 0)
@@ -5012,14 +5351,18 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         scales: nextRouter.buffer, scalesOffset: Int(nextRouter.scaleOffset),
                         biases: nextRouter.buffer, biasesOffset: Int(nextRouter.biasOffset),
                         hidden: cfg.ffnSandwichNorms ? routerInput : ffnInput,
-                        effectiveScale: effectiveScaleBuffers[L + 1],
+                        effectiveScale: effectiveScaleBuffers[targetLayer],
                         perExpertScale: nextScale.buffer,
                         perExpertScaleOffset: nextScale.offset,
-                        outIndices: lookaheadIndices, outWeights: lookaheadWeights,
+                        outIndices: indicesBuf, outWeights: weightsBuf,
                         numExperts: UInt32(cfg.numExperts), d: D,
                         topK: UInt32(cfg.topKExperts))
                 }
-                lookaheadEncoded = true
+                return true
+            }
+            if lookahead.enabled, !model.stagesDenseLayers {
+                lookaheadEncoded = try encodeLookaheadRouter(
+                    targetLayer: L + 1, indicesBuf: lookaheadIndices, weightsBuf: lookaheadWeights)
             }
             cb.commit()
             let tWait = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
@@ -5042,9 +5385,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 experts[i] = min(Int(idxPtr[i]), cfg.numExperts - 1)
             }
             debugRouterSink?(L, experts)
-            // The read issued for this layer during the previous one must land
+            // The read issued for this layer during an earlier one must land
             // before this layer plans its own fetch.
-            if let finished = lookahead.drain(), finished.layer == L {
+            if let finished = lookahead.staged ? lookahead.drain() : lookahead.drain(layer: L),
+               finished.layer == L {
                 lookahead.record(predicted: finished.experts, actual: experts)
             }
             // Staged lookahead: one read into the staging buffer, started
@@ -5075,36 +5419,42 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 lookahead.pending = ExpertLookahead.Pending(layer: L + 1, experts: predicted,
                                                             reads: nil)
             } else if lookaheadEncoded {
-                let predictedPtr = lookaheadIndices.contents()
-                    .bindMemory(to: UInt32.self, capacity: cfg.topKExperts)
-                let predicted = (0..<cfg.topKExperts).map {
-                    min(Int(predictedPtr[$0]), cfg.numExperts - 1)
+                func readPredicted(_ buf: MTLBuffer) -> [Int] {
+                    let ptr = buf.contents().bindMemory(to: UInt32.self, capacity: cfg.topKExperts)
+                    return (0..<cfg.topKExperts).map { min(Int(ptr[$0]), cfg.numExperts - 1) }
                 }
-                var reads: DispatchGroup?
-                if let plan = try model.planRoutedExperts(layer: L + 1, experts: predicted, purpose: .prefetch),
-                   !plan.misses.isEmpty {
-                    // Entered now, dispatched after this layer's own fetch:
-                    // started together, the two reads split the SSD's
-                    // bandwidth and gained nothing, while after it the read
-                    // overlaps this layer's routed work and the next
-                    // layer's attention on the GPU.
-                    let prefetch = try model.expertPrefetchOperation(plan: plan)
+                var reads: [(operation: @Sendable () throws -> Void, group: DispatchGroup)] = []
+                func planPrefetch(layer target: Int, experts predicted: [Int]) throws -> DispatchGroup? {
+                    guard let plan = try model.planRoutedExperts(layer: target, experts: predicted, purpose: .prefetch),
+                          !plan.misses.isEmpty else { return nil }
                     let group = DispatchGroup()
                     group.enter()
+                    reads.append((try model.expertPrefetchOperation(plan: plan), group))
+                    lookahead.noteRead()
+                    return group
+                }
+                var observedGroup: DispatchGroup?
+                let predicted = readPredicted(lookaheadIndices)
+                if lookahead.isSettled(layer: L + 1) {
+                    let group = try planPrefetch(layer: L + 1, experts: predicted)
+                    observedGroup = group
+                    lookahead.expect(layer: L + 1, experts: predicted, reads: group)
+                }
+                if !reads.isEmpty {
+                    let queued = reads
+                    // Entered now, dispatched after this layer's own fetch:
+                    // started together, the two reads split the SSD's
+                    // bandwidth, while after it the reads overlap GPU work.
                     lookaheadDispatch = {
                         DispatchQueue.global(qos: .userInitiated).async {
-                            // A failed read only loses the head start: the
-                            // layer's own fetch reads whatever is missing.
-                            try? prefetch()
-                            group.leave()
+                            for read in queued {
+                                try? read.operation()
+                                read.group.leave()
+                            }
                         }
                     }
-                    reads = group
-                    lookahead.noteRead()
                 }
-                lookahead.pending = ExpertLookahead.Pending(layer: L + 1, experts: predicted,
-                                                            reads: reads)
-                if let reads { try decodeLookaheadObserver?(reads) }
+                if let observedGroup { try decodeLookaheadObserver?(observedGroup) }
             }
 
             let routedOffsets = model.routedExpertOffsets(layer: L)
@@ -5177,7 +5527,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
 
             // Cache-hit work and the shared expert use the same input and
             // can share a submission while the missing experts are read.
-            let sharedCB = sharedProj.map { _ in ctx.queue.makeCommandBuffer()! }
+            let sharedCB: MTLCommandBuffer? = (sharedProj != nil)
+                ? ctx.queue.makeCommandBuffer()!
+                : nil
             if let plan = plannedFetch,
                plan.hits > 0,
                !plan.misses.isEmpty {
@@ -5202,57 +5554,64 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 }
             }
 
+            func encodeSharedBranch(into targetCB: MTLCommandBuffer,
+                                    projections sharedProj: LayerSharedExpertProjections) {
+                if sharedGateBeforeHalf {
+                    let view = sharedProj.scalarGate!
+                    int8ScalarGate!.encode(commandBuffer: targetCB,
+                        weights: view.buffer, weightsOffset: Int(view.offset),
+                        scales: view.buffer, scalesOffset: Int(view.scaleOffset),
+                        biases: view.buffer, biasesOffset: Int(view.biasOffset),
+                        x: ffnInput, y: sharedScalarGateBuf!, m: 1, n: D)
+                }
+                try! shared.encode(commandBuffer: targetCB,
+                                   x: cfg.ffnSandwichNorms ? denseX : ffnInput,
+                                   gate: sharedProj.gate,
+                                   up: sharedProj.up,
+                                   down: sharedProj.down,
+                                   y: h1Buf,
+                                   scratchGate: denseScratchGate,
+                                   scratchUp: denseScratchUp,
+                                   scratchAct: denseScratchAct,
+                                   outputGate: sharedGateBeforeHalf ? sharedScalarGateBuf : nil)
+                if cfg.ffnSandwichNorms {
+                    let postF1 = sharedProj.postF1!
+                    rms.encodeBF16W(commandBuffer: targetCB, x: h1Buf,
+                                    weight: postF1.buffer,
+                                    weightOffset: Int(postF1.offset),
+                                    out: h1Buf, d: D, eps: eps)
+                } else if cfg.sharedExpertGated && !sharedGateBeforeHalf {
+                    // out = sigmoid(shared_expert_gate(moeX)) * shared_mlp(moeX)
+                    let gateView = sharedProj.scalarGate!
+                    int8ScalarGate!.encode(commandBuffer: targetCB,
+                                           weights: gateView.buffer,
+                                           weightsOffset: Int(gateView.offset),
+                                           scales: gateView.buffer,
+                                           scalesOffset: Int(gateView.scaleOffset),
+                                           biases: gateView.buffer,
+                                           biasesOffset: Int(gateView.biasOffset),
+                                           x: ffnInput,
+                                           y: sharedScalarGateBuf!,
+                                           m: 1, n: D)
+                    elementwise!.encodeSigmoidScalarMul(commandBuffer: targetCB,
+                                                        y: h1Buf,
+                                                        gate: sharedScalarGateBuf!,
+                                                        count: cfg.hiddenSize)
+                }
+            }
+
             // The shared dense MLP depends only on its normed input, not on
             // the routed experts. Commit it without waiting so its GPU work
             // overlaps the routed-expert pread. The routed CB follows it on
             // the same queue, so the combine sees h1Buf.
             if let sharedCB, let sharedProj {
-            if sharedGateBeforeHalf {
-                let view = sharedProj.scalarGate!
-                int8ScalarGate!.encode(commandBuffer: sharedCB,
-                    weights: view.buffer, weightsOffset: Int(view.offset),
-                    scales: view.buffer, scalesOffset: Int(view.scaleOffset),
-                    biases: view.buffer, biasesOffset: Int(view.biasOffset),
-                    x: ffnInput, y: sharedScalarGateBuf!, m: 1, n: D)
-            }
-            try! shared.encode(commandBuffer: sharedCB,
-                               x: cfg.ffnSandwichNorms ? denseX : ffnInput,
-                               gate: sharedProj.gate,
-                               up: sharedProj.up,
-                               down: sharedProj.down,
-                               y: h1Buf,
-                               scratchGate: denseScratchGate,
-                               scratchUp: denseScratchUp,
-                               scratchAct: denseScratchAct,
-                               outputGate: sharedGateBeforeHalf ? sharedScalarGateBuf : nil)
-            if cfg.ffnSandwichNorms {
-                let postF1 = sharedProj.postF1!
-                rms.encodeBF16W(commandBuffer: sharedCB, x: h1Buf,
-                                weight: postF1.buffer,
-                                weightOffset: Int(postF1.offset),
-                                out: h1Buf, d: D, eps: eps)
-            } else if cfg.sharedExpertGated && !sharedGateBeforeHalf {
-                // out = sigmoid(shared_expert_gate(moeX)) * shared_mlp(moeX)
-                let gateView = sharedProj.scalarGate!
-                int8ScalarGate!.encode(commandBuffer: sharedCB,
-                                       weights: gateView.buffer,
-                                       weightsOffset: Int(gateView.offset),
-                                       scales: gateView.buffer,
-                                       scalesOffset: Int(gateView.scaleOffset),
-                                       biases: gateView.buffer,
-                                       biasesOffset: Int(gateView.biasOffset),
-                                       x: ffnInput,
-                                       y: sharedScalarGateBuf!,
-                                       m: 1, n: D)
-                elementwise!.encodeSigmoidScalarMul(commandBuffer: sharedCB,
-                                                    y: h1Buf,
-                                                    gate: sharedScalarGateBuf!,
-                                                    count: cfg.hiddenSize)
-            }
-            sharedCB.commit()
+                encodeSharedBranch(into: sharedCB, projections: sharedProj)
+                sharedCB.commit()
+                inflightLayerCBs.append(sharedCB)
             }
             if let cb = phase1HitCB {
                 cb.commit()
+                inflightLayerCBs.append(cb)
             }
             if rdadviseEnabled && rdadvisePolicyMode != .off {
                 let requestedMisses = plannedFetch?.misses.count ?? experts.count
@@ -5392,6 +5751,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             routedCB.commit()
             precondition(pendingRoutedCommand == nil,
                          "routed command-buffer pipeline drained before queuing the next layer")
+            inflightLayerCBs.removeAll(keepingCapacity: true)
             pendingRoutedCommand = PendingRoutedCommand(
                 cb: routedCB,
                 sharedCB: sharedCB,
@@ -5399,8 +5759,20 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 encodeAndCommitNanos: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb2Start)
             continue
         }
+        // Queue the final head directly behind the last layer's routed CB on
+        // the same serial queue instead of stalling the CPU before encoding it.
+        var trailingRoutedCommand: PendingRoutedCommand?
+        defer {
+            if let trailing = trailingRoutedCommand {
+                try? finishPendingRoutedCommand(trailing, waitIfNeeded: true)
+            }
+        }
         if let pending = pendingRoutedCommand {
-            try finishPendingRoutedCommand(pending, waitIfNeeded: true)
+            if emitHead && debugLayerSink == nil {
+                trailingRoutedCommand = pending
+            } else {
+                try finishPendingRoutedCommand(pending, waitIfNeeded: true)
+            }
             pendingRoutedCommand = nil
         }
 
@@ -5524,6 +5896,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     try head(cb)
                     epilogue?(cb)
                 }
+            }
+            if let trailing = trailingRoutedCommand {
+                try finishPendingRoutedCommand(trailing, waitIfNeeded: false)
+                trailingRoutedCommand = nil
             }
             if !useFusedHeadForThisToken { try flintFiniteLogits?.validate() }
             if useFusedHeadForThisToken {
@@ -5819,7 +6195,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     private func encodeHyperConnectionRead(
         _ cb: MTLCommandBuffer,
         slot: Model.HyperConnectionSlot,
-        layer L: Int?
+        layer L: Int?,
+        injectBranch: MTLBuffer? = nil
     ) throws {
         guard let hc = hyperConnection,
               let mixed = hcMixed, let lowRank = hcLowRank,
@@ -5832,12 +6209,23 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         let stacked = UInt32(streams * cfg.hiddenSize)
 
         let norm = try model.hyperConnectionNorm(slot: slot, layer: L)
-        rms.encodeBF16WGroupedCentered(
-            commandBuffer: cb,
-            x: hidden,
-            weight: norm.buffer, weightOffset: Int(norm.offset),
-            out: normed,
-            d: width, groups: streams, eps: 1e-6)
+        if let injectBranch, let inject = hcInject {
+            hc.encodeInjectAndGroupedNorm(
+                commandBuffer: cb,
+                hyper: hidden,
+                branch: injectBranch,
+                injectionRaw: inject,
+                weight: norm.buffer, weightOffset: Int(norm.offset),
+                out: normed,
+                hiddenSize: cfg.hiddenSize, streamCount: streams, eps: 1e-6)
+        } else {
+            rms.encodeBF16WGroupedCentered(
+                commandBuffer: cb,
+                x: hidden,
+                weight: norm.buffer, weightOffset: Int(norm.offset),
+                out: normed,
+                d: width, groups: streams, eps: 1e-6)
+        }
 
         // The down and injection projections share one split-K pass that
         // also applies the SiLU; see `hc_down_inject_splitk`.
@@ -6732,6 +7120,7 @@ final class HyperConnectionVerifyScratch {
     let lookaheadLogits: MTLBuffer
     let lookaheadIDs: MTLBuffer
     let lookaheadWeights: MTLBuffer
+    let sortedPairsBuffers: [MTLBuffer]
     let logits: MTLBuffer       // rows x vocab FP16
     let ngramStaging: MTLBuffer?  // rows x embedDim FP16
     /// The n-gram convolution history after each row.
@@ -6788,6 +7177,10 @@ final class HyperConnectionVerifyScratch {
         lookaheadLogits = try make(cfg.numExperts, MemoryLayout<Float>.stride)
         lookaheadIDs = try make(cfg.topKExperts, MemoryLayout<UInt32>.stride, .storageModeShared)
         lookaheadWeights = try make(cfg.topKExperts, MemoryLayout<Float16>.stride)
+        sortedPairsBuffers = [
+            try make(max(1, cfg.topKExperts), MemoryLayout<PrefillTokenExpertPair>.stride, .storageModeShared),
+            try make(max(1, cfg.topKExperts), MemoryLayout<PrefillTokenExpertPair>.stride, .storageModeShared),
+        ]
         logits = try make(cfg.vocabSize, MemoryLayout<Float16>.stride, .storageModeShared)
         if cfg.ngramEmbedding.isEnabled {
             ngramStaging = try make(cfg.ngramEmbedding.embedDim, MemoryLayout<Float16>.stride, .storageModeShared)
@@ -6893,7 +7286,8 @@ extension RealForwardRunner {
                                                scratch: HyperConnectionVerifyScratch,
                                                slot: Model.HyperConnectionSlot, layer L: Int?,
                                                rows: Int, mixedOut: MTLBuffer,
-                                               injectOut: MTLBuffer?) throws {
+                                               injectOut: MTLBuffer?,
+                                               injectBranch: (branch: MTLBuffer, gates: MTLBuffer)? = nil) throws {
         try encodeHyperConnectionReadRows(
             cb, scratch: scratch,
             views: Qwen4MTPHeadWeights.HyperConnectionRead(
@@ -6901,7 +7295,7 @@ extension RealForwardRunner {
                 down: try model.hyperConnectionMixDown(slot: slot, layer: L),
                 up: try model.hyperConnectionMixUp(slot: slot, layer: L),
                 inject: try L.map { try model.hyperConnectionInject(slot: slot, layer: $0) }),
-            rows: rows, mixedOut: mixedOut, injectOut: injectOut)
+            rows: rows, mixedOut: mixedOut, injectOut: injectOut, injectBranch: injectBranch)
     }
 
     /// The same over explicit weights, which the MTP head uses for its own.
@@ -6909,7 +7303,8 @@ extension RealForwardRunner {
                                                scratch: HyperConnectionVerifyScratch,
                                                views: Qwen4MTPHeadWeights.HyperConnectionRead,
                                                rows: Int, mixedOut: MTLBuffer,
-                                               injectOut: MTLBuffer?) throws {
+                                               injectOut: MTLBuffer?,
+                                               injectBranch: (branch: MTLBuffer, gates: MTLBuffer)? = nil) throws {
         guard let hc = hyperConnection else { preconditionFailure("hyper-connection rows without kernels") }
         let config = cfg.hyperConnection
         let streams = config.streamCount
@@ -6917,10 +7312,19 @@ extension RealForwardRunner {
         let stacked = streams * D
         let half = MemoryLayout<Float16>.stride
         let norm = views.norm
-        hc.encodeGroupedNormRows(commandBuffer: cb, x: scratch.hidden,
-                                 weight: norm.buffer, weightOffset: Int(norm.offset),
-                                 out: scratch.normed, hiddenSize: D, streamCount: streams,
-                                 rowCount: rows, eps: 1e-6)
+        if let injectBranch {
+            hc.encodeInjectAndGroupedNormRows(
+                commandBuffer: cb, hyper: scratch.hidden,
+                branch: injectBranch.branch, injectionRaw: injectBranch.gates,
+                weight: norm.buffer, weightOffset: Int(norm.offset),
+                out: scratch.normed, hiddenSize: D, streamCount: streams,
+                rowCount: rows, eps: 1e-6)
+        } else {
+            hc.encodeGroupedNormRows(commandBuffer: cb, x: scratch.hidden,
+                                     weight: norm.buffer, weightOffset: Int(norm.offset),
+                                     out: scratch.normed, hiddenSize: D, streamCount: streams,
+                                     rowCount: rows, eps: 1e-6)
+        }
         let down = views.down
         if hcFusedRead {
             let gate = injectOut == nil ? nil : views.inject
@@ -7012,7 +7416,10 @@ extension RealForwardRunner {
         guard let journal = scratch.gdnJournal else { throw ModelError.residentBufferWrapFailed }
         try kv.ensureCapacity(through: startPosition + rows, on: ctx.queue)
         let ngramGather = startNgramGather(tokens: tokens)
-        defer { ngramGather?.wait() }
+        defer {
+            ngramGather?.wait()
+            model.cancelRoutedExpertReadAhead()
+        }
 
         func makeCB(_ label: String) throws -> MTLCommandBuffer {
             guard let cb = makePrefillCommandBuffer("hc rows start=\(startPosition) count=\(rows) " + label) else {
@@ -7030,6 +7437,9 @@ extension RealForwardRunner {
         // Buffers committed without a wait; a later wait covers them, since
         // the queue runs in order, and checks their errors.
         var unwaited: [MTLCommandBuffer] = []
+        defer {
+            for buffer in unwaited { waitUntilCompleted(buffer) }
+        }
         func finish(_ cb: MTLCommandBuffer) throws {
             cb.commit()
             try waitForCompletion(cb)
@@ -7212,11 +7622,18 @@ extension RealForwardRunner {
                 hcGEMVRows(cb, o, rows: rows, x: scratch.attn, xStride: qDim,
                            y: scratch.branch, yStride: D, m: D, n: qDim)
             }
-            encodeHyperConnectionWriteRows(cb, scratch: scratch, rows: rows,
-                                           branch: scratch.branch, gates: scratch.attnInject)
-            try encodeHyperConnectionReadRows(cb, scratch: scratch, slot: .feedForward, layer: L,
-                                              rows: rows, mixedOut: scratch.ffnInput,
-                                              injectOut: scratch.inject)
+            if HyperConnection.fuseInjectNormEnabled {
+                try encodeHyperConnectionReadRows(cb, scratch: scratch, slot: .feedForward, layer: L,
+                                                  rows: rows, mixedOut: scratch.ffnInput,
+                                                  injectOut: scratch.inject,
+                                                  injectBranch: (scratch.branch, scratch.attnInject))
+            } else {
+                encodeHyperConnectionWriteRows(cb, scratch: scratch, rows: rows,
+                                               branch: scratch.branch, gates: scratch.attnInject)
+                try encodeHyperConnectionReadRows(cb, scratch: scratch, slot: .feedForward, layer: L,
+                                                  rows: rows, mixedOut: scratch.ffnInput,
+                                                  injectOut: scratch.inject)
+            }
             if !moe.encodeRouterGemma4Rows(commandBuffer: cb,
                     weights: routerW.buffer, weightsOffset: Int(routerW.offset),
                     scales: routerW.buffer, scalesOffset: Int(routerW.scaleOffset),
@@ -7285,7 +7702,13 @@ extension RealForwardRunner {
                 verifyAdvised &+= predicted.count
                 // Storage starts the reads and the call returns; the next
                 // layer's fetch reads whatever is still missing.
-                try model.adviseAllRoutedExperts(layer: L + 1, experts: Array(predicted))
+                if Self.verifyAsyncReadAhead {
+                    try model.readAheadRoutedExperts(
+                        layer: L + 1, experts: Array(predicted),
+                        concurrency: 4, lowPriority: true)
+                } else {
+                    try model.adviseAllRoutedExperts(layer: L + 1, experts: Array(predicted))
+                }
             }
 
             // The routes, then the experts of every row.
@@ -7325,15 +7748,23 @@ extension RealForwardRunner {
                 let routes = try PrefillMoEGrouping.groupTokenExpertPairs(
                     pairs, queryCount: rows, topK: topK, numExperts: cfg.numExperts,
                     tileExpertCount: tileWidth, expertSortKeys: sortKeys)
-                guard let sortedPairs = routes.sortedPairs.withUnsafeBufferPointer({
-                    ctx.device.makeBuffer(bytes: $0.baseAddress!,
-                                          length: $0.count * MemoryLayout<PrefillTokenExpertPair>.stride,
-                                          options: .storageModeShared)
-                }) else { throw ModelError.residentBufferWrapFailed }
+                let sortedPairs = scratch.sortedPairsBuffers[L & 1]
+                routes.sortedPairs.withUnsafeBufferPointer { src in
+                    if let base = src.baseAddress {
+                        memcpy(sortedPairs.contents(), base,
+                               src.count * MemoryLayout<PrefillTokenExpertPair>.stride)
+                    }
+                }
                 let routed = try verifyRoutedKernels()
                 verifyCPUTrace.prep &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - sharedEncoded
                 // The shared expert and the experts in memory go to the GPU
                 // before the rest are read, so the two overlap.
+                var issuedReadAhead = false
+                if missing.isEmpty {
+                    model.cancelRoutedExpertReadAhead(layer: L)
+                    try readAheadNextLayer()
+                    issuedReadAhead = true
+                }
                 var committedResident = !hcVerifySplitsResident
                 for tile in routes.tiles {
                     let first = Int(tile.groupStart)
@@ -7364,7 +7795,10 @@ extension RealForwardRunner {
                             d: D, f: cfg.moeIntermediateSize, topK: topK)
                     }
                 }
-                try readAheadNextLayer()
+                if !issuedReadAhead {
+                    model.cancelRoutedExpertReadAhead(layer: L)
+                    try readAheadNextLayer()
+                }
                 // Decode's phase 2 starts its sum from the shared expert.
                 routed.kernels.encodeReduce(
                     commandBuffer: cb, partials: routed.partials,
@@ -7489,18 +7923,18 @@ extension RealForwardRunner {
         }
         if cfg.sharedExpertGated {
             let gateView = sharedProj.scalarGate!
-            for row in 0..<rows {
-                int8ScalarGate!.encode(commandBuffer: cb,
-                    weights: gateView.buffer, weightsOffset: Int(gateView.offset),
-                    scales: gateView.buffer, scalesOffset: Int(gateView.scaleOffset),
-                    biases: gateView.buffer, biasesOffset: Int(gateView.biasOffset),
-                    x: scratch.ffnInput, xOffset: row * D * half,
-                    y: scratch.scalarGate, yOffset: row * half, m: 1, n: UInt32(D))
-                elementwise!.encodeSigmoidScalarMul(commandBuffer: cb,
-                                                    y: scratch.h1, yOffset: row * D * half,
-                                                    gate: scratch.scalarGate, gateOffset: row * half,
-                                                    count: D)
-            }
+            int8ScalarGate!.encodeScalarGateRows(
+                commandBuffer: cb,
+                weights: gateView.buffer, weightsOffset: Int(gateView.offset),
+                scales: gateView.buffer, scalesOffset: Int(gateView.scaleOffset),
+                biases: gateView.buffer, biasesOffset: Int(gateView.biasOffset),
+                x: scratch.ffnInput, y: scratch.scalarGate,
+                rows: UInt32(rows), n: UInt32(D), xStride: UInt32(D))
+            elementwise!.encodeSigmoidScalarMulRows(
+                commandBuffer: cb,
+                y: scratch.h1,
+                gate: scratch.scalarGate,
+                rows: rows, width: D)
         }
     }
 
@@ -7514,7 +7948,6 @@ extension RealForwardRunner {
             throw ModelError.residentBufferWrapFailed
         }
         let count = accepted.count
-        let half = MemoryLayout<Float16>.stride
         if let gdn, let gdnState, let journal = scratch.gdnJournal {
             for layer in 0..<cfg.numLayers where cfg.layerIsLinear(layer) {
                 let convW = try model.linearConv1d(layer: layer)

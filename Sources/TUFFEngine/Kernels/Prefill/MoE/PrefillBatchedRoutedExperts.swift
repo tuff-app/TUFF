@@ -114,6 +114,13 @@ final class PrefillBatchedRoutedExperts {
             precondition(Int(group.pairStart) == batchPairStart + batchRows,
                          "tile groups must be contiguous in sorted-pair order")
             var remaining = Int(group.pairCount)
+            // Flush before any expert that does not fit in the current
+            // microbatch (including oversized experts > maxRows), so every
+            // expert's segmentation is independent of neighboring groups and
+            // residency ordering.
+            if batchRows > 0 && batchRows + remaining > Self.maxRows {
+                try flush()
+            }
             while remaining > 0 {
                 if batchRows == Self.maxRows { try flush() }
                 let take = min(remaining, Self.maxRows - batchRows)
@@ -162,18 +169,21 @@ final class PrefillBatchedRoutedExperts {
                      x: MTLBuffer, xStride: Int, y: MTLBuffer, yStride: Int,
                      n: Int, k: Int) throws {
             let base = Int(segment.view.offset)
+            let wOff = base + Int(w)
+            let sOff = base + Int(s)
+            let bOff = base + Int(b)
             let xOffset = segment.rowStart * xStride * half
             let yOffset = segment.rowStart * yStride * half
-            guard qmm.accepts(scalesOffset: base + Int(s), biasesOffset: base + Int(b),
+            guard qmm.accepts(scalesOffset: sOff, biasesOffset: bOff,
                               xOffset: xOffset, yOffset: yOffset,
                               m: segment.rowCount, n: n, k: k) else {
                 throw PrefillGroupedRoutedMoEError.invalidStreamedTileBinding(
                     "batched routed projection refused (n=\(n) k=\(k))")
             }
             qmm.encode(into: encoder,
-                       weights: segment.view.buffer, weightsOffset: base + Int(w),
-                       scales: segment.view.buffer, scalesOffset: base + Int(s),
-                       biases: segment.view.buffer, biasesOffset: base + Int(b),
+                       weights: segment.view.buffer, weightsOffset: wOff,
+                       scales: segment.view.buffer, scalesOffset: sOff,
+                       biases: segment.view.buffer, biasesOffset: bOff,
                        x: x, xOffset: xOffset, y: y, yOffset: yOffset,
                        m: segment.rowCount, n: n, k: k)
         }

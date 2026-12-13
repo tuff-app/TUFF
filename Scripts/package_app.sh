@@ -58,10 +58,13 @@ ruby Scripts/check_brand_assets.rb
 sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
 build_flags=(
   -c release --disable-sandbox
+  -Xswiftc -Osize
+  -Xlinker -dead_strip
   -Xswiftc -Xclang-linker -Xswiftc -isysroot
   -Xswiftc -Xclang-linker -Xswiftc "$sdk_path"
 )
-swift build "${build_flags[@]}"
+swift build "${build_flags[@]}" --product TUFF
+swift build "${build_flags[@]}" --product TUFFCommand
 binary_directory="$(swift build "${build_flags[@]}" --show-bin-path)"
 linked_sdk="$(otool -l "$binary_directory/TUFF" \
   | awk '/LC_BUILD_VERSION/ { found = 1 } found && $1 == "sdk" && !printed { print $2; printed = 1 }')"
@@ -73,9 +76,6 @@ fi
 required_binaries=(
   TUFF
   TUFFCommand
-  TUFFCLI
-  TUFFRepack
-  TUFFServer
 )
 required_bundles=(
   TUFF_TUFFAppCore.bundle
@@ -97,9 +97,9 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" \
   "$app/Contents/Frameworks"
 signed_binaries="$temporary_directory/signed-binaries"
 mkdir -p "$signed_binaries"
-# App, CLI and HTTP host roles share the small host executable. Inference
-# helpers and shaders live in authenticated packages outside this bundle.
-shipped_binaries=(TUFF TUFFCommand TUFFRepack)
+# App, CLI, repacker and HTTP host roles share the small host executable.
+# Inference helpers and shaders live in authenticated packages outside this bundle.
+shipped_binaries=(TUFF TUFFCommand)
 for name in "${shipped_binaries[@]}"; do
   install -m 0755 "$binary_directory/$name" "$signed_binaries/$name"
 done
@@ -133,9 +133,7 @@ install -m 0755 "$signed_binaries/TUFF" "$app/Contents/MacOS/TUFF"
 mkdir -p "$app/Contents/Resources/bin"
 install -m 0755 "$signed_binaries/TUFFCommand" \
   "$app/Contents/Resources/bin/tuff"
-install -m 0755 "$signed_binaries/TUFFRepack" \
-  "$app/Contents/Resources/bin/TUFFRepack"
-for name in TUFFCLI TUFFServer; do
+for name in TUFFCLI TUFFRepack TUFFServer; do
   ln -s ../../MacOS/TUFF "$app/Contents/Resources/bin/$name"
 done
 
@@ -174,6 +172,21 @@ for extension in otf plist; do
 done
 for name in "${required_frameworks[@]}"; do
   ditto "$binary_directory/$name" "$app/Contents/Frameworks/$name"
+done
+
+# Thin bundled Sparkle.framework to arm64 (matching the arm64-only app).
+sparkle_root="$app/Contents/Frameworks/Sparkle.framework"
+for macho in \
+  "$sparkle_root/Versions/B/Sparkle" \
+  "$sparkle_root/Versions/B/Autoupdate" \
+  "$sparkle_root/Versions/B/Updater.app/Contents/MacOS/Updater" \
+  "$sparkle_root/Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer" \
+  "$sparkle_root/Versions/B/XPCServices/Downloader.xpc/Contents/MacOS/Downloader"; do
+  if [[ -f "$macho" ]] && lipo -archs "$macho" | grep -q 'x86_64'; then
+    lipo -thin arm64 "$macho" -output "${macho}.arm64"
+    mv "${macho}.arm64" "$macho"
+    chmod 0755 "$macho"
+  fi
 done
 
 install -m 0644 LICENSE "$app/Contents/Resources/LICENSE"
@@ -314,11 +327,13 @@ test -f "$extracted/TUFF.app/Contents/Frameworks/Sparkle.framework/Sparkle"
 test -x "$extracted/TUFF.app/Contents/Resources/bin/tuff"
 "$extracted/TUFF.app/Contents/Resources/bin/tuff" --help \
   | grep -F 'tuff prompt' >/dev/null
-for link in Resources/bin/TUFFCLI Resources/bin/TUFFServer; do
+for link in Resources/bin/TUFFCLI Resources/bin/TUFFRepack Resources/bin/TUFFServer; do
   test -L "$extracted/TUFF.app/Contents/$link"
 done
 "$extracted/TUFF.app/Contents/Resources/bin/TUFFCLI" --help \
   | grep -F 'usage: TUFFCLI' >/dev/null
+"$extracted/TUFF.app/Contents/Resources/bin/TUFFRepack" --help \
+  | grep -F 'Usage:' >/dev/null
 "$extracted/TUFF.app/Contents/Resources/bin/TUFFServer" --help \
   | grep -F 'usage: TUFFServer' >/dev/null
 # Homebrew links `tuff` onto the PATH, where the shell passes it the bare

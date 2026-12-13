@@ -22,7 +22,11 @@ public enum SharedExpertError: Error, CustomStringConvertible {
 }
 
 public final class SharedExpertInt4 {
+    static let fusedGateUpEnabled =
+        ProcessInfo.processInfo.environment["TUFF_SHARED_INT4_FUSED"] != "off"
+
     private let int4: DequantInt4GEMV
+    private let siluActivation: Bool
     private let geluMulPSO: MTLComputePipelineState
 
     public init(context: MetalContext,
@@ -31,6 +35,7 @@ public final class SharedExpertInt4 {
                 additionalShapes: [(m: Int, n: Int)] = []) throws {
         self.int4 = try DequantInt4GEMV(context: context, additionalShapes: additionalShapes,
                                         groupSize: groupSize)
+        self.siluActivation = siluActivation
         self.geluMulPSO = try context.pipeline(
             siluActivation ? "silu_mul_fp16" : "gelu_mul_fp16")
     }
@@ -72,44 +77,55 @@ public final class SharedExpertInt4 {
             throw SharedExpertError.scratchTooSmall("output range exceeds y buffer")
         }
 
-        let paired = int4.encodePair(
+        let fused = Self.fusedGateUpEnabled && int4.encodeGateUpAct(
             commandBuffer: cb,
-            a: (gate.weights, gate.weightsOffset, gate.scales, gate.scalesOffset,
-                gate.biases, gate.biasesOffset),
-            b: (up.weights, up.weightsOffset, up.scales, up.scalesOffset,
-                up.biases, up.biasesOffset),
+            gate: (gate.weights, gate.weightsOffset, gate.scales, gate.scalesOffset,
+                   gate.biases, gate.biasesOffset),
+            up: (up.weights, up.weightsOffset, up.scales, up.scalesOffset,
+                 up.biases, up.biasesOffset),
             x: x, xOffset: xOffset,
-            yA: scratchGate, yAOffset: scratchGateOffset,
-            yB: scratchUp, yBOffset: scratchUpOffset,
-            m: gate.rows, n: gate.cols)
-        if !paired {
-            int4.encode(commandBuffer: cb,
-                        weights: gate.weights, weightsOffset: gate.weightsOffset,
-                        scales: gate.scales, scalesOffset: gate.scalesOffset,
-                        biases: gate.biases, biasesOffset: gate.biasesOffset,
-                        x: x, xOffset: xOffset,
-                        y: scratchGate, yOffset: scratchGateOffset,
-                        m: gate.rows, n: gate.cols)
-            int4.encode(commandBuffer: cb,
-                        weights: up.weights, weightsOffset: up.weightsOffset,
-                        scales: up.scales, scalesOffset: up.scalesOffset,
-                        biases: up.biases, biasesOffset: up.biasesOffset,
-                        x: x, xOffset: xOffset,
-                        y: scratchUp, yOffset: scratchUpOffset,
-                        m: up.rows, n: up.cols)
-        }
+            act: scratchAct, actOffset: scratchActOffset,
+            m: gate.rows, n: gate.cols, silu: siluActivation)
+        if !fused {
+            let paired = int4.encodePair(
+                commandBuffer: cb,
+                a: (gate.weights, gate.weightsOffset, gate.scales, gate.scalesOffset,
+                    gate.biases, gate.biasesOffset),
+                b: (up.weights, up.weightsOffset, up.scales, up.scalesOffset,
+                    up.biases, up.biasesOffset),
+                x: x, xOffset: xOffset,
+                yA: scratchGate, yAOffset: scratchGateOffset,
+                yB: scratchUp, yBOffset: scratchUpOffset,
+                m: gate.rows, n: gate.cols)
+            if !paired {
+                int4.encode(commandBuffer: cb,
+                            weights: gate.weights, weightsOffset: gate.weightsOffset,
+                            scales: gate.scales, scalesOffset: gate.scalesOffset,
+                            biases: gate.biases, biasesOffset: gate.biasesOffset,
+                            x: x, xOffset: xOffset,
+                            y: scratchGate, yOffset: scratchGateOffset,
+                            m: gate.rows, n: gate.cols)
+                int4.encode(commandBuffer: cb,
+                            weights: up.weights, weightsOffset: up.weightsOffset,
+                            scales: up.scales, scalesOffset: up.scalesOffset,
+                            biases: up.biases, biasesOffset: up.biasesOffset,
+                            x: x, xOffset: xOffset,
+                            y: scratchUp, yOffset: scratchUpOffset,
+                            m: up.rows, n: up.cols)
+            }
 
-        guard let encoder = cb.makeComputeCommandEncoder() else { return }
-        encoder.setComputePipelineState(geluMulPSO)
-        encoder.setBuffer(scratchGate, offset: scratchGateOffset, index: 0)
-        encoder.setBuffer(scratchUp, offset: scratchUpOffset, index: 1)
-        encoder.setBuffer(scratchAct, offset: scratchActOffset, index: 2)
-        var count = UInt32(intermediate)
-        encoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 3)
-        let width = min(geluMulPSO.maxTotalThreadsPerThreadgroup, 256)
-        encoder.dispatchThreads(MTLSize(width: intermediate, height: 1, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
-        encoder.endEncoding()
+            guard let encoder = cb.makeComputeCommandEncoder() else { return }
+            encoder.setComputePipelineState(geluMulPSO)
+            encoder.setBuffer(scratchGate, offset: scratchGateOffset, index: 0)
+            encoder.setBuffer(scratchUp, offset: scratchUpOffset, index: 1)
+            encoder.setBuffer(scratchAct, offset: scratchActOffset, index: 2)
+            var count = UInt32(intermediate)
+            encoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 3)
+            let width = min(geluMulPSO.maxTotalThreadsPerThreadgroup, 256)
+            encoder.dispatchThreads(MTLSize(width: intermediate, height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+            encoder.endEncoding()
+        }
 
         int4.encode(commandBuffer: cb,
                     weights: down.weights, weightsOffset: down.weightsOffset,
@@ -167,23 +183,34 @@ public final class SharedExpertInt4 {
         }
         // After the checks above, a failure here means Metal could not make
         // an encoder, and part of the block may already be encoded.
-        guard project(gate, x: x, xOffset: xOffset, xStride: xStride,
-                      y: scratchGate, yOffset: scratchGateOffset, yStride: intermediate),
-              project(up, x: x, xOffset: xOffset, xStride: xStride,
-                      y: scratchUp, yOffset: scratchUpOffset, yStride: intermediate),
-              let encoder = cb.makeComputeCommandEncoder() else {
-            throw SharedExpertError.encoderUnavailable
+        let fused = siluActivation && Self.fusedGateUpEnabled && int4.encodeGateUpSiluRows(
+            commandBuffer: cb,
+            gate: (gate.weights, gate.weightsOffset, gate.scales, gate.scalesOffset,
+                   gate.biases, gate.biasesOffset),
+            up: (up.weights, up.weightsOffset, up.scales, up.scalesOffset,
+                 up.biases, up.biasesOffset),
+            x: x, xOffset: xOffset, xStride: xStride,
+            act: scratchAct, actOffset: scratchActOffset, yStride: intermediate,
+            m: gate.rows, n: gate.cols, rowCount: rowCount)
+        if !fused {
+            guard project(gate, x: x, xOffset: xOffset, xStride: xStride,
+                          y: scratchGate, yOffset: scratchGateOffset, yStride: intermediate),
+                  project(up, x: x, xOffset: xOffset, xStride: xStride,
+                          y: scratchUp, yOffset: scratchUpOffset, yStride: intermediate),
+                  let encoder = cb.makeComputeCommandEncoder() else {
+                throw SharedExpertError.encoderUnavailable
+            }
+            encoder.setComputePipelineState(geluMulPSO)
+            encoder.setBuffer(scratchGate, offset: scratchGateOffset, index: 0)
+            encoder.setBuffer(scratchUp, offset: scratchUpOffset, index: 1)
+            encoder.setBuffer(scratchAct, offset: scratchActOffset, index: 2)
+            var count = UInt32(rowCount * intermediate)
+            encoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 3)
+            let width = min(geluMulPSO.maxTotalThreadsPerThreadgroup, 256)
+            encoder.dispatchThreads(MTLSize(width: rowCount * intermediate, height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+            encoder.endEncoding()
         }
-        encoder.setComputePipelineState(geluMulPSO)
-        encoder.setBuffer(scratchGate, offset: scratchGateOffset, index: 0)
-        encoder.setBuffer(scratchUp, offset: scratchUpOffset, index: 1)
-        encoder.setBuffer(scratchAct, offset: scratchActOffset, index: 2)
-        var count = UInt32(rowCount * intermediate)
-        encoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 3)
-        let width = min(geluMulPSO.maxTotalThreadsPerThreadgroup, 256)
-        encoder.dispatchThreads(MTLSize(width: rowCount * intermediate, height: 1, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
-        encoder.endEncoding()
         guard project(down, x: scratchAct, xOffset: scratchActOffset, xStride: intermediate,
                       y: y, yOffset: yOffset, yStride: yStride) else {
             throw SharedExpertError.encoderUnavailable

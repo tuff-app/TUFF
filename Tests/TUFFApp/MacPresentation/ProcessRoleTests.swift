@@ -8,8 +8,10 @@ import Testing
         let bin = "/Applications/TUFF.app/Contents/Resources/bin/"
         #expect(ProcessRole(invokedAs: bin + "TUFFServer") == .server)
         #expect(ProcessRole(invokedAs: bin + "TUFFCLI") == .commandLine)
+        #expect(ProcessRole(invokedAs: bin + "TUFFRepack") == .repack)
         // launchd passes the agent's first program argument, not a path.
         #expect(ProcessRole(invokedAs: "TUFFServer") == .server)
+        #expect(ProcessRole(invokedAs: "TUFFRepack") == .repack)
     }
 
     @Test func anyOtherNameIsTheApp() {

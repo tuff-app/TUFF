@@ -74,16 +74,34 @@ public struct DecodeGenerationEventTranslator {
     private var lastMetricYield = Date.distantPast
     private var hasYieldedVisibleText = false
     private var pendingVisibleText = ""
+    private var lastTokenCount = 0
+    private var lastDecodeSeconds = 0.0
 
     public init(options: AppRuntimeOptions, mailbox: GenerationTranscriptMailbox?) {
         self.options = options
         self.mailbox = mailbox
     }
 
+    private mutating func flushPendingVisible(into output: inout Output,
+                                              tokenCount: Int,
+                                              decodeSeconds: Double,
+                                              at now: Date = Date()) {
+        guard !pendingVisibleText.isEmpty else { return }
+        lastMetricYield = now
+        output.events.append(.token(AppTokenEvent(
+            index: max(0, tokenCount - 1), textDelta: pendingVisibleText,
+            elapsedDecodeSeconds: decodeSeconds)))
+        pendingVisibleText = ""
+    }
+
     /// Throws only when the event sequence is inconsistent.
     public mutating func consume(_ event: DecodeServiceEvent) throws -> Output {
         var output = Output()
         if event.kind == .memory {
+            // A silent gap (for instance while the model writes a tool call)
+            // must not leave the last visible token buffered behind the throttle.
+            flushPendingVisible(into: &output, tokenCount: lastTokenCount,
+                                decodeSeconds: lastDecodeSeconds)
             output.events.append(.memorySample)
             return output
         }
@@ -99,34 +117,50 @@ public struct DecodeGenerationEventTranslator {
             return output
         }
         if event.kind == .snapshot {
+            let previousTokenCount = lastTokenCount
+            let previousDecodeSeconds = lastDecodeSeconds
+            if event.tokenCount > 0 || event.decodeSeconds > 0 {
+                lastTokenCount = event.tokenCount
+                lastDecodeSeconds = event.decodeSeconds
+            }
+            let effectiveTokenCount = event.tokenCount > 0 ? event.tokenCount : lastTokenCount
+            let effectiveDecodeSeconds = event.decodeSeconds > 0 ? event.decodeSeconds : lastDecodeSeconds
+            let now = Date()
             if let thinking = event.thinkingDelta, !thinking.isEmpty {
+                // Flush any visible text emitted before the model switched back
+                // to thinking, keeping the metrics captured when that text arrived.
+                flushPendingVisible(into: &output, tokenCount: previousTokenCount,
+                                    decodeSeconds: previousDecodeSeconds, at: now)
                 output.events.append(.thinking(AppTokenEvent(
-                    index: max(0, event.tokenCount - 1), textDelta: thinking,
-                    elapsedDecodeSeconds: event.decodeSeconds)))
+                    index: max(0, effectiveTokenCount - 1), textDelta: thinking,
+                    elapsedDecodeSeconds: effectiveDecodeSeconds)))
             }
             mailbox?.append(event.textDelta)
-            if event.textDelta.isEmpty { return output }
-            pendingVisibleText += event.textDelta
-            let now = Date()
-            let beginsVisibleText = !hasYieldedVisibleText
-                && event.textDelta.contains { !$0.isWhitespace }
-            if beginsVisibleText || now.timeIntervalSince(lastMetricYield) >= 0.5 {
-                lastMetricYield = now
-                hasYieldedVisibleText = hasYieldedVisibleText || beginsVisibleText
-                output.events.append(.token(AppTokenEvent(
-                    index: max(0, event.tokenCount - 1), textDelta: pendingVisibleText,
-                    elapsedDecodeSeconds: event.decodeSeconds)))
-                pendingVisibleText = ""
+            if !event.textDelta.isEmpty {
+                pendingVisibleText += event.textDelta
+                let beginsVisibleText = !hasYieldedVisibleText
+                    && event.textDelta.contains { !$0.isWhitespace }
+                // Without a separate mailbox, snapshots (already coalesced to
+                // 100 ms by the decode service) are the UI's live stream:
+                // forward them immediately instead of adding a 500 ms stall.
+                if mailbox == nil || beginsVisibleText || event.preparingToolCall == true
+                    || now.timeIntervalSince(lastMetricYield) >= 0.5 {
+                    hasYieldedVisibleText = hasYieldedVisibleText || beginsVisibleText
+                    flushPendingVisible(into: &output, tokenCount: effectiveTokenCount,
+                                        decodeSeconds: effectiveDecodeSeconds, at: now)
+                }
+            } else if event.preparingToolCall == true {
+                flushPendingVisible(into: &output, tokenCount: effectiveTokenCount,
+                                    decodeSeconds: effectiveDecodeSeconds, at: now)
+            }
+            if event.preparingToolCall == true {
+                output.events.append(.preparingToolCall)
             }
             return output
         }
 
-        if !pendingVisibleText.isEmpty {
-            output.events.append(.token(AppTokenEvent(
-                index: max(0, event.tokenCount - 1), textDelta: pendingVisibleText,
-                elapsedDecodeSeconds: event.decodeSeconds)))
-            pendingVisibleText = ""
-        }
+        flushPendingVisible(into: &output, tokenCount: event.tokenCount,
+                            decodeSeconds: event.decodeSeconds)
         let diagnostics = DecodeServiceInferenceClient.diagnostics(event, options: options)
         switch event.kind {
         case .finished:

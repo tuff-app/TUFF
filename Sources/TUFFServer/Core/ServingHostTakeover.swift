@@ -48,9 +48,10 @@ enum ServingHostTakeover {
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
               info.pbi_uid == getuid() else { return false }
         var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0,
-              ["TUFF", "TUFFServer"].contains(
-                URL(fileURLWithPath: String(cString: path)).lastPathComponent),
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
+        let pathString = String(decoding: path.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+        guard ["TUFF", "TUFFServer"].contains(
+                URL(fileURLWithPath: pathString).lastPathComponent),
               arguments(of: pid)?.contains("--private-host") == true
         else { return false }
         return kill(pid, SIGTERM) == 0

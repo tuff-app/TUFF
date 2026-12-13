@@ -255,6 +255,7 @@ kernel void NAME(                                                              \
 #define TUFF_MPP_AFFINE_QMM_LAYOUT(NAME, BITS, GROUP)                          \
     TUFF_MPP_AFFINE_QMM_KERNEL(NAME, BITS, GROUP, 64, 32, kMPPAffineTileK)     \
     TUFF_MPP_AFFINE_QMM_KERNEL(NAME##_m32, BITS, GROUP, 32, 32, kMPPAffineTileK) \
+    TUFF_MPP_AFFINE_QMM_KERNEL(NAME##_m16n32, BITS, GROUP, 16, 32, kMPPAffineTileK) \
     TUFF_MPP_AFFINE_QMM_KERNEL(NAME##_m16, BITS, GROUP, 16, 64, kMPPAffineTileK) \
     TUFF_MPP_AFFINE_QMM_KERNEL(NAME##_m8, BITS, GROUP, 8, 64, kMPPAffineTileK) \
     TUFF_MPP_AFFINE_QMM_KERNEL(NAME##_m128, BITS, GROUP, 128, 16, 256)
@@ -263,7 +264,6 @@ TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w4g32, 4u, 32u)
 TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w4g64, 4u, 64u)
 TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w8g64, 8u, 64u)
 TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w8g32, 8u, 32u)
-
 
 // Ternary Bonsai's projections: 2-bit codes, group 128, FP16 scales and biases.
 #define TUFF_MPP_AFFINE_QMM_KERNEL_HALF(NAME, BITS, GROUP, TM, TN, TK)         \
@@ -286,6 +286,7 @@ kernel void NAME(                                                              \
 }
 TUFF_MPP_AFFINE_QMM_KERNEL_HALF(mpp_prefill_affine_qmm_f16_w2g128h, 2u, 128u, 64, 32, kMPPAffineTileK)
 TUFF_MPP_AFFINE_QMM_KERNEL_HALF(mpp_prefill_affine_qmm_f16_w2g128h_m32, 2u, 128u, 32, 32, kMPPAffineTileK)
+TUFF_MPP_AFFINE_QMM_KERNEL_HALF(mpp_prefill_affine_qmm_f16_w2g128h_m16n32, 2u, 128u, 16, 32, kMPPAffineTileK)
 TUFF_MPP_AFFINE_QMM_KERNEL_HALF(mpp_prefill_affine_qmm_f16_w2g128h_m16, 2u, 128u, 16, 64, kMPPAffineTileK)
 TUFF_MPP_AFFINE_QMM_KERNEL_HALF(mpp_prefill_affine_qmm_f16_w2g128h_m8, 2u, 128u, 8, 64, kMPPAffineTileK)
 TUFF_MPP_AFFINE_QMM_KERNEL_HALF(mpp_prefill_affine_qmm_f16_w2g128h_m128, 2u, 128u, 128, 16, 256)

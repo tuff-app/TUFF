@@ -110,6 +110,8 @@ struct RemoteServerInferenceBackend: ServerInferenceBackend {
                 case .reasoning(let text):
                     reasoning += text
                     onEvent(.reasoning(text))
+                case .preparingToolCall:
+                    break
                 case .toolCall(let call):
                     // A call to a tool the client never declared is the
                     // provider's mistake, not something to pass on.

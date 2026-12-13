@@ -145,6 +145,113 @@ kernel void gdn_in_proj_gemv_simd(
                                 1u, local_row, 0u, lane);
 }
 
+// Two-rows-per-SIMD variant of `gdn_in_proj_gemv_simd` (16 rows/TG): shares `x`
+// loads and affine bias sums across consecutive pairs of rows inside the same
+// projection (all four row counts QKV, Z, AB are even). Bit-for-bit identical.
+[[kernel, max_total_threads_per_threadgroup(256)]]
+kernel void gdn_in_proj_gemv_r2_sg8(
+    device const uint8_t* qkvW     [[buffer(0)]],
+    device const bfloat*  qkvS     [[buffer(1)]],
+    device const bfloat*  qkvB     [[buffer(2)]],
+    device const uint8_t* zW       [[buffer(3)]],
+    device const bfloat*  zS       [[buffer(4)]],
+    device const bfloat*  zB       [[buffer(5)]],
+    device const uint8_t* aW       [[buffer(6)]],
+    device const bfloat*  aS       [[buffer(7)]],
+    device const bfloat*  aB       [[buffer(8)]],
+    device const uint8_t* bW       [[buffer(9)]],
+    device const bfloat*  bS       [[buffer(10)]],
+    device const bfloat*  bB       [[buffer(11)]],
+    device const half*    x        [[buffer(12)]],
+    device half*          qkvY     [[buffer(13)]],
+    device half*          zY       [[buffer(14)]],
+    device half*          aY       [[buffer(15)]],
+    device half*          bY       [[buffer(16)]],
+    constant uint&        qkvRows  [[buffer(17)]],
+    constant uint&        zRows    [[buffer(18)]],
+    constant uint&        abRows   [[buffer(19)]],
+    constant uint&        N        [[buffer(20)]],
+    uint tg_idx [[threadgroup_position_in_grid]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint lane   [[thread_index_in_simdgroup]]
+) {
+    const uint QKV = gdn_in_fc_qkv(qkvRows);
+    const uint Z   = gdn_in_fc_z(zRows);
+    const uint AB  = gdn_in_fc_ab(abRows);
+    const uint NN  = gdn_in_fc_n(N);
+
+    const uint global_row0 = (tg_idx * 8u + sg_idx) * 2u;
+    if (global_row0 >= QKV + Z + 2u * AB) return;
+
+    device const uint8_t* W;
+    device const bfloat*  scales;
+    device const bfloat*  biases;
+    device half*          y;
+    uint local_row0;
+    if (global_row0 < QKV) {
+        W = qkvW; scales = qkvS; biases = qkvB; y = qkvY;
+        local_row0 = global_row0;
+    } else if (global_row0 < QKV + Z) {
+        W = zW; scales = zS; biases = zB; y = zY;
+        local_row0 = global_row0 - QKV;
+    } else if (global_row0 < QKV + Z + AB) {
+        W = aW; scales = aS; biases = aB; y = aY;
+        local_row0 = global_row0 - QKV - Z;
+    } else {
+        W = bW; scales = bS; biases = bB; y = bY;
+        local_row0 = global_row0 - QKV - Z - AB;
+    }
+
+    const uint G = quant_group_size();
+    const uint n_groups = NN / G;
+    const uint row_bytes = NN / 2u;
+    device const uint8_t* W0 = W + uint(local_row0) * row_bytes;
+    device const uint8_t* W1 = W0 + row_bytes;
+    device const bfloat* S0 = scales + uint(local_row0) * n_groups;
+    device const bfloat* S1 = S0 + n_groups;
+    device const bfloat* B0 = biases + uint(local_row0) * n_groups;
+    device const bfloat* B1 = B0 + n_groups;
+    const uint groups_per_block = 256u / G;
+    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint full_blocks = n_groups / groups_per_block;
+
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint blk = 0; blk < full_blocks; ++blk) {
+        const uint byte_base = blk * 128u + lane * 4u;
+        const uint g = blk * groups_per_block + (lane >> lane_shift);
+        const uint elem = byte_base * 2u;
+        const half4 xa = *((device const half4*)(x + elem));
+        const half4 xb = *((device const half4*)(x + elem + 4u));
+        const float e0 = float(xa.x), e1 = float(xa.y), e2 = float(xa.z), e3 = float(xa.w);
+        const float e4 = float(xb.x), e5 = float(xb.y), e6 = float(xb.z), e7 = float(xb.w);
+        const float sum = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7;
+        const uint w0 = int4_load_w4(W0 + byte_base);
+        a0 = fma(float(S0[g]), int4_dot8(w0, e0, e1, e2, e3, e4, e5, e6, e7), a0);
+        a0 = fma(float(B0[g]), sum, a0);
+        const uint w1 = int4_load_w4(W1 + byte_base);
+        a1 = fma(float(S1[g]), int4_dot8(w1, e0, e1, e2, e3, e4, e5, e6, e7), a1);
+        a1 = fma(float(B1[g]), sum, a1);
+    }
+    for (uint g = full_blocks * groups_per_block; g < n_groups; ++g) {
+        if (lane >= G / 2u) continue;
+        const float x0 = float(x[g * G + lane * 2u]);
+        const float x1 = float(x[g * G + lane * 2u + 1u]);
+        const float sum = x0 + x1;
+        const uint8_t b0 = W0[g * (G / 2u) + lane];
+        a0 = fma(float(S0[g]), fma(float(uint(b0 >> 4)), x1, float(uint(b0 & 0x0Fu)) * x0), a0);
+        a0 = fma(float(B0[g]), sum, a0);
+        const uint8_t b1 = W1[g * (G / 2u) + lane];
+        a1 = fma(float(S1[g]), fma(float(uint(b1 >> 4)), x1, float(uint(b1 & 0x0Fu)) * x0), a1);
+        a1 = fma(float(B1[g]), sum, a1);
+    }
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    if (lane == 0u) {
+        y[local_row0] = half(a0);
+        y[local_row0 + 1u] = half(a1);
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Causal depthwise conv, decode. One thread per channel. The tail buffer holds
 // the previous K-1 pre-activation rows and is shifted in place (each thread
@@ -414,6 +521,70 @@ kernel void gdn_delta_step_decode(
     if (lane == 0) y[h * Dv + dv] = half(out);
 }
 
+// Coalesced float4 state + half4 q/k specialization of `gdn_delta_step_decode`
+// for Dk = 128. Preserves exact per-lane FMA order (0, 1, 2, 3) and simd_sum
+// reduction, so output and updated state are bit-for-bit identical.
+kernel void gdn_delta_step_decode_dk128(
+    device const half*   conv_out [[buffer(0)]],   // [C] normed q,k + raw v
+    device const half*   a_proj   [[buffer(1)]],   // [Hv]
+    device const half*   b_proj   [[buffer(2)]],   // [Hv]
+    device const bfloat* A_log    [[buffer(3)]],   // [Hv]
+    device const bfloat* dt_bias  [[buffer(4)]],   // [Hv]
+    device float*        state    [[buffer(5)]],   // [Hv, Dv, 128]
+    device half*         y        [[buffer(6)]],   // [Hv * Dv]
+    constant uint&       kHeads   [[buffer(7)]],
+    constant uint&       vHeads   [[buffer(8)]],
+    constant uint&       keyDim   [[buffer(9)]],
+    constant uint&       valueDim [[buffer(10)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tpos [[thread_position_in_threadgroup]]
+) {
+    constexpr uint Dk = 128u;
+    const uint Hk = kHeads;
+    const uint Hv = vHeads;
+    const uint Dv = valueDim;
+    const uint h = tg.x;
+    const uint dv = tg.y * 4u + tpos.y;
+    const uint lane = tpos.x;
+    if (h >= Hv || dv >= Dv) return;
+
+    const uint hk = h / (Hv / Hk);
+    const float4 q = float4(((device const half4*)(conv_out + hk * Dk))[lane]);
+    const float4 k = float4(((device const half4*)(conv_out + Hk * Dk + hk * Dk))[lane]);
+    const float v_val = float(conv_out[2u * Hk * Dk + h * Dv + dv]);
+
+    float g = 0.0f;
+    float beta = 0.0f;
+    if (lane == 0u) {
+        g = exp(-exp(float(A_log[h]))
+                * gdn_softplus(float(a_proj[h]) + float(dt_bias[h])));
+        beta = 1.0f / (1.0f + exp(-float(b_proj[h])));
+    }
+    g = simd_broadcast_first(g);
+    beta = simd_broadcast_first(beta);
+
+    device float4* srow4 = (device float4*)(state + (uint(h) * Dv + dv) * Dk);
+    float4 s = srow4[lane] * g;
+    float kv = 0.0f;
+    kv = fma(s.x, k.x, kv);
+    kv = fma(s.y, k.y, kv);
+    kv = fma(s.z, k.z, kv);
+    kv = fma(s.w, k.w, kv);
+    kv = simd_sum(kv);
+
+    const float delta = (v_val - kv) * beta;
+
+    float out = 0.0f;
+    s.x = fma(k.x, delta, s.x); out = fma(s.x, q.x, out);
+    s.y = fma(k.y, delta, s.y); out = fma(s.y, q.y, out);
+    s.z = fma(k.z, delta, s.z); out = fma(s.z, q.z, out);
+    s.w = fma(k.w, delta, s.w); out = fma(s.w, q.w, out);
+    srow4[lane] = s;
+
+    out = simd_sum(out);
+    if (lane == 0u) y[h * Dv + dv] = half(out);
+}
+
 // Prefill: identical math with the token loop inside the kernel. q/k/v/a/b
 // advance by their row strides each step; state persists in registers across
 // the whole chunk and is written back once.
@@ -462,8 +633,14 @@ kernel void gdn_delta_step_prefill(
         device const half* k = conv_out + t * C + Hk * Dk + hk * Dk;
         device const half* v = conv_out + t * C + 2u * Hk * Dk + h * Dv;
 
-        const float g = exp(-expA * gdn_softplus(float(a_proj[t * Hv + h]) + dtb));
-        const float beta = 1.0f / (1.0f + exp(-float(b_proj[t * Hv + h])));
+        float g = 0.0f;
+        float beta = 0.0f;
+        if (lane == 0u) {
+            g = exp(-expA * gdn_softplus(float(a_proj[t * Hv + h]) + dtb));
+            beta = 1.0f / (1.0f + exp(-float(b_proj[t * Hv + h])));
+        }
+        g = simd_broadcast_first(g);
+        beta = simd_broadcast_first(beta);
 
         float kv = 0.0f;
         for (uint i = 0; i < nPerLane; ++i) {
@@ -550,8 +727,14 @@ kernel void gdn_delta_step_prefill_dk128(
         const float4 q = float4(((device const half4*)(qBase + t * C))[lane]);
         device const half* v = vBase + t * C;
 
-        const float g = exp(-expA * gdn_softplus(float(a_proj[t * Hv + h]) + dtb));
-        const float beta = 1.0f / (1.0f + exp(-float(b_proj[t * Hv + h])));
+        float g = 0.0f;
+        float beta = 0.0f;
+        if (lane == 0u) {
+            g = exp(-expA * gdn_softplus(float(a_proj[t * Hv + h]) + dtb));
+            beta = 1.0f / (1.0f + exp(-float(b_proj[t * Hv + h])));
+        }
+        g = simd_broadcast_first(g);
+        beta = simd_broadcast_first(beta);
 
         float kv[R];
         for (uint r = 0; r < R; ++r) {

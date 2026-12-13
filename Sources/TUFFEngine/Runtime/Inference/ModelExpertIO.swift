@@ -131,6 +131,14 @@ extension Model {
         for streamer in streamers { streamer.cancelReadAhead() }
     }
 
+    /// Stops one layer's background read-ahead at its next chunk.
+    public func cancelRoutedExpertReadAhead(layer: Int) {
+        let streamer = streamersQueue.sync {
+            layer >= 0 && layer < streamersBox.streamers.count ? streamersBox.streamers[layer] : nil
+        }
+        streamer?.cancelReadAhead()
+    }
+
     public func routedExpertAdviceByteEstimate(layer: Int,
                                                missCount: Int) throws -> UInt64 {
         guard missCount > 0 else { return 0 }

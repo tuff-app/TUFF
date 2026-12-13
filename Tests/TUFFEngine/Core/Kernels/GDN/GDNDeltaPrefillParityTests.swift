@@ -53,6 +53,49 @@ import TUFFValidationSupport
         #expect(try GDN(context: context, config: qwen).usesDk128DeltaPrefill)
     }
 
+    @Test func decodeDk128MatchesGeneralKernelBitForBit() throws {
+        let context = try MetalContext()
+        let config = LinearAttentionConfig(numKHeads: 16, numVHeads: 32,
+                                           keyHeadDim: 128, valueHeadDim: 128,
+                                           convKernelSize: 4)
+        let gdn = try GDN(context: context, config: config)
+        let device = context.device
+        var rng = SplitMix64(seed: 0xD00D_128)
+        let C = config.qkvDim
+        let Hv = config.numVHeads
+        let valueDim = config.valueDim
+        let convOut = try #require(Fp16Buffer.make(device, halves: (0..<C).map { _ in Float16(rng.uniform(-2, 2)) }))
+        let a = try #require(Fp16Buffer.make(device, halves: (0..<Hv).map { _ in Float16(rng.uniform(-6, 24)) }))
+        let b = try #require(Fp16Buffer.make(device, halves: (0..<Hv).map { _ in Float16(rng.uniform(-8, 8)) }))
+        let aLogBits = (0..<Hv).map { _ in Quantization.bf16Bits(rng.uniform(-3, 2)) }
+        let dtBiasBits = (0..<Hv).map { _ in Quantization.bf16Bits(rng.uniform(-3, 3)) }
+        let aLog = try #require(device.makeBuffer(bytes: aLogBits, length: aLogBits.count * 2, options: .storageModeShared))
+        let dtBias = try #require(device.makeBuffer(bytes: dtBiasBits, length: dtBiasBits.count * 2, options: .storageModeShared))
+        let stateCount = Hv * config.valueHeadDim * config.keyHeadDim
+        let initialStateValues = (0..<stateCount).map { _ in rng.uniform(-0.5, 0.5) }
+        let stateRef = try #require(device.makeBuffer(bytes: initialStateValues, length: stateCount * 4, options: .storageModeShared))
+        let stateFast = try #require(device.makeBuffer(bytes: initialStateValues, length: stateCount * 4, options: .storageModeShared))
+        let yRef = try #require(device.makeBuffer(length: valueDim * 2, options: .storageModeShared))
+        let yFast = try #require(device.makeBuffer(length: valueDim * 2, options: .storageModeShared))
+        memset(yRef.contents(), 0, yRef.length)
+        memset(yFast.contents(), 0, yFast.length)
+
+        let cb = try #require(context.queue.makeCommandBuffer())
+        gdn.encodeDeltaStepDecode(commandBuffer: cb, convOut: convOut, aProj: a, bProj: b,
+                                  aLog: aLog, aLogOffset: 0, dtBias: dtBias, dtBiasOffset: 0,
+                                  state: stateRef, y: yRef, generalKernel: true)
+        #expect(!gdn.lastDecodeUsedDk128)
+        gdn.encodeDeltaStepDecode(commandBuffer: cb, convOut: convOut, aProj: a, bProj: b,
+                                  aLog: aLog, aLogOffset: 0, dtBias: dtBias, dtBiasOffset: 0,
+                                  state: stateFast, y: yFast, generalKernel: false)
+        #expect(gdn.lastDecodeUsedDk128, "Dk=128 decode kernel unexpectedly fell back to general kernel")
+        cb.commit()
+        cb.waitUntilCompleted()
+        #expect(cb.status == .completed)
+        #expect(memcmp(yRef.contents(), yFast.contents(), yRef.length) == 0)
+        #expect(memcmp(stateRef.contents(), stateFast.contents(), stateRef.length) == 0)
+    }
+
     private struct Run {
         let tail: MTLBuffer
         let state: MTLBuffer

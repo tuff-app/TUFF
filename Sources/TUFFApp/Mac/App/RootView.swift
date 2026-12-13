@@ -424,7 +424,7 @@ struct RootView: View {
         isOpen(conversation) || model.canSelectConversation(conversation)
     }
 
-    private static let chatListSpace = "TUFFChatList"
+    private nonisolated static let chatListSpace = "TUFFChatList"
 
     private func toggleSidebar() {
         sidebarIsHidden.toggle()

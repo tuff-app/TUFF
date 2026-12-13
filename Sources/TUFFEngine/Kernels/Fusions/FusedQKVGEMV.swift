@@ -10,7 +10,13 @@ final class FusedQKVGEMV {
 
     let groupSize: Int
     private let pso: MTLComputePipelineState
+    private let psoAligned4: MTLComputePipelineState
+    private let psoR2: MTLComputePipelineState
+    private let psoR2Aligned4: MTLComputePipelineState
     private let specializedPSOs: [Shape: MTLComputePipelineState]
+    private let specializedPSOsAligned4: [Shape: MTLComputePipelineState]
+    private let specializedR2PSOs: [Shape: MTLComputePipelineState]
+    private let specializedR2PSOsAligned4: [Shape: MTLComputePipelineState]
 
     private static let realDecodeShapes: [Shape] = [
         Shape(qRows: 4096, kvRows: 2048, n: 2816),
@@ -33,23 +39,51 @@ final class FusedQKVGEMV {
                     value: .uint32(UInt32(groupSize)))]
         self.pso = try context.pipeline("dequant_int4_qkv_gemv_simd",
                                         constants: groupConstants,
-                                        maxTotalThreadsPerThreadgroup: 512)
+                                        maxTotalThreadsPerThreadgroup: 256)
+        self.psoAligned4 = try context.pipeline("dequant_int4_qkv_gemv_simd",
+                                                constants: groupConstants + [DequantInt4GEMV.aligned4Constant],
+                                                maxTotalThreadsPerThreadgroup: 256)
+        self.psoR2 = try context.pipeline("dequant_int4_qkv_gemv_r2_sg8",
+                                          constants: groupConstants,
+                                          maxTotalThreadsPerThreadgroup: 256)
+        self.psoR2Aligned4 = try context.pipeline("dequant_int4_qkv_gemv_r2_sg8",
+                                                  constants: groupConstants + [DequantInt4GEMV.aligned4Constant],
+                                                  maxTotalThreadsPerThreadgroup: 256)
         var variants: [Shape: MTLComputePipelineState] = [:]
+        var variantsAligned4: [Shape: MTLComputePipelineState] = [:]
+        var variantsR2: [Shape: MTLComputePipelineState] = [:]
+        var variantsR2Aligned4: [Shape: MTLComputePipelineState] = [:]
         let shapes = Self.realDecodeShapes + additionalShapes.map {
             Shape(qRows: UInt32($0.qRows), kvRows: UInt32($0.kvRows), n: UInt32($0.n))
         }
         for shape in Set(shapes) {
+            let c = groupConstants + [
+                MetalFunctionConstant(index: 23, value: .uint32(shape.qRows)),
+                MetalFunctionConstant(index: 24, value: .uint32(shape.kvRows)),
+                MetalFunctionConstant(index: 25, value: .uint32(shape.n)),
+                MetalFunctionConstant(index: 26, value: .bool(true)),
+            ]
             variants[shape] = try context.pipeline(
                 "dequant_int4_qkv_gemv_simd",
-                constants: groupConstants + [
-                    MetalFunctionConstant(index: 23, value: .uint32(shape.qRows)),
-                    MetalFunctionConstant(index: 24, value: .uint32(shape.kvRows)),
-                    MetalFunctionConstant(index: 25, value: .uint32(shape.n)),
-                    MetalFunctionConstant(index: 26, value: .bool(true)),
-                ],
-                maxTotalThreadsPerThreadgroup: 512)
+                constants: c,
+                maxTotalThreadsPerThreadgroup: 256)
+            variantsAligned4[shape] = try context.pipeline(
+                "dequant_int4_qkv_gemv_simd",
+                constants: c + [DequantInt4GEMV.aligned4Constant],
+                maxTotalThreadsPerThreadgroup: 256)
+            variantsR2[shape] = try context.pipeline(
+                "dequant_int4_qkv_gemv_r2_sg8",
+                constants: c,
+                maxTotalThreadsPerThreadgroup: 256)
+            variantsR2Aligned4[shape] = try context.pipeline(
+                "dequant_int4_qkv_gemv_r2_sg8",
+                constants: c + [DequantInt4GEMV.aligned4Constant],
+                maxTotalThreadsPerThreadgroup: 256)
         }
         self.specializedPSOs = variants
+        self.specializedPSOsAligned4 = variantsAligned4
+        self.specializedR2PSOs = variantsR2
+        self.specializedR2PSOsAligned4 = variantsR2Aligned4
     }
 
     func encode(commandBuffer: MTLCommandBuffer,
@@ -77,7 +111,20 @@ final class FusedQKVGEMV {
                      "FusedQKVGEMV needs 2-aligned weights offsets")
         guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
         let shape = Shape(qRows: qRows, kvRows: kvRows, n: n)
-        enc.setComputePipelineState(specializedPSOs[shape] ?? pso)
+        let aligned4 = DequantInt4GEMV.isAligned4(qWeights, offset: qWeightsOffset)
+            && DequantInt4GEMV.isAligned4(kWeights, offset: kWeightsOffset)
+            && DequantInt4GEMV.isAligned4(vWeights, offset: vWeightsOffset)
+        let useR2 = DequantInt4GEMV.fastDecodeEnabled
+            && (qRows & 1) == 0 && (kvRows & 1) == 0
+        if useR2 {
+            enc.setComputePipelineState(
+                aligned4 ? (specializedR2PSOsAligned4[shape] ?? psoR2Aligned4)
+                         : (specializedR2PSOs[shape] ?? psoR2))
+        } else {
+            enc.setComputePipelineState(
+                aligned4 ? (specializedPSOsAligned4[shape] ?? psoAligned4)
+                         : (specializedPSOs[shape] ?? pso))
+        }
         enc.setBuffer(qWeights, offset: qWeightsOffset, index: 0)
         enc.setBuffer(qScales, offset: qScalesOffset, index: 1)
         enc.setBuffer(qBiases, offset: qBiasesOffset, index: 2)
@@ -98,7 +145,8 @@ final class FusedQKVGEMV {
         enc.setBytes(&kvVar, length: MemoryLayout<UInt32>.size, index: 14)
         enc.setBytes(&nVar, length: MemoryLayout<UInt32>.size, index: 15)
         let totalRows = Int(qRows + 2 * kvRows)
-        enc.dispatchThreadgroups(MTLSize(width: (totalRows + 7) / 8,
+        let rowsPerTG = useR2 ? 16 : 8
+        enc.dispatchThreadgroups(MTLSize(width: (totalRows + rowsPerTG - 1) / rowsPerTG,
                                          height: 1,
                                          depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256,

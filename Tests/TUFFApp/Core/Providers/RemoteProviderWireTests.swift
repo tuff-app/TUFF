@@ -117,9 +117,10 @@ import TUFFInferenceTypes
         ] {
             events += try decoder.consume(ServerSentEvent(data: data))
         }
-        #expect(events.isEmpty)
+        #expect(events == [.preparingToolCall])
         events += try decoder.finish()
         #expect(events == [
+            .preparingToolCall,
             .toolCall(InferenceToolCall(id: "call_a", name: "read_file", arguments: .object(["path": .string("a.txt")]))),
             .toolCall(InferenceToolCall(id: "call_b", name: "list_files", arguments: .object([:]))),
             .finished(RemoteCompletion(stopReason: .toolCalls)),
@@ -271,6 +272,7 @@ import TUFFInferenceTypes
         }
         #expect(events == [
             .reasoning("Let me"), .text("Hi"),
+            .preparingToolCall,
             .toolCall(InferenceToolCall(id: "toolu_9", name: "read_file", arguments: .object(["path": .string("a")]))),
             .finished(RemoteCompletion(stopReason: .toolCalls, inputTokens: 15, outputTokens: 42)),
         ])

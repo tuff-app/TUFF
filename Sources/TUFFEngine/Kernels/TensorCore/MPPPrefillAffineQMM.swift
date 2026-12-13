@@ -16,6 +16,11 @@ import Metal
 /// whose compiler rejects MPP cooperative tensors); callers keep their
 /// per-token path there.
 final class MPPPrefillAffineQMM {
+    static let splitTailEnabled =
+        ProcessInfo.processInfo.environment["TUFF_PREFILL_MPP_SPLIT_TAIL"] != "off"
+    static let narrowM16Enabled =
+        ProcessInfo.processInfo.environment["TUFF_PREFILL_MPP_NARROW16"] != "off"
+
     static let tileM = 64
     static let tileN = 32
     static let tileK = 64
@@ -31,6 +36,9 @@ final class MPPPrefillAffineQMM {
     /// Optional: a device that cannot build it, or whose results differ from
     /// the tiles above in a check at load, keeps those tiles.
     private let wideTile: MTLComputePipelineState?
+    /// 16 x 32 tile for small-M, medium-N projections (e.g. N=256, M=47)
+    /// where 64 x 32 launches only 8 threadgroups across the GPU.
+    private let narrowM16Tile: MTLComputePipelineState?
     /// Projections this instance has encoded. Tests read it to confirm which
     /// path a prefill took.
     private(set) var encodedProjections = 0
@@ -38,8 +46,8 @@ final class MPPPrefillAffineQMM {
     init?(context: MetalContext, bits: Int, groupSize: Int, halfScales: Bool = false,
           shapes: [(suffix: String, rows: Int, columns: Int)] = MPPPrefillAffineQMM.shapes) {
         let layout = halfScales ? "w\(bits)g\(groupSize)h" : "w\(bits)g\(groupSize)"
-        guard halfScales ? (bits == 2 && groupSize == 128)
-                         : ([4, 8].contains(bits) && [32, 64].contains(groupSize)),
+        guard (halfScales ? (bits == 2 && groupSize == 128)
+                          : ([4, 8].contains(bits) && [32, 64].contains(groupSize))),
               let library = try? MetalContext.privateLibrary(device: context.device,
                                                              module: "tensorops")
         else { return nil }
@@ -55,6 +63,10 @@ final class MPPPrefillAffineQMM {
         self.groupSize = groupSize
         self.halfScales = halfScales
         self.tiles = tiles
+        self.narrowM16Tile = library.makeFunction(
+            name: "mpp_prefill_affine_qmm_f16_\(layout)_m16n32").flatMap {
+                try? context.device.makeComputePipelineState(function: $0)
+            }
         let wide = library.makeFunction(
             name: "mpp_prefill_affine_qmm_f16_\(layout)_m128").flatMap {
                 try? context.device.makeComputePipelineState(function: $0)
@@ -152,6 +164,24 @@ final class MPPPrefillAffineQMM {
         return m / Self.wideTileRows * Self.wideTileRows
     }
 
+    private func prefersNarrowM16Tile(m: Int, n: Int) -> Bool {
+        guard Self.narrowM16Enabled, narrowM16Tile != nil, m > 16, n <= 256 else { return false }
+        let defaultTile = tiles.first { m <= $0.rows } ?? tiles[tiles.count - 1]
+        let defaultGroups = ((n + defaultTile.columns - 1) / defaultTile.columns)
+            * ((m + defaultTile.rows - 1) / defaultTile.rows)
+        return defaultGroups < 32
+    }
+
+    func wideTileRows(m: Int, n: Int, k: Int) -> Int {
+        let rows = wideTileRows(m: m, k: k)
+        guard rows > 0 else { return 0 }
+        // Very narrow projections (e.g. hc_inject N=4 or gdn_a/b N=32) launch
+        // too few 128x16 threadgroups to fill the GPU; defer them to the 16x32
+        // narrow tile using the exact same eligibility rule as `encode(into:)`.
+        if prefersNarrowM16Tile(m: m, n: n) { return 0 }
+        return rows
+    }
+
     /// Whether a projection of this shape can run here. K must fill whole
     /// 64-wide tiles; X and Y rows must be contiguous.
     static func supports(k: Int, n: Int, m: Int) -> Bool {
@@ -211,7 +241,7 @@ final class MPPPrefillAffineQMM {
         // Whole 128-row blocks take the wide tile and the remaining rows the
         // smallest tile that covers them. Each output row is computed on its
         // own, so splitting the rows does not change any result.
-        let wideRows = referenceTiles ? 0 : wideTileRows(m: m, k: k)
+        let wideRows = referenceTiles ? 0 : wideTileRows(m: m, n: n, k: k)
         if wideRows > 0, let wideTile {
             Self.dispatch(encoder, pso: wideTile, rows: Self.wideTileRows,
                      columns: Self.wideTileColumns,
@@ -224,14 +254,49 @@ final class MPPPrefillAffineQMM {
         let rest = m - wideRows
         guard rest > 0 else { return }
         let halfBytes = MemoryLayout<Float16>.stride
-        let tile = tiles.first { rest <= $0.rows } ?? tiles[tiles.count - 1]
+        // When `rest` slightly exceeds a 32- or 64-row boundary (e.g. 36 ->
+        // 32 + 4 or 69 -> 64 + 5), splitting the tiny tail onto an 8-row tile
+        // avoids paying for a mostly-padded 64-row tile. Skip splitting when
+        // the narrow 16x32 tile will handle the whole narrow projection.
+        var cursor = wideRows
+        var remaining = rest
+        let preferNarrowM16 = !referenceTiles && prefersNarrowM16Tile(m: remaining, n: n)
+        if !referenceTiles, !preferNarrowM16, Self.splitTailEnabled, tiles.count >= 4 {
+            if remaining > 64 && (1...8).contains(remaining % 64) {
+                let mainRows = (remaining / 64) * 64
+                let tile64 = tiles[tiles.count - 1]
+                Self.dispatch(encoder, pso: tile64.pso, rows: tile64.rows, columns: tile64.columns,
+                              weights: weights, weightsOffset: weightsOffset,
+                              scales: scales, scalesOffset: scalesOffset,
+                              biases: biases, biasesOffset: biasesOffset,
+                              x: x, xOffset: xOffset + cursor * k * halfBytes,
+                              y: y, yOffset: yOffset + cursor * n * halfBytes,
+                              m: mainRows, n: n, k: k)
+                cursor += mainRows
+                remaining -= mainRows
+            } else if remaining > 32 && remaining <= 40, let tile32 = tiles.first(where: { $0.rows == 32 }) {
+                Self.dispatch(encoder, pso: tile32.pso, rows: tile32.rows, columns: tile32.columns,
+                              weights: weights, weightsOffset: weightsOffset,
+                              scales: scales, scalesOffset: scalesOffset,
+                              biases: biases, biasesOffset: biasesOffset,
+                              x: x, xOffset: xOffset + cursor * k * halfBytes,
+                              y: y, yOffset: yOffset + cursor * n * halfBytes,
+                              m: 32, n: n, k: k)
+                cursor += 32
+                remaining -= 32
+            }
+        }
+        var tile = tiles.first { remaining <= $0.rows } ?? tiles[tiles.count - 1]
+        if preferNarrowM16, let narrowM16Tile {
+            tile = (16, 32, narrowM16Tile)
+        }
         Self.dispatch(encoder, pso: tile.pso, rows: tile.rows, columns: tile.columns,
                  weights: weights, weightsOffset: weightsOffset,
                  scales: scales, scalesOffset: scalesOffset,
                  biases: biases, biasesOffset: biasesOffset,
-                 x: x, xOffset: xOffset + wideRows * k * halfBytes,
-                 y: y, yOffset: yOffset + wideRows * n * halfBytes,
-                 m: rest, n: n, k: k)
+                 x: x, xOffset: xOffset + cursor * k * halfBytes,
+                 y: y, yOffset: yOffset + cursor * n * halfBytes,
+                 m: remaining, n: n, k: k)
     }
 
     private static func dispatch(_ encoder: MTLComputeCommandEncoder,

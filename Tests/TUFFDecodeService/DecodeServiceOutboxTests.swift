@@ -175,15 +175,65 @@ import TUFFDecodeProtocol
         }
         writer.start()
 
-        let snapshot = try DecodeFrameCodec.read(
+        let first = try DecodeFrameCodec.read(
             DecodeServiceEvent.self, from: pipe.fileHandleForReading)
-        #expect(snapshot.kind == .snapshot)
-        #expect(snapshot.thinkingDelta == "private reasoning")
-        #expect(snapshot.textDelta == "visible answer")
+        #expect(first.kind == .snapshot)
+        #expect(first.thinkingDelta == "private reasoning")
+        #expect(first.textDelta.isEmpty)
+        let second = try DecodeFrameCodec.read(
+            DecodeServiceEvent.self, from: pipe.fileHandleForReading)
+        #expect(second.kind == .snapshot)
+        #expect(second.thinkingDelta == nil)
+        #expect(second.textDelta == "visible answer")
         let terminal = try DecodeFrameCodec.read(
             DecodeServiceEvent.self, from: pipe.fileHandleForReading)
         #expect(terminal.kind == .finished)
         #expect(writerFinished.wait(timeout: .now() + 2) == .success)
+    }
+
+    @Test func textToThinkingAndPreparingToolCallPreserveOrderAndMetrics() throws {
+        let generationID = UUID()
+        let outbox = DecodeServiceOutbox(generationID: generationID)
+        outbox.publish(.token(AppTokenEvent(
+            index: 2, textDelta: "Let me check", elapsedDecodeSeconds: 0.3)))
+        outbox.publish(.thinking(AppTokenEvent(
+            index: 3, textDelta: "query", elapsedDecodeSeconds: 0.4)))
+        outbox.publish(.preparingToolCall)
+        outbox.publish(.finished(diagnostics(stopReason: .toolCalls)))
+        outbox.finish()
+
+        let pipe = Pipe()
+        let writerFinished = DispatchSemaphore(value: 0)
+        let writer = Thread {
+            defer {
+                try? pipe.fileHandleForWriting.close()
+                writerFinished.signal()
+            }
+            try? outbox.runWriter(to: pipe.fileHandleForWriting)
+        }
+        writer.start()
+
+        var translator = DecodeGenerationEventTranslator(
+            options: AppRuntimeOptions(), mailbox: nil)
+        var translated: [AppInferenceEvent] = []
+        while true {
+            let wire = try DecodeFrameCodec.read(
+                DecodeServiceEvent.self, from: pipe.fileHandleForReading)
+            let out = try translator.consume(wire)
+            translated.append(contentsOf: out.events)
+            if wire.kind == .finished { break }
+        }
+        #expect(writerFinished.wait(timeout: .now() + 2) == .success)
+        #expect(translated.count == 4)
+        if case .token(let t) = translated[0] {
+            #expect(t.textDelta == "Let me check")
+            #expect(t.index == 2)
+        } else { Issue.record("Expected visible token first, got \(translated)") }
+        if case .thinking(let th) = translated[1] {
+            #expect(th.textDelta == "query")
+            #expect(th.index == 3)
+        } else { Issue.record("Expected thinking second, got \(translated)") }
+        #expect(translated[2] == .preparingToolCall)
     }
 
     private func firstTerminal(

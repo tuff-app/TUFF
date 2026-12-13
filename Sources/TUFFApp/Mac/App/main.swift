@@ -3,6 +3,7 @@ import Foundation
 import TUFFAppCore
 import TUFFMacPresentation
 import TUFFCLICore
+import TUFFRepackCLI
 import TUFFServerCore
 
 // The host serves app, HTTP and CLI roles. Inference runs in installed helpers.
@@ -23,6 +24,11 @@ case .server:
     dispatchMain()
 case .commandLine:
     exit(CLICommand.main(Array(CommandLine.arguments.dropFirst())))
+case .repack:
+    Task {
+        exit(await RepackCommand.main(CommandLine.arguments))
+    }
+    dispatchMain()
 case .app:
     if #available(macOS 26, *) {
         // AppKit's native frame mask keeps the macOS 26 screenshot geometry.

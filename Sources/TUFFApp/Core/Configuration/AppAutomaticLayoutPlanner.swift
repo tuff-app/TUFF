@@ -92,7 +92,7 @@ enum AppAutomaticLayoutPlanner {
         }
         let groupCounts = Array(0...denseOrder.count)
         var result: [Candidate] = []
-        let chunks = Set([32, 64, 128, 256, recommendedChunk]).sorted()
+        let chunks = Set(AppRuntimeOptions.allowedPrefillChunkTokens.filter { $0 <= recommendedChunk } + [recommendedChunk]).sorted()
         for context in contexts {
             for chunk in chunks.filter({ AppRuntimeOptions.allowedPrefillChunkTokens.contains($0) }) {
                 let kv = KVCacheMemoryPlan(config: config, maxContext: context,
@@ -225,15 +225,24 @@ enum AppAutomaticLayoutPlanner {
         let belowCeiling: (Candidate) -> Bool = { candidate in
             ceiling.map { candidate.selection.peakAllocatedBytes <= $0 } ?? true
         }
-        func preferred(_ candidates: [Candidate]) -> Candidate? {
+        let chunkedPrefillFloor = RuntimeConfiguration.minimumExpertCacheSlotsForChunkedPrefill
+        func preferred(_ candidates: [Candidate], steppingDown: Bool = false) -> Candidate? {
             candidates.filter { $0.selection.contextTokens == required && belowCeiling($0) }.sorted {
                 if $0.denseLayers.count != $1.denseLayers.count { return $0.denseLayers.count > $1.denseLayers.count }
+                if steppingDown {
+                    let aChunked = $0.slots >= chunkedPrefillFloor
+                    let bChunked = $1.slots >= chunkedPrefillFloor
+                    if aChunked != bChunked { return aChunked }
+                    if $0.chunk != $1.chunk { return $0.chunk > $1.chunk }
+                    return $0.selection.peakAllocatedBytes > $1.selection.peakAllocatedBytes
+                }
                 return $0.selection.peakAllocatedBytes < $1.selection.peakAllocatedBytes
             }.first
         }
         // The usual pool holds only the qualified cache size, so a step down
         // may have to look at every legal plan.
-        let fallback = preferred(affordablePool) ?? (ceiling == nil ? nil : preferred(legal))
+        let fallback = preferred(affordablePool, steppingDown: ceiling != nil)
+            ?? (ceiling == nil ? nil : preferred(legal, steppingDown: true))
             ?? pool.min { $0.selection.peakAllocatedBytes < $1.selection.peakAllocatedBytes }!
         let objective = InferencePlanningObjective(rawValue: profile.rawValue) ?? .balanced
         guard let selected = try? InferencePlanSelector.select(candidates: legal.map(\.selection),

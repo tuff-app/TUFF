@@ -23,11 +23,35 @@ final class DequantInt4GEMV {
         Shape(m: 2816, n: 8192),
     ]
 
+    static let fastDecodeEnabled =
+        ProcessInfo.processInfo.environment["TUFF_INT4_GEMV_FAST"] != "off"
+    static let alignedU32Enabled =
+        ProcessInfo.processInfo.environment["TUFF_INT4_ALIGNED_U32"] != "off"
+    static let aligned4Constant = MetalFunctionConstant(index: 29, value: .bool(true))
+
+    /// Checks actual GPU virtual address alignment (`buffer.gpuAddress + offset`),
+    /// not just `offset`, because `ResidentBufferSet` slices mmap'd regions at
+    /// tensor boundaries which may be 2-byte aligned on some checkpoints.
+    @inline(__always)
+    static func isAligned4(_ buffer: MTLBuffer, offset: Int) -> Bool {
+        alignedU32Enabled && ((buffer.gpuAddress &+ UInt64(offset)) & 3) == 0
+    }
+
     private let pipeline: MTLComputePipelineState
+    private let pipelineAligned4: MTLComputePipelineState
     private let gatedPipeline: MTLComputePipelineState
     private let splitKPipeline: MTLComputePipelineState
+    private let splitKAligned4Pipeline: MTLComputePipelineState
     private let splitKSpecialized: [Shape: MTLComputePipelineState]
+    private let splitKSpecializedAligned4: [Shape: MTLComputePipelineState]
     private let specializedPipelines: [Shape: MTLComputePipelineState]
+    private let specializedPipelinesAligned4: [Shape: MTLComputePipelineState]
+    private var r2Sg8Pipelines: [Shape: MTLComputePipelineState] = [:]
+    private var r4Sg8Pipelines: [Shape: MTLComputePipelineState] = [:]
+    private var gateUpSiluPipelines: [Shape: MTLComputePipelineState] = [:]
+    private var gateUpSiluAligned4Pipelines: [Shape: MTLComputePipelineState] = [:]
+    private var gateUpGeluPipelines: [Shape: MTLComputePipelineState] = [:]
+    private var gateUpGeluAligned4Pipelines: [Shape: MTLComputePipelineState] = [:]
 
     /// Affine group size this instance decodes. Every checkpoint in the
     /// lineup uses 64; Qwen3.8 Flash Next is quantized at 32, which its n-gram
@@ -40,8 +64,12 @@ final class DequantInt4GEMV {
     private let context: MetalContext
     private let groupConstants: [MetalFunctionConstant]
     private var rowsPipelines: [Int: MTLComputePipelineState] = [:]
+    private var rowsAligned4Pipelines: [Int: MTLComputePipelineState] = [:]
     private var pairPipelines: [Shape: MTLComputePipelineState] = [:]
     private var wideRowsPipelines: [Int: MTLComputePipelineState] = [:]
+    private var wideRowsAligned4Pipelines: [Int: MTLComputePipelineState] = [:]
+    private var gateUpSiluRowsPipelines: [Int: MTLComputePipelineState] = [:]
+    private var gateUpSiluRowsAligned4Pipelines: [Int: MTLComputePipelineState] = [:]
     private let rowsLock = NSLock()
     static let maximumSharedRows = 8
 
@@ -68,38 +96,58 @@ final class DequantInt4GEMV {
         self.pipeline = try context.pipeline(
             "dequant_int4_gemv_simd",
             constants: groupConstants,
-            maxTotalThreadsPerThreadgroup: 512)
+            maxTotalThreadsPerThreadgroup: 256)
+        self.pipelineAligned4 = try context.pipeline(
+            "dequant_int4_gemv_simd",
+            constants: groupConstants + [Self.aligned4Constant],
+            maxTotalThreadsPerThreadgroup: 256)
         self.gatedPipeline = try context.pipeline("dequant_int4_gemv_gated",
-            constants: groupConstants, maxTotalThreadsPerThreadgroup: 512)
+            constants: groupConstants, maxTotalThreadsPerThreadgroup: 256)
 
         let shapes = Self.realDecodeShapes
             + additionalShapes.map { Shape(m: UInt32($0.m), n: UInt32($0.n)) }
         var specializedPipelines: [Shape: MTLComputePipelineState] = [:]
+        var specializedPipelinesAligned4: [Shape: MTLComputePipelineState] = [:]
         for shape in shapes {
+            let shapeConstants = groupConstants + [
+                MetalFunctionConstant(index: 20, value: .uint32(shape.m)),
+                MetalFunctionConstant(index: 21, value: .uint32(shape.n)),
+                MetalFunctionConstant(index: 22, value: .bool(true)),
+            ]
             specializedPipelines[shape] = try context.pipeline(
                 "dequant_int4_gemv_simd",
-                constants: groupConstants + [
-                    MetalFunctionConstant(index: 20, value: .uint32(shape.m)),
-                    MetalFunctionConstant(index: 21, value: .uint32(shape.n)),
-                    MetalFunctionConstant(index: 22, value: .bool(true)),
-                ],
-                maxTotalThreadsPerThreadgroup: 512)
+                constants: shapeConstants,
+                maxTotalThreadsPerThreadgroup: 256)
+            specializedPipelinesAligned4[shape] = try context.pipeline(
+                "dequant_int4_gemv_simd",
+                constants: shapeConstants + [Self.aligned4Constant],
+                maxTotalThreadsPerThreadgroup: 256)
         }
         self.specializedPipelines = specializedPipelines
+        self.specializedPipelinesAligned4 = specializedPipelinesAligned4
         self.splitKPipeline = try context.pipeline("dequant_int4_gemv_splitk",
             constants: groupConstants, maxTotalThreadsPerThreadgroup: 256)
+        self.splitKAligned4Pipeline = try context.pipeline("dequant_int4_gemv_splitk",
+            constants: groupConstants + [Self.aligned4Constant], maxTotalThreadsPerThreadgroup: 256)
         var splitK: [Shape: MTLComputePipelineState] = [:]
+        var splitKAligned4: [Shape: MTLComputePipelineState] = [:]
         for shape in shapes where Self.prefersSplitK(m: shape.m, n: shape.n) {
+            let c = groupConstants + [
+                MetalFunctionConstant(index: 20, value: .uint32(shape.m)),
+                MetalFunctionConstant(index: 21, value: .uint32(shape.n)),
+                MetalFunctionConstant(index: 22, value: .bool(true)),
+            ]
             splitK[shape] = try context.pipeline(
                 "dequant_int4_gemv_splitk",
-                constants: groupConstants + [
-                    MetalFunctionConstant(index: 20, value: .uint32(shape.m)),
-                    MetalFunctionConstant(index: 21, value: .uint32(shape.n)),
-                    MetalFunctionConstant(index: 22, value: .bool(true)),
-                ],
+                constants: c,
+                maxTotalThreadsPerThreadgroup: 256)
+            splitKAligned4[shape] = try context.pipeline(
+                "dequant_int4_gemv_splitk",
+                constants: c + [Self.aligned4Constant],
                 maxTotalThreadsPerThreadgroup: 256)
         }
         self.splitKSpecialized = splitK
+        self.splitKSpecializedAligned4 = splitKAligned4
     }
 
     /// Few rows over a long input: the shape `dequant_int4_gemv_splitk` is
@@ -156,11 +204,34 @@ final class DequantInt4GEMV {
         // guarantees two-byte sub-tensor alignment but not four-byte alignment.
         precondition(weightsOffset % 2 == 0,
                      "dequant_int4_gemv_simd needs a 2-aligned weightsOffset, got \(weightsOffset)")
+        let aligned4 = Self.isAligned4(weights, offset: weightsOffset)
+        let shape = Shape(m: m, n: n)
         let useSplitK = splitK && outputGate == nil && queryCount == 1
             && Self.prefersSplitK(m: m, n: n) && n % 256 == 0
-        encoder.setComputePipelineState(
-            useSplitK ? (splitKSpecialized[Shape(m: m, n: n)] ?? splitKPipeline)
-            : outputGate == nil ? (specializedPipelines[Shape(m: m, n: n)] ?? pipeline) : gatedPipeline)
+        var rowsPerTG = Self.rowsPerThreadgroup
+        if useSplitK {
+            let pso = aligned4
+                ? (splitKSpecializedAligned4[shape] ?? splitKAligned4Pipeline)
+                : (splitKSpecialized[shape] ?? splitKPipeline)
+            encoder.setComputePipelineState(pso)
+        } else if outputGate == nil && queryCount == 1 && aligned4 && Self.fastDecodeEnabled
+                    && m >= 2_048 && n >= 1024,
+                  let r2 = r2Sg8Pipeline(shape) {
+            encoder.setComputePipelineState(r2)
+            rowsPerTG = 16
+        } else if outputGate == nil && queryCount == 1 && aligned4 && Self.fastDecodeEnabled
+                    && n == 256 && m >= 4096,
+                  let r4 = r4Sg8Pipeline(shape) {
+            encoder.setComputePipelineState(r4)
+            rowsPerTG = 32
+        } else if outputGate == nil {
+            let pso = aligned4
+                ? (specializedPipelinesAligned4[shape] ?? pipelineAligned4)
+                : (specializedPipelines[shape] ?? pipeline)
+            encoder.setComputePipelineState(pso)
+        } else {
+            encoder.setComputePipelineState(gatedPipeline)
+        }
         if let outputGate { encoder.setBuffer(outputGate, offset: outputGateOffset, index: 7) }
         encoder.setBuffer(weights, offset: weightsOffset, index: 0)
         encoder.setBuffer(scales, offset: scalesOffset, index: 1)
@@ -182,7 +253,7 @@ final class DequantInt4GEMV {
             return
         }
         let threadgroupCount = MTLSize(
-            width: (Int(m) + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup,
+            width: (Int(m) + rowsPerTG - 1) / rowsPerTG,
             height: queryCount,
             depth: 1)
         encoder.dispatchThreadgroups(threadgroupCount,
@@ -219,6 +290,118 @@ final class DequantInt4GEMV {
             threadsPerThreadgroup: MTLSize(width: 32 * Self.rowsPerThreadgroup, height: 1, depth: 1))
         encoder.endEncoding()
         return true
+    }
+
+    /// Fused gate + up + SiLU*up (or GELU*up) in one dispatch, bit-for-bit
+    /// identical to `encodePair` followed by `silu_mul_fp16` / `gelu_mul_fp16`.
+    func encodeGateUpAct(commandBuffer: MTLCommandBuffer, gate: Matrix, up: Matrix,
+                         x: MTLBuffer, xOffset: Int,
+                         act: MTLBuffer, actOffset: Int,
+                         m: UInt32, n: UInt32, silu: Bool) -> Bool {
+        let aligned4 = Self.isAligned4(gate.weights, offset: gate.weightsOffset)
+            && Self.isAligned4(up.weights, offset: up.weightsOffset)
+        guard Self.fastDecodeEnabled, n % UInt32(groupSize) == 0,
+              gate.weightsOffset % 2 == 0, up.weightsOffset % 2 == 0,
+              let pipeline = gateUpActPipeline(Shape(m: m, n: n), aligned4: aligned4, silu: silu),
+              let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(gate.weights, offset: gate.weightsOffset, index: 0)
+        encoder.setBuffer(gate.scales, offset: gate.scalesOffset, index: 1)
+        encoder.setBuffer(gate.biases, offset: gate.biasesOffset, index: 2)
+        encoder.setBuffer(up.weights, offset: up.weightsOffset, index: 3)
+        encoder.setBuffer(up.scales, offset: up.scalesOffset, index: 4)
+        encoder.setBuffer(up.biases, offset: up.biasesOffset, index: 5)
+        encoder.setBuffer(x, offset: xOffset, index: 6)
+        encoder.setBuffer(act, offset: actOffset, index: 7)
+        var values = (m, n)
+        encoder.setBytes(&values.0, length: 4, index: 8)
+        encoder.setBytes(&values.1, length: 4, index: 9)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (Int(m) + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup,
+                    height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32 * Self.rowsPerThreadgroup, height: 1, depth: 1))
+        encoder.endEncoding()
+        return true
+    }
+
+    func encodeGateUpSilu(commandBuffer: MTLCommandBuffer, gate: Matrix, up: Matrix,
+                          x: MTLBuffer, xOffset: Int,
+                          act: MTLBuffer, actOffset: Int,
+                          m: UInt32, n: UInt32) -> Bool {
+        encodeGateUpAct(commandBuffer: commandBuffer, gate: gate, up: up,
+                        x: x, xOffset: xOffset, act: act, actOffset: actOffset,
+                        m: m, n: n, silu: true)
+    }
+
+    private func r2Sg8Pipeline(_ shape: Shape) -> MTLComputePipelineState? {
+        let specialized = specializedPipelines[shape] != nil
+        let key = specialized ? shape : Shape(m: 0, n: 0)
+        rowsLock.lock()
+        defer { rowsLock.unlock() }
+        if let p = r2Sg8Pipelines[key] { return p }
+        let shapeConstants: [MetalFunctionConstant] = specialized ? [
+            MetalFunctionConstant(index: 20, value: .uint32(shape.m)),
+            MetalFunctionConstant(index: 21, value: .uint32(shape.n)),
+            MetalFunctionConstant(index: 22, value: .bool(true)),
+        ] : []
+        guard let p = try? context.pipeline(
+            "dequant_int4_gemv_r2_sg8",
+            constants: groupConstants + shapeConstants + [Self.aligned4Constant],
+            maxTotalThreadsPerThreadgroup: 256) else { return nil }
+        r2Sg8Pipelines[key] = p
+        return p
+    }
+
+    private func r4Sg8Pipeline(_ shape: Shape) -> MTLComputePipelineState? {
+        let specialized = specializedPipelines[shape] != nil
+        let key = specialized ? shape : Shape(m: 0, n: 0)
+        rowsLock.lock()
+        defer { rowsLock.unlock() }
+        if let p = r4Sg8Pipelines[key] { return p }
+        let shapeConstants: [MetalFunctionConstant] = specialized ? [
+            MetalFunctionConstant(index: 20, value: .uint32(shape.m)),
+            MetalFunctionConstant(index: 21, value: .uint32(shape.n)),
+            MetalFunctionConstant(index: 22, value: .bool(true)),
+        ] : []
+        guard let p = try? context.pipeline(
+            "dequant_int4_gemv_r4_sg8",
+            constants: groupConstants + shapeConstants + [Self.aligned4Constant],
+            maxTotalThreadsPerThreadgroup: 256) else { return nil }
+        r4Sg8Pipelines[key] = p
+        return p
+    }
+
+    private func gateUpActPipeline(_ shape: Shape, aligned4: Bool, silu: Bool) -> MTLComputePipelineState? {
+        let specialized = specializedPipelines[shape] != nil
+        let key = specialized ? shape : Shape(m: 0, n: 0)
+        rowsLock.lock()
+        defer { rowsLock.unlock() }
+        if silu {
+            if aligned4, let pipeline = gateUpSiluAligned4Pipelines[key] { return pipeline }
+            if !aligned4, let pipeline = gateUpSiluPipelines[key] { return pipeline }
+        } else {
+            if aligned4, let pipeline = gateUpGeluAligned4Pipelines[key] { return pipeline }
+            if !aligned4, let pipeline = gateUpGeluPipelines[key] { return pipeline }
+        }
+        let shapeConstants: [MetalFunctionConstant] = specialized ? [
+            MetalFunctionConstant(index: 20, value: .uint32(shape.m)),
+            MetalFunctionConstant(index: 21, value: .uint32(shape.n)),
+            MetalFunctionConstant(index: 22, value: .bool(true)),
+        ] : []
+        let extra = aligned4 ? [Self.aligned4Constant] : []
+        let name = silu ? "shared_int4_gate_up_silu_simd" : "shared_int4_gate_up_gelu_simd"
+        guard let pipeline = try? context.pipeline(
+            name,
+            constants: groupConstants + shapeConstants + extra,
+            maxTotalThreadsPerThreadgroup: 256) else { return nil }
+        if silu {
+            if aligned4 { gateUpSiluAligned4Pipelines[key] = pipeline }
+            else { gateUpSiluPipelines[key] = pipeline }
+        } else {
+            if aligned4 { gateUpGeluAligned4Pipelines[key] = pipeline }
+            else { gateUpGeluPipelines[key] = pipeline }
+        }
+        return pipeline
     }
 
     private func pairPipeline(_ shape: Shape) -> MTLComputePipelineState? {
@@ -262,11 +445,32 @@ final class DequantInt4GEMV {
                     y: MTLBuffer, yOffset: Int = 0, yStride: Int,
                     m: UInt32, n: UInt32, rowCount: Int) -> Bool {
         guard canEncodeRows(n: n, weightsOffset: weightsOffset, rowCount: rowCount),
-              let pipeline = rowsPipeline(rowCount),
               let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
+        let ok = encodeRows(into: encoder,
+                            weights: weights, weightsOffset: weightsOffset,
+                            scales: scales, scalesOffset: scalesOffset,
+                            biases: biases, biasesOffset: biasesOffset,
+                            x: x, xOffset: xOffset, xStride: xStride,
+                            y: y, yOffset: yOffset, yStride: yStride,
+                            m: m, n: n, rowCount: rowCount)
+        encoder.endEncoding()
+        return ok
+    }
+
+    @discardableResult
+    func encodeRows(into encoder: MTLComputeCommandEncoder,
+                    weights: MTLBuffer, weightsOffset: Int,
+                    scales: MTLBuffer, scalesOffset: Int,
+                    biases: MTLBuffer, biasesOffset: Int,
+                    x: MTLBuffer, xOffset: Int = 0, xStride: Int,
+                    y: MTLBuffer, yOffset: Int = 0, yStride: Int,
+                    m: UInt32, n: UInt32, rowCount: Int) -> Bool {
+        let aligned4 = Self.isAligned4(weights, offset: weightsOffset)
+        guard canEncodeRows(n: n, weightsOffset: weightsOffset, rowCount: rowCount),
+              let pipeline = rowsPipeline(rowCount, aligned4: aligned4) else { return false }
         // Each SIMD group of the pair kernel computes two output rows.
         var outputsPerSIMD = Self.outputsPerSIMD(m: Int(m), rowCount: rowCount)
-        if outputsPerSIMD > 1, let wide = wideRowsPipeline(rowCount, outputs: outputsPerSIMD) {
+        if outputsPerSIMD > 1, let wide = wideRowsPipeline(rowCount, outputs: outputsPerSIMD, aligned4: aligned4) {
             encoder.setComputePipelineState(wide)
         } else {
             outputsPerSIMD = 1
@@ -287,7 +491,6 @@ final class DequantInt4GEMV {
             MTLSize(width: (Int(m) + outputsPerGroup - 1) / outputsPerGroup,
                     height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32 * Self.rowsPerThreadgroup, height: 1, depth: 1))
-        encoder.endEncoding()
         return true
     }
 
@@ -306,30 +509,98 @@ final class DequantInt4GEMV {
         return rowCount <= 5 ? 4 : 2
     }
 
-    private func wideRowsPipeline(_ rowCount: Int, outputs: Int) -> MTLComputePipelineState? {
+    private func wideRowsPipeline(_ rowCount: Int, outputs: Int, aligned4: Bool = false) -> MTLComputePipelineState? {
         let key = rowCount * 8 + outputs
         rowsLock.lock()
         defer { rowsLock.unlock() }
-        if let pipeline = wideRowsPipelines[key] { return pipeline }
+        if aligned4, let pipeline = wideRowsAligned4Pipelines[key] { return pipeline }
+        if !aligned4, let pipeline = wideRowsPipelines[key] { return pipeline }
+        let fn: String
+        if Self.fastDecodeEnabled && rowCount <= 4 {
+            fn = outputs == 4 ? "dequant_int4_gemv_rows_x4_r4" : "dequant_int4_gemv_rows_pair_r4"
+        } else {
+            fn = outputs == 4 ? "dequant_int4_gemv_rows_x4" : "dequant_int4_gemv_rows_pair"
+        }
+        let extra = aligned4 ? [Self.aligned4Constant] : []
         guard let pipeline = try? context.pipeline(
-            outputs == 4 ? "dequant_int4_gemv_rows_x4" : "dequant_int4_gemv_rows_pair",
+            fn,
             constants: groupConstants + [
-                MetalFunctionConstant(index: 28, value: .uint32(UInt32(rowCount)))],
+                MetalFunctionConstant(index: 28, value: .uint32(UInt32(rowCount)))] + extra,
             maxTotalThreadsPerThreadgroup: 256) else { return nil }
-        wideRowsPipelines[key] = pipeline
+        if aligned4 { wideRowsAligned4Pipelines[key] = pipeline }
+        else { wideRowsPipelines[key] = pipeline }
         return pipeline
     }
 
-    private func rowsPipeline(_ rowCount: Int) -> MTLComputePipelineState? {
+    private func rowsPipeline(_ rowCount: Int, aligned4: Bool = false) -> MTLComputePipelineState? {
         rowsLock.lock()
         defer { rowsLock.unlock() }
-        if let pipeline = rowsPipelines[rowCount] { return pipeline }
+        if aligned4, let pipeline = rowsAligned4Pipelines[rowCount] { return pipeline }
+        if !aligned4, let pipeline = rowsPipelines[rowCount] { return pipeline }
+        let fn = (Self.fastDecodeEnabled && rowCount <= 4)
+            ? "dequant_int4_gemv_rows_r4"
+            : "dequant_int4_gemv_rows"
+        let extra = aligned4 ? [Self.aligned4Constant] : []
         guard let pipeline = try? context.pipeline(
-            "dequant_int4_gemv_rows",
+            fn,
             constants: groupConstants + [
-                MetalFunctionConstant(index: 28, value: .uint32(UInt32(rowCount)))],
+                MetalFunctionConstant(index: 28, value: .uint32(UInt32(rowCount)))] + extra,
             maxTotalThreadsPerThreadgroup: 256) else { return nil }
-        rowsPipelines[rowCount] = pipeline
+        if aligned4 { rowsAligned4Pipelines[rowCount] = pipeline }
+        else { rowsPipelines[rowCount] = pipeline }
+        return pipeline
+    }
+
+    /// Fused gate + up + SiLU*up over `rowCount` (2...8) speculative verify rows.
+    func encodeGateUpSiluRows(commandBuffer: MTLCommandBuffer,
+                              gate: Matrix, up: Matrix,
+                              x: MTLBuffer, xOffset: Int = 0, xStride: Int,
+                              act: MTLBuffer, actOffset: Int = 0, yStride: Int,
+                              m: UInt32, n: UInt32, rowCount: Int) -> Bool {
+        let aligned4 = Self.isAligned4(gate.weights, offset: gate.weightsOffset)
+            && Self.isAligned4(up.weights, offset: up.weightsOffset)
+        guard Self.fastDecodeEnabled,
+              (2...Self.maximumSharedRows).contains(rowCount),
+              n % UInt32(groupSize) == 0,
+              gate.weightsOffset % 2 == 0, up.weightsOffset % 2 == 0,
+              let pipeline = gateUpSiluRowsPipeline(rowCount, aligned4: aligned4),
+              let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(gate.weights, offset: gate.weightsOffset, index: 0)
+        encoder.setBuffer(gate.scales, offset: gate.scalesOffset, index: 1)
+        encoder.setBuffer(gate.biases, offset: gate.biasesOffset, index: 2)
+        encoder.setBuffer(up.weights, offset: up.weightsOffset, index: 3)
+        encoder.setBuffer(up.scales, offset: up.scalesOffset, index: 4)
+        encoder.setBuffer(up.biases, offset: up.biasesOffset, index: 5)
+        encoder.setBuffer(x, offset: xOffset, index: 6)
+        encoder.setBuffer(act, offset: actOffset, index: 7)
+        var values = (m, n, UInt32(xStride), UInt32(yStride))
+        encoder.setBytes(&values.0, length: 4, index: 8)
+        encoder.setBytes(&values.1, length: 4, index: 9)
+        encoder.setBytes(&values.2, length: 4, index: 10)
+        encoder.setBytes(&values.3, length: 4, index: 11)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (Int(m) + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup,
+                    height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32 * Self.rowsPerThreadgroup, height: 1, depth: 1))
+        encoder.endEncoding()
+        return true
+    }
+
+    private func gateUpSiluRowsPipeline(_ rowCount: Int, aligned4: Bool) -> MTLComputePipelineState? {
+        rowsLock.lock()
+        defer { rowsLock.unlock() }
+        if aligned4, let pipeline = gateUpSiluRowsAligned4Pipelines[rowCount] { return pipeline }
+        if !aligned4, let pipeline = gateUpSiluRowsPipelines[rowCount] { return pipeline }
+        let fn = rowCount <= 4 ? "shared_int4_gate_up_silu_rows_r4" : "shared_int4_gate_up_silu_rows_r8"
+        let extra = aligned4 ? [Self.aligned4Constant] : []
+        guard let pipeline = try? context.pipeline(
+            fn,
+            constants: groupConstants + [
+                MetalFunctionConstant(index: 28, value: .uint32(UInt32(rowCount)))] + extra,
+            maxTotalThreadsPerThreadgroup: 256) else { return nil }
+        if aligned4 { gateUpSiluRowsAligned4Pipelines[rowCount] = pipeline }
+        else { gateUpSiluRowsPipelines[rowCount] = pipeline }
         return pipeline
     }
 }

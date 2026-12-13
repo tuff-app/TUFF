@@ -9,18 +9,36 @@ final class DecodeServiceOutbox: @unchecked Sendable {
         var total: Int
     }
 
+    private struct PendingChunk {
+        enum Channel {
+            case text
+            case thinking
+            case none
+        }
+        var channel: Channel
+        var text = ""
+        var token: AppTokenEvent?
+        var preparingToolCall = false
+    }
+
     private struct State {
-        var pendingText = ""
-        var pendingThinking = ""
+        var sealedChunks: [PendingChunk] = []
+        var pendingChunk: PendingChunk?
         var pendingBytes = 0
         var toolCallBytes = 0
         var latestPrefill: PrefillProgress?
-        var latestToken: AppTokenEvent?
+        var flushNow = false
         var terminal: DecodeServiceEvent?
         var terminalCommitted = false
         var toolCalls: [GFTokenizer.HistoricalToolCall] = []
         var finished = false
         var sequence: UInt64 = 0
+
+        mutating func sealCurrentChunk() {
+            guard let chunk = pendingChunk else { return }
+            sealedChunks.append(chunk)
+            pendingChunk = nil
+        }
     }
 
     private let condition = NSCondition()
@@ -60,17 +78,53 @@ final class DecodeServiceOutbox: @unchecked Sendable {
         case .token(let token):
             let bytes = token.textDelta.utf8.count
             if !state.terminalCommitted && bytes <= maximumPendingBytes - state.pendingBytes - state.toolCallBytes {
-                state.pendingText += token.textDelta
+                var switchedChannel = false
+                if let current = state.pendingChunk,
+                   current.channel != .text || current.preparingToolCall {
+                    state.sealCurrentChunk()
+                    switchedChannel = true
+                }
+                if state.pendingChunk == nil {
+                    state.pendingChunk = PendingChunk(channel: .text)
+                }
+                state.pendingChunk?.text += token.textDelta
+                state.pendingChunk?.token = token
                 state.pendingBytes += bytes
-                state.latestToken = token
+                if switchedChannel {
+                    state.flushNow = true
+                    condition.signal()
+                }
             } else if !state.terminalCommitted { overflow = true }
         case .thinking(let token):
             let bytes = token.textDelta.utf8.count
             if !state.terminalCommitted && bytes <= maximumPendingBytes - state.pendingBytes - state.toolCallBytes {
-                state.pendingThinking += token.textDelta
+                var switchedChannel = false
+                if let current = state.pendingChunk,
+                   current.channel != .thinking || current.preparingToolCall {
+                    state.sealCurrentChunk()
+                    switchedChannel = true
+                }
+                if state.pendingChunk == nil {
+                    state.pendingChunk = PendingChunk(channel: .thinking)
+                }
+                state.pendingChunk?.text += token.textDelta
+                state.pendingChunk?.token = token
                 state.pendingBytes += bytes
-                state.latestToken = token
+                if switchedChannel {
+                    state.flushNow = true
+                    condition.signal()
+                }
             } else if !state.terminalCommitted { overflow = true }
+        case .preparingToolCall:
+            if !state.terminalCommitted {
+                if state.pendingChunk == nil {
+                    state.pendingChunk = PendingChunk(channel: .none)
+                }
+                state.pendingChunk?.preparingToolCall = true
+                state.sealCurrentChunk()
+                state.flushNow = true
+                condition.signal()
+            }
         case .toolCalls(let calls):
             let converted = calls.map(\.historical)
             if !state.terminalCommitted,
@@ -127,39 +181,41 @@ final class DecodeServiceOutbox: @unchecked Sendable {
             if let frameWriter { try frameWriter.write(frame) }
             else { try handle.write(contentsOf: frame) }
         }
+        var lastTokenCount = 0
+        var lastDecodeSeconds = 0.0
         while true {
             condition.lock()
-            if state.terminal == nil, !state.finished {
+            if state.terminal == nil, !state.finished, !state.flushNow, state.sealedChunks.isEmpty {
                 _ = condition.wait(until: Date().addingTimeInterval(0.1))
             }
             let prefill = state.latestPrefill
-            let text = state.pendingText
-            let thinking = state.pendingThinking
-            let token = state.latestToken
+            if state.pendingChunk != nil {
+                state.sealCurrentChunk()
+            }
+            let chunks = state.sealedChunks
             let terminal = state.terminal
             let done = state.finished
             state.latestPrefill = nil
-            state.pendingText = ""
-            state.pendingThinking = ""
+            state.sealedChunks.removeAll(keepingCapacity: true)
             state.pendingBytes = 0
-            state.latestToken = nil
+            state.flushNow = false
             state.terminal = nil
             var prefillSequence: UInt64?
             if prefill != nil {
                 state.sequence &+= 1
                 prefillSequence = state.sequence
             }
-            var tokenSequence: UInt64?
-            if !text.isEmpty || !thinking.isEmpty || token != nil {
+            var sequencedChunks: [(UInt64, PendingChunk)] = []
+            sequencedChunks.reserveCapacity(chunks.count)
+            for chunk in chunks {
                 state.sequence &+= 1
-                tokenSequence = state.sequence
+                sequencedChunks.append((state.sequence, chunk))
             }
             condition.unlock()
 
             _ = memorySampler.sample()
 
-            if prefill == nil, text.isEmpty, thinking.isEmpty,
-               token == nil, terminal == nil, !done {
+            if prefill == nil, sequencedChunks.isEmpty, terminal == nil, !done {
                 let snapshot = DecodeServiceEvent(
                     kind: .memory, generationID: generationID,
                     currentMemoryBytes: memorySampler.sample(),
@@ -178,19 +234,26 @@ final class DecodeServiceOutbox: @unchecked Sendable {
                     visionTowerMappedBytes: towerBytes())
                 try write(snapshot)
             }
-            if !text.isEmpty || !thinking.isEmpty || token != nil {
-                let elapsed = token?.elapsedDecodeSeconds ?? 0
-                let count = (token?.index ?? -1) + 1
-                let snapshot = DecodeServiceEvent(
+            for (sequence, chunk) in sequencedChunks {
+                if let token = chunk.token {
+                    lastTokenCount = token.index + 1
+                    lastDecodeSeconds = token.elapsedDecodeSeconds
+                }
+                let count = lastTokenCount
+                let elapsed = lastDecodeSeconds
+                let text = chunk.channel == .text ? chunk.text : ""
+                let thinking = chunk.channel == .thinking && !chunk.text.isEmpty ? chunk.text : nil
+                var snapshot = DecodeServiceEvent(
                     kind: .snapshot, generationID: generationID,
-                    sequence: tokenSequence ?? 0, textDelta: text,
-                    thinkingDelta: thinking.isEmpty ? nil : thinking,
+                    sequence: sequence, textDelta: text,
+                    thinkingDelta: thinking,
                     tokenCount: count,
                     decodeSeconds: elapsed,
                     tokensPerSecond: elapsed > 0 ? Double(count) / elapsed : 0,
                     currentMemoryBytes: memorySampler.sample(),
                     peakMemoryBytes: memorySampler.peakBytes,
                     visionTowerMappedBytes: towerBytes())
+                if chunk.preparingToolCall { snapshot.preparingToolCall = true }
                 try write(snapshot)
             }
             if var terminal {

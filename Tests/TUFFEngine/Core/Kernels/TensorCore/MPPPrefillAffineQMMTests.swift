@@ -205,5 +205,15 @@ import TUFFValidationSupport
         // K must fill whole 256-deep steps: Gemma 4 26B's 2112-wide down
         // projection keeps the 64 x 32 tile.
         #expect(qmm.wideTileRows(m: 256, k: 2112) == 0)
+        // Width-aware selection defers narrow projections (n <= 256 with < 32
+        // wide threadgroups) to the 16x32 narrow tile, while keeping wide tiles
+        // for wider projections (n > 256).
+        #expect(qmm.wideTileRows(m: 1093, n: 4, k: 2048) == 0)
+        #expect(qmm.wideTileRows(m: 1093, n: 32, k: 2048) == 0)
+        #expect(qmm.wideTileRows(m: 1093, n: 512, k: 2048) == 1024)
+        #expect(qmm.wideTileRows(m: 128, n: 320, k: 2048) == 128)
+        // Boundary: m=255, n=256 launches 32 default groups so narrow tile is
+        // not chosen; wide tile must remain active rather than falling through.
+        #expect(qmm.wideTileRows(m: 255, n: 256, k: 2048) == 128)
     }
 }

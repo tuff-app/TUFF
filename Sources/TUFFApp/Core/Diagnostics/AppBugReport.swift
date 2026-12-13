@@ -27,7 +27,7 @@ public struct AppDiagnosticSystem: Equatable, Sendable {
         guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return "Unknown" }
         var data = [CChar](repeating: 0, count: size)
         guard sysctlbyname(name, &data, &size, nil, 0) == 0 else { return "Unknown" }
-        return String(cString: data)
+        return String(decoding: data.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 }
 

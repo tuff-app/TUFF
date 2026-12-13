@@ -389,11 +389,11 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     private func makeExpertCachePlan(experts: [Int],
                                      avoidingSlots rawAvoidingSlots: Set<Int>,
                                      purpose: ExpertReadPurpose) -> ExpertCachePlan? {
-        precondition(experts.count <= slotCount,
-                     "expert cache needs at least \(experts.count) slots")
         if let mappedExperts {
             return makeMappedPlan(experts: experts, mapped: mappedExperts, purpose: purpose)
         }
+        precondition(experts.count <= slotCount,
+                     "expert cache needs at least \(experts.count) slots")
         let avoidingSlots = Set(rawAvoidingSlots.filter { $0 >= 0 && $0 < slotCount })
 
         cacheLock.lock()
@@ -502,7 +502,7 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     public func executeExpertCachePlan(_ plan: ExpertCachePlan,
                                        purpose: ExpertReadPurpose) throws
         -> [(buffer: MTLBuffer, offset: UInt64, size: UInt64)] {
-        precondition(plan.experts.count <= slotCount,
+        precondition(mappedExperts != nil || plan.experts.count <= slotCount,
                      "expert cache plan exceeds slot count")
         precondition(plan.assignedSlots.count == plan.experts.count,
                      "expert cache plan slot count mismatch")
@@ -803,12 +803,12 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     }
 
     private func expertAdviceRanges(experts: [Int]) -> [(offset: UInt64, count: UInt64)] {
-        Set(experts).sorted().compactMap { expert in
+        Set(experts).compactMap { expert -> (offset: UInt64, count: UInt64)? in
             guard expert >= 0, expert < layout.expertsPerLayer else { return nil }
             let regionOffset = layout.expertOffset(layer: 0, expert: expert)
             guard regionOffset + layout.expertStride <= layout.streamSize else { return nil }
             return (layout.streamOffset + regionOffset, layout.expertStride)
-        }
+        }.sorted { $0.offset < $1.offset }
     }
 
     private func adviseRanges(_ ranges: [(offset: UInt64, count: UInt64)],
@@ -901,31 +901,42 @@ public final class PreadExpertStreamer: @unchecked Sendable {
         let page = Int(getpagesize())
         let part = (stride / MappedExperts.readSplit + page - 1) / page * page
         let parts = (stride + part - 1) / part
+        let totalParts = valid.count * parts
+        let workers = min(8, totalParts)
+        let cursorLock = NSLock()
+        nonisolated(unsafe) var nextPart = 0
         let errorLock = NSLock()
         nonisolated(unsafe) var firstError: Error?
-        DispatchQueue.concurrentPerform(iterations: valid.count * parts) { index in
-            let expert = valid[index / parts]
-            let start = (index % parts) * part
-            let count = min(part, stride - start)
-            var bytes: UInt64 = 0
-            var succeeded = false
-            defer {
-                metricsLock.lock()
-                if index % parts == 0 {
-                    metrics.record(purpose: purpose, bytes: bytes, succeeded: succeeded)
-                } else {
-                    metrics.addBytes(purpose: purpose, bytes: bytes)
-                }
-                metricsLock.unlock()
-            }
+        DispatchQueue.concurrentPerform(iterations: workers) { _ in
             do {
                 try mappedExperts.withScratch(bytes: part) { scratch in
-                    try readFull(into: scratch,
-                                 fileOffset: layout.streamOffset
-                                    + layout.expertOffset(layer: 0, expert: expert) + UInt64(start),
-                                 count: count, bytesRead: &bytes)
+                    while true {
+                        cursorLock.lock()
+                        let index = nextPart
+                        nextPart += 1
+                        cursorLock.unlock()
+                        if index >= totalParts { break }
+                        let expert = valid[index / parts]
+                        let start = (index % parts) * part
+                        let count = min(part, stride - start)
+                        var bytes: UInt64 = 0
+                        var succeeded = false
+                        defer {
+                            metricsLock.lock()
+                            if index % parts == 0 {
+                                metrics.record(purpose: purpose, bytes: bytes, succeeded: succeeded)
+                            } else {
+                                metrics.addBytes(purpose: purpose, bytes: bytes)
+                            }
+                            metricsLock.unlock()
+                        }
+                        try readFull(into: scratch,
+                                     fileOffset: layout.streamOffset
+                                        + layout.expertOffset(layer: 0, expert: expert) + UInt64(start),
+                                     count: count, bytesRead: &bytes)
+                        succeeded = true
+                    }
                 }
-                succeeded = true
             } catch {
                 errorLock.lock()
                 if firstError == nil { firstError = error }

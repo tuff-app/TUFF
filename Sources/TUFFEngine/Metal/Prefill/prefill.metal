@@ -23,6 +23,11 @@ constant constexpr float kPrefillGeluCubicCoeff = 0.044715f;
 constant uint FC_PREFILL_KV_RING_CAP [[function_constant(76)]];
 // Unset/false = gelu_pytorch_tanh (Gemma), true = silu (Qwen 3.6 SwiGLU).
 constant bool FC_PREFILL_ACT_SILU [[function_constant(77)]];
+constant bool FC_PREFILL_HC_VEC4 [[function_constant(78)]];
+
+static inline bool prefill_hc_vec4_enabled() {
+    return !is_function_constant_defined(FC_PREFILL_HC_VEC4) || FC_PREFILL_HC_VEC4;
+}
 
 static inline float prefill_gelu_pytorch_tanh(float x) {
     const float x3 = x * x * x;
@@ -607,6 +612,164 @@ kernel void prefill_router_gemma4_block(
             top_score[pos] = s;
         }
 
+        float max_s = top_score[0];
+        float sum_exp = 0.0f;
+        float exps[kPrefillRouterMaxTopK];
+        for (uint i = 0; i < KK; ++i) {
+            float e = fast::exp(top_score[i] - max_s);
+            exps[i] = e;
+            sum_exp += e;
+        }
+        for (uint i = 0; i < KK; ++i) {
+            const uint expert_idx = top_idx[i];
+            const float w = exps[i] / sum_exp;
+            const float gain = float(per_expert_scale[expert_idx]);
+            out_indices[row * top_k + i] = expert_idx;
+            out_weights[row * top_k + i] = half(w * gain);
+        }
+    }
+}
+
+// 16 tokens x 16 experts per threadgroup (256 threads).
+// Stages one quantization group (G <= 64) of pre-scaled FP32 hidden values and
+// INT8 router weights in threadgroup memory, then executes the exact sequential
+// k = 0..G-1 FMA chain and group accumulation as `prefill_router_gemma4_block`.
+// Produces bit-for-bit identical FP32 logits while cutting router weight DRAM
+// traffic by 16x and coalescing every read.
+[[kernel, max_total_threads_per_threadgroup(256)]]
+kernel void prefill_router_gemma4_logits_tiled(
+    device const uint8_t* W                [[buffer(0)]],
+    device const bfloat*  scales           [[buffer(1)]],
+    device const bfloat*  biases           [[buffer(2)]],
+    device const half*    hidden           [[buffer(3)]],
+    device const bfloat*  effective_scale  [[buffer(4)]],
+    device float*         out_logits       [[buffer(5)]],
+    constant uint&        T                [[buffer(6)]],
+    constant uint&        num_experts      [[buffer(7)]],
+    constant uint&        D                [[buffer(8)]],
+    constant uint&        hidden_stride    [[buffer(9)]],
+    uint2                 tg               [[threadgroup_position_in_grid]],
+    uint2                 lid              [[thread_position_in_threadgroup]]
+) {
+    constexpr uint kTileT = 16u;
+    constexpr uint kTileE = 16u;
+    // Padded inner strides avoid 16-way threadgroup memory bank conflicts.
+    threadgroup float   tg_x[kTileT][65];
+    threadgroup uint8_t tg_w[kTileE][68];
+
+    const uint tx = lid.x; // 0..<16 (expert offset)
+    const uint ty = lid.y; // 0..<16 (token offset)
+    const uint linear = ty * kTileE + tx; // 0..<256
+    const uint exp0 = tg.x * kTileE;
+    const uint row0 = tg.y * kTileT;
+    const uint e = exp0 + tx;
+    const uint row = row0 + ty;
+    const uint NE = min(num_experts, kPrefillRouterMaxExperts);
+    const uint G = quant_group_size();
+    const uint n_groups = D / G;
+    const uint elems = kTileT * G;
+
+    float acc = 0.0f;
+    for (uint g = 0; g < n_groups; ++g) {
+        const uint g_base = g * G;
+        for (uint idx = linear; idx < elems; idx += 256u) {
+            const uint r = idx / G;
+            const uint c = idx - r * G;
+            const uint gr = row0 + r;
+            tg_x[r][c] = (gr < T)
+                ? (float(hidden[gr * hidden_stride + g_base + c])
+                   * float(effective_scale[g_base + c]))
+                : 0.0f;
+            const uint ge = exp0 + r;
+            tg_w[r][c] = (ge < NE) ? W[ge * D + g_base + c] : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (row < T && e < NE) {
+            const float s = float(scales[e * n_groups + g]);
+            const float b = float(biases[e * n_groups + g]);
+            float dot_qx = 0.0f;
+            float sum_x = 0.0f;
+            for (uint k = 0; k < G; ++k) {
+                const float q = float(uint(tg_w[tx][k]));
+                const float xv = tg_x[ty][k];
+                dot_qx = fma(q, xv, dot_qx);
+                sum_x += xv;
+            }
+            acc = fma(s, dot_qx, acc);
+            acc = fma(b, sum_x, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (row < T && e < NE) {
+        out_logits[row * NE + e] = acc;
+    }
+}
+
+// Parallel SIMD-per-token top-K + softmax over precomputed FP32 router logits.
+// Matches `prefill_router_gemma4_block` bit for bit, including exact tie
+// breaking (lower expert index wins) and non-finite / -INFINITY handling.
+[[kernel, max_total_threads_per_threadgroup(256)]]
+kernel void prefill_router_topk_softmax_from_logits(
+    device const float*   logits           [[buffer(0)]],
+    device const bfloat*  per_expert_scale [[buffer(1)]],
+    device uint*          out_indices      [[buffer(2)]],
+    device half*          out_weights      [[buffer(3)]],
+    constant uint&        T                [[buffer(4)]],
+    constant uint&        num_experts      [[buffer(5)]],
+    constant uint&        top_k            [[buffer(6)]],
+    uint                  tg_idx           [[threadgroup_position_in_grid]],
+    uint                  sg_idx           [[simdgroup_index_in_threadgroup]],
+    uint                  lane             [[thread_index_in_simdgroup]]
+) {
+    const uint row = tg_idx * 8u + sg_idx;
+    if (row >= T) return;
+    const uint NE = min(num_experts, kPrefillRouterMaxExperts);
+    const uint KK = min(top_k, kPrefillRouterMaxTopK);
+    device const float* row_logits = logits + row * NE;
+
+    float my_scores[16];
+    const uint valid_slots = (lane < NE) ? (((NE - 1u - lane) >> 5u) + 1u) : 0u;
+    for (uint j = 0; j < valid_slots; ++j) {
+        my_scores[j] = row_logits[lane + (j << 5u)];
+    }
+
+    uint picked_mask = 0u;
+    uint top_idx[kPrefillRouterMaxTopK];
+    float top_score[kPrefillRouterMaxTopK];
+    for (uint i = 0; i < KK; ++i) {
+        float best_s = -INFINITY;
+        uint best_e = 0xFFFFFFFFu;
+        for (uint j = 0; j < valid_slots; ++j) {
+            if ((picked_mask & (1u << j)) != 0u) continue;
+            const float s = my_scores[j];
+            const uint e = lane + (j << 5u);
+            if (s > best_s || (s == best_s && s > -INFINITY && e < best_e)) {
+                best_s = s;
+                best_e = e;
+            }
+        }
+        for (uint offset = 16u; offset > 0u; offset >>= 1u) {
+            const float os = simd_shuffle_xor(best_s, offset);
+            const uint oe = simd_shuffle_xor(best_e, offset);
+            if (os > best_s || (os == best_s && oe < best_e)) {
+                best_s = os;
+                best_e = oe;
+            }
+        }
+        if (best_e == 0xFFFFFFFFu) {
+            top_idx[i] = 0u;
+            top_score[i] = -INFINITY;
+        } else {
+            top_idx[i] = best_e;
+            top_score[i] = best_s;
+            if ((best_e & 31u) == lane) {
+                picked_mask |= (1u << (best_e >> 5u));
+            }
+        }
+    }
+
+    if (lane == 0u) {
         float max_s = top_score[0];
         float sum_exp = 0.0f;
         float exps[kPrefillRouterMaxTopK];
@@ -1556,6 +1719,18 @@ void prefill_rmsnorm_bf16w_grouped_centered_block(
     device half* yr = out + base;
     device const bfloat* w = weight + stream * D;
     const float inv = prefill_rms_block_inv(xr, D, eps, lid, lsize, lane, sg, sgs, partial);
+    if (prefill_hc_vec4_enabled() && (D & 3u) == 0u) {
+        const uint D4 = D >> 2u;
+        device const half4* xr4 = (device const half4*)xr;
+        device half4* yr4 = (device half4*)yr;
+        device const packed_ushort4* w4 = (device const packed_ushort4*)w;
+        for (uint i = lid; i < D4; i += lsize) {
+            const float4 xv = float4(xr4[i]);
+            const float4 wv = as_type<float4>(uint4(ushort4(w4[i])) << 16u);
+            yr4[i] = half4(xv * inv * (1.0f + wv));
+        }
+        return;
+    }
     for (uint i = lid; i < D; i += lsize) {
         yr[i] = half(float(xr[i]) * inv * (1.0f + float(w[i])));
     }
@@ -1594,6 +1769,23 @@ void prefill_hc_combine_block(
     device const half* u = up + token * S * D;
     device const half* n = normed + token * S * D;
     device half* m = mixed + token * D;
+    if (prefill_hc_vec4_enabled() && (D & 3u) == 0u) {
+        const uint D4 = D >> 2u;
+        device const half4* u4 = (device const half4*)u;
+        device const half4* n4 = (device const half4*)n;
+        device half4* m4 = (device half4*)m;
+        for (uint d4 = lid + tg3.x * lsize; d4 < D4; d4 += lsize * kPrefillHCCombineGroups) {
+            float4 acc = float4(0.0f);
+            for (uint s = 0; s < S; ++s) {
+                const uint idx = s * D4 + d4;
+                const float4 uv = float4(u4[idx]);
+                const float4 gate = 1.0f / (1.0f + exp(-uv));
+                acc = fma(gate, float4(n4[idx]), acc);
+            }
+            m4[d4] = half4(acc / float(S));
+        }
+        return;
+    }
     for (uint d = lid + tg3.x * lsize; d < D; d += lsize * kPrefillHCCombineGroups) {
         float acc = 0.0f;
         for (uint s = 0; s < S; ++s) {
@@ -1623,6 +1815,35 @@ void prefill_hc_inject_block(
     const uint t = gid / (D * S);
     const float gate = 2.0f / (1.0f + exp(-float(injRaw[t * S + s]) * scale));
     hidden[gid] = half(float(hidden[gid]) + float(branch[t * D + d]) * gate);
+}
+
+// Vectorized half4 counterpart of `prefill_hc_inject_block`: each thread
+// handles 4 elements across all `S` streams for one token, reading `branch`
+// once and avoiding integer divisions.
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void prefill_hc_inject_vec4_block(
+    device half*        hidden  [[buffer(0)]],   // [T, S * D]
+    device const half*  branch  [[buffer(1)]],   // [T, D]
+    device const half*  injRaw  [[buffer(2)]],   // [T, S]
+    constant uint&      T       [[buffer(3)]],
+    constant uint&      D       [[buffer(4)]],
+    constant uint&      S       [[buffer(5)]],
+    constant float&     scale   [[buffer(6)]],   // 1 / streams
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint D4 = D >> 2u;
+    const uint d4 = gid.x;
+    const uint t  = gid.y;
+    if (d4 >= D4 || t >= T) return;
+    device const half4* b4 = (device const half4*)(branch + t * D);
+    const float4 bv = float4(b4[d4]);
+    device half4* hBase = (device half4*)(hidden + t * S * D);
+    device const half* inj = injRaw + t * S;
+    for (uint s = 0; s < S; ++s) {
+        const float gate = 2.0f / (1.0f + exp(-float(inj[s]) * scale));
+        const uint idx = s * D4 + d4;
+        hBase[idx] = half4(fma(bv, gate, float4(hBase[idx])));
+    }
 }
 
 // Tile one token's embedding across every stream, so all four start from the

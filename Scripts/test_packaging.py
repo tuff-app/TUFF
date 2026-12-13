@@ -30,14 +30,15 @@ def check(app):
     # Lightweight host roles share one executable. Family helpers are installed
     # on demand and must never be embedded in the app.
     main = app / 'Contents/MacOS/TUFF'
-    for link in ['Resources/bin/TUFFCLI', 'Resources/bin/TUFFServer']:
+    for link in ['Resources/bin/TUFFCLI', 'Resources/bin/TUFFRepack', 'Resources/bin/TUFFServer']:
         path = app / 'Contents' / link
         assert path.is_symlink() and path.resolve() == main.resolve(), link
     for name in ['TUFFCLI', 'TUFFServer']:
         usage = subprocess.check_output([str(app / 'Contents/Resources/bin' / name), '--help'], text=True)
         assert f'usage: {name}' in usage, name
-    for name in ['tuff', 'TUFFRepack']:
-        assert not (app / 'Contents/Resources/bin' / name).is_symlink(), name
+    repack_usage = subprocess.check_output([str(app / 'Contents/Resources/bin/TUFFRepack'), '--help'], text=True)
+    assert 'TUFFRepack' in repack_usage, repack_usage
+    assert not (app / 'Contents/Resources/bin/tuff').is_symlink(), 'tuff'
     agent = app / 'Contents/Library/LaunchAgents' / (info['CFBundleIdentifier'] + '.server.plist')
     job = plistlib.loads(agent.read_bytes())
     assert job['BundleProgram'] == 'Contents/Resources/bin/TUFFServer'

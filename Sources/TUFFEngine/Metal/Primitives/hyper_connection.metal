@@ -147,8 +147,7 @@ void hc_down_inject_splitk(
     float acc = 0.0f;
     for (uint blk = sg_idx; blk < full_blocks; blk += splits) {
         const uint byte_base = blk * 128u + lane * 4u;
-        device const ushort* wp = (device const ushort*)(W_row + byte_base);
-        const uint w4 = uint(wp[0]) | (uint(wp[1]) << 16);
+        const uint w4 = int4_load_w4(W_row + byte_base);
         const uint g  = blk * groups_per_block + (lane >> lane_shift);
         const float s = float(s_row[g]);
         const float b = float(b_row[g]);
@@ -250,8 +249,7 @@ void hc_down_inject_splitk_rows(
     for (uint r = 0; r < max_rows; ++r) acc[r] = 0.0f;
     for (uint blk = sg_idx; blk < full_blocks; blk += splits) {
         const uint byte_base = blk * 128u + lane * 4u;
-        device const ushort* wp = (device const ushort*)(W_row + byte_base);
-        const uint w4 = uint(wp[0]) | (uint(wp[1]) << 16);
+        const uint w4 = int4_load_w4(W_row + byte_base);
         const uint g  = blk * groups_per_block + (lane >> lane_shift);
         const float s = float(s_row[g]);
         const float b = float(b_row[g]);
@@ -417,4 +415,126 @@ void hc_inject_rows_fp16(
     const float gate = 2.0f * hc_sigmoid(float(injRaw[row * groups + g]) * scale);
     device half* h = hyper + row * total;
     h[gid] = half(float(h[gid]) + float(branch[row * d + i]) * gate);
+}
+
+// ============================================================================
+// Fused hyper-connection inject + grouped centered RMSNorm.
+//
+// In every layer, the attention branch writes into `hyper` through `injRaw`
+// and the feed-forward hyper-connection immediately runs grouped centered
+// RMSNorm over the updated `hyper`. Doing both in one 256-thread-per-stream
+// threadgroup updates `hyper` in place and computes the exact same stride-256
+// sum-of-squares and normalized output without re-reading `hyper` from DRAM.
+// ============================================================================
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void hc_inject_and_norm_grouped_centered(
+    device       half*   hyper      [[buffer(0)]],   // [G * D] FP16, updated in place
+    device const half*   branch     [[buffer(1)]],   // [D]     FP16
+    device const half*   injRaw     [[buffer(2)]],   // [G]     FP16
+    device const bfloat* weight     [[buffer(3)]],   // [G * D] BF16
+    device       half*   out        [[buffer(4)]],   // [G * D] FP16
+    constant     uint&   D          [[buffer(5)]],
+    constant     float&  eps        [[buffer(6)]],
+    constant     uint&   groups     [[buffer(7)]],
+    constant     float&  scale      [[buffer(8)]],
+    uint  group             [[threadgroup_position_in_grid]],
+    uint  lid               [[thread_position_in_threadgroup]],
+    uint  lsize             [[threads_per_threadgroup]],
+    uint  simd_lane_id      [[thread_index_in_simdgroup]],
+    uint  simd_group_id     [[simdgroup_index_in_threadgroup]],
+    uint  simdgroups        [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float partial[8];
+    const float gate = 2.0f * hc_sigmoid(float(injRaw[group]) * scale);
+    device       half*   hg = hyper + group * D;
+    device const bfloat* wg = weight + group * D;
+    device       half*   og = out + group * D;
+
+    float acc = 0.0f;
+    for (uint i = lid; i < D; i += lsize) {
+        const half updated = half(float(hg[i]) + float(branch[i]) * gate);
+        hg[i] = updated;
+        const float v = float(updated);
+        acc = fma(v, v, acc);
+    }
+    acc = simd_sum(acc);
+    if (simd_lane_id == 0) {
+        partial[simd_group_id] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group_id == 0) {
+        float v = (simd_lane_id < simdgroups) ? partial[simd_lane_id] : 0.0f;
+        v = simd_sum(v);
+        if (simd_lane_id == 0) {
+            float mean_sq = v / float(D);
+            partial[0] = rsqrt(mean_sq + eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = partial[0];
+    for (uint i = lid; i < D; i += lsize) {
+        const float xv = float(hg[i]);
+        const float wv = 1.0f + float(wg[i]);
+        og[i] = half(xv * inv * wv);
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void hc_inject_and_norm_grouped_centered_rows(
+    device       half*   hyper      [[buffer(0)]],   // [rows, G * D] FP16, updated in place
+    device const half*   branch     [[buffer(1)]],   // [rows, D]     FP16
+    device const half*   injRaw     [[buffer(2)]],   // [rows, G]     FP16
+    device const bfloat* weight     [[buffer(3)]],   // [G * D]       BF16
+    device       half*   out        [[buffer(4)]],   // [rows, G * D] FP16
+    constant     uint&   D          [[buffer(5)]],
+    constant     float&  eps        [[buffer(6)]],
+    constant     uint&   groups     [[buffer(7)]],
+    constant     float&  scale      [[buffer(8)]],
+    uint2 tg                [[threadgroup_position_in_grid]],
+    uint2 lid2              [[thread_position_in_threadgroup]],
+    uint2 lsize2            [[threads_per_threadgroup]],
+    uint  simd_lane_id      [[thread_index_in_simdgroup]],
+    uint  simd_group_id     [[simdgroup_index_in_threadgroup]],
+    uint  simdgroups        [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float partial[8];
+    const uint lid = lid2.x;
+    const uint lsize = lsize2.x;
+    const uint group = tg.x;
+    const uint row = tg.y;
+    const float gate = 2.0f * hc_sigmoid(float(injRaw[row * groups + group]) * scale);
+    const uint base = (row * groups + group) * D;
+    device       half*   hg = hyper + base;
+    device const half*   br = branch + row * D;
+    device const bfloat* wg = weight + group * D;
+    device       half*   og = out + base;
+
+    float acc = 0.0f;
+    for (uint i = lid; i < D; i += lsize) {
+        const half updated = half(float(hg[i]) + float(br[i]) * gate);
+        hg[i] = updated;
+        const float v = float(updated);
+        acc = fma(v, v, acc);
+    }
+    acc = simd_sum(acc);
+    if (simd_lane_id == 0) {
+        partial[simd_group_id] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group_id == 0) {
+        float v = (simd_lane_id < simdgroups) ? partial[simd_lane_id] : 0.0f;
+        v = simd_sum(v);
+        if (simd_lane_id == 0) {
+            float mean_sq = v / float(D);
+            partial[0] = rsqrt(mean_sq + eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = partial[0];
+    for (uint i = lid; i < D; i += lsize) {
+        const float xv = float(hg[i]);
+        const float wv = 1.0f + float(wg[i]);
+        og[i] = half(xv * inv * wv);
+    }
 }

@@ -66,6 +66,7 @@ public final class RemoteInferenceClient: AppInferenceClient, Sendable {
         var firstToken: ContinuousClock.Instant?
         var index = 0
         var calls: [AppToolCall] = []
+        var reportedPreparingToolCall = false
         func seconds(_ duration: Duration) -> Double {
             Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
         }
@@ -81,7 +82,16 @@ public final class RemoteInferenceClient: AppInferenceClient, Sendable {
                 index += 1
                 if case .text = event { continuation.yield(.token(token)) }
                 else { continuation.yield(.thinking(token)) }
+            case .preparingToolCall:
+                if !reportedPreparingToolCall {
+                    reportedPreparingToolCall = true
+                    continuation.yield(.preparingToolCall)
+                }
             case .toolCall(let call):
+                if !reportedPreparingToolCall {
+                    reportedPreparingToolCall = true
+                    continuation.yield(.preparingToolCall)
+                }
                 calls.append(AppToolCall(id: call.id, name: call.name, arguments: call.arguments))
             case .finished(let completion):
                 try Task.checkCancellation()

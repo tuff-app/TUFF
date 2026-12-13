@@ -375,6 +375,9 @@ public struct DecodeServiceEvent: Codable, Sendable {
     /// Calls the model made, on a finished event. Parsed and validated
     /// against the declared tool names; nothing has run.
     public var toolCalls: [InferenceToolCall]?
+    /// True on a snapshot once the model opens a tool call, so the UI can show
+    /// tool activity immediately instead of freezing while arguments stream.
+    public var preparingToolCall: Bool?
     /// A machine-readable failure, so the app can tell a malformed tool call
     /// from other errors.
     public var errorKind: String?

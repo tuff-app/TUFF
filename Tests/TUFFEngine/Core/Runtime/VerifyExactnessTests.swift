@@ -94,8 +94,10 @@ import TUFFTestSupport
         try await verify.commitSpeculativePrefix(1)
         var firstMismatch: Int?
         for layer in 1...model.config.numLayers {
-            guard let a = decodeLayers[layer], let b = verifyLayers[layer] else { continue }
-            let differing = zip(a, b).filter { $0 != $1 }.count
+            let a = try #require(decodeLayers[layer], "missing decode output for layer \(layer)")
+            let b = try #require(verifyLayers[layer], "missing verify output for layer \(layer)")
+            #expect(a.count == b.count, "layer \(layer) width mismatch")
+            let differing = zip(a, b).filter { $0.bitPattern != $1.bitPattern }.count
             let worst = zip(a, b).map { abs($0 - $1) }.max() ?? 0
             print("layer \(layer) linear=\(model.config.layerIsLinear(layer - 1)) differing=\(differing) worst=\(worst)")
             if differing > 0, firstMismatch == nil { firstMismatch = layer }

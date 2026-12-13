@@ -125,7 +125,7 @@ public struct AppAnswerRunner: Sendable {
                         calls = parsed
                     case .finished, .cancelled, .failed:
                         terminal = event
-                    case .prefillProgress, .memorySample:
+                    case .prefillProgress, .memorySample, .preparingToolCall:
                         await sink(.inference(event))
                     }
                 }
@@ -206,7 +206,7 @@ public struct AppAnswerRunner: Sendable {
             case .cancelled(let diagnostics)?:
                 await sink(.cancelled(finalize(diagnostics)))
                 return
-            case nil, .token?, .thinking?, .toolCalls?, .prefillProgress?, .memorySample?:
+            case nil, .token?, .thinking?, .preparingToolCall?, .toolCalls?, .prefillProgress?, .memorySample?:
                 if cancellation.isCancelled {
                     await sink(.cancelled(nil))
                 } else {

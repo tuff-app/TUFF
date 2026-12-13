@@ -166,6 +166,8 @@ public struct RemoteChatRequest: Equatable, Sendable {
 public enum RemoteStreamEvent: Equatable, Sendable {
     case text(String)
     case reasoning(String)
+    /// The provider opened a tool call and is streaming its arguments.
+    case preparingToolCall
     /// A complete call whose arguments parsed as a JSON object.
     case toolCall(InferenceToolCall)
     case finished(RemoteCompletion)

@@ -294,6 +294,13 @@ import TUFFValidationSupport
             #expect(SharedExpertOverlapPolicy.resolvedSetting(environment: [:], variant: variant) == "off")
         }
     }
+
+    @Test func qwen4DefaultsOnAndHonoursOffSwitch() {
+        #expect(SharedExpertOverlapPolicy(environment: [:], variant: .qwen4_35B_A3B).enabled)
+        #expect(SharedExpertOverlapPolicy.resolvedSetting(environment: [:], variant: .qwen4_35B_A3B) == "on")
+        #expect(!SharedExpertOverlapPolicy(environment: [SharedExpertOverlapPolicy.environmentKey: "off"], variant: .qwen4_35B_A3B).enabled)
+        #expect(SharedExpertOverlapPolicy.resolvedSetting(environment: [SharedExpertOverlapPolicy.environmentKey: "off"], variant: .qwen4_35B_A3B) == "off")
+    }
 }
 
 private extension PrefillRoutedPhaseStep {

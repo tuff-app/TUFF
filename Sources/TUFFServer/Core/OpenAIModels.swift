@@ -847,7 +847,7 @@ public enum OpenAIRequestValidator {
         }
         if isApple, request.topK != nil || request.topP != nil || request.seed != nil
             || !(request.stop?.values.isEmpty ?? true) || request.enableThinking == true
-            || request.reasoningEffort.map { $0 != OpenAIReasoningEffort.none } == true || !(request.tools?.isEmpty ?? true)
+            || (request.reasoningEffort.map { $0 != OpenAIReasoningEffort.none } == true) || !(request.tools?.isEmpty ?? true)
             || (request.repetitionPenalty ?? 1) != 1 {
             throw invalid("Apple supports text, temperature and output limits; sampling filters, seeds, stops, reasoning, tools and penalties are unsupported", "model", "unsupported_parameter")
         }

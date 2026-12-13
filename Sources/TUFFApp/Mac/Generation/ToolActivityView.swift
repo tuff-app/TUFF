@@ -39,7 +39,7 @@ struct ToolActivityEntry: Identifiable, Equatable {
         case .writeFile?: return running ? "Writing a file" : "Wrote a file"
         case .editFile?: return running ? "Editing a file" : "Edited a file"
         case .runCommand?: return running ? "Running a command" : "Ran a command"
-        case nil: return name.isEmpty ? "Retried a tool call" : "Tool call"
+        case nil: return running ? "Using a tool" : (name.isEmpty ? "Retried a tool call" : "Tool call")
         }
     }
 
@@ -152,6 +152,7 @@ struct ActivityBlockView: View {
         if isRunning {
             if tools.contains(where: { $0.state == .running }) { return ToolActivityEntry.headline(tools) }
             if case .thinking? = steps.last { return "Thinking…" }
+            if !tools.isEmpty { return "Reading results…" }
         }
         if tools.isEmpty { return "Thought" }
         let used = ToolActivityEntry.headline(tools)

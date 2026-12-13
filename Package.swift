@@ -101,9 +101,14 @@ let package = Package(
             dependencies: ["TUFFModelCatalog", "TUFFFormat", "TUFFRuntimeDescriptions", "TUFFModelMetadata", "TUFFInferenceTypes"],
             path: "Sources/TUFFRepack/Core"
         ),
+        .target(
+            name: "TUFFRepackCLI",
+            dependencies: ["TUFFRepackCore", "TUFFRuntimeManagement", "TUFFModelCatalog"],
+            path: "Sources/TUFFRepack/CLI"
+        ),
         .executableTarget(
             name: "TUFFRepack",
-            dependencies: ["TUFFRepackCore", "TUFFRuntimeManagement", "TUFFModelCatalog"],
+            dependencies: ["TUFFRepackCLI"],
             path: "Sources/TUFFRepack/Command"
         ),
         .target(
@@ -239,6 +244,7 @@ let package = Package(
                 "TUFFRuntimeDescriptions",
                 "TUFFRuntimeManagement",
                 "TUFFCLICore",
+                "TUFFRepackCLI",
                 "TUFFServerCore",
             ],
             path: "Sources/TUFFApp/Mac",

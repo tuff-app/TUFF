@@ -58,6 +58,21 @@ void sigmoid_scalar_mul_fp16(
     y[tid] = half(float(y[tid]) / (1.0f + exp(-g)));
 }
 
+// Batched y[row, col] *= sigmoid(gate[row]) across `rows` rows of `width`.
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void sigmoid_scalar_mul_rows_fp16(
+    device half*       y     [[buffer(0)]],
+    device const half* gate  [[buffer(1)]],
+    constant uint&     rows  [[buffer(2)]],
+    constant uint&     width [[buffer(3)]],
+    uint2              gid   [[thread_position_in_grid]]
+) {
+    if (gid.x >= width || gid.y >= rows) return;
+    const float g = float(gate[gid.y]);
+    const uint idx = gid.y * width + gid.x;
+    y[idx] = half(float(y[idx]) / (1.0f + exp(-g)));
+}
+
 // Qwen 3.6 q_proj emits per-head [query(D) ; gate(D)] pairs. Split them into
 // contiguous q [H, D] and gate [H, D] so the per-head norm, RoPE, and
 // attention kernels see their usual layout.
@@ -76,6 +91,27 @@ void split_q_gate_fp16(
     const uint d = tid % dim;
     q[tid] = packed[h * 2u * dim + d];
     gate[tid] = packed[h * 2u * dim + dim + d];
+}
+
+// Batched counterpart of `split_q_gate_fp16` across `rows` consecutive tokens.
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void split_q_gate_rows_fp16(
+    device const half* packed [[buffer(0)]],   // [rows, H, 2*D]
+    device half*       q      [[buffer(1)]],   // [rows, H, D]
+    device half*       gate   [[buffer(2)]],   // [rows, H, D]
+    constant uint&     heads  [[buffer(3)]],
+    constant uint&     dim    [[buffer(4)]],
+    constant uint&     rows   [[buffer(5)]],
+    uint2              gid    [[thread_position_in_grid]]
+) {
+    const uint rowElems = heads * dim;
+    if (gid.x >= rowElems || gid.y >= rows) return;
+    const uint h = gid.x / dim;
+    const uint d = gid.x % dim;
+    const uint packedBase = gid.y * 2u * rowElems + h * 2u * dim + d;
+    const uint outIdx = gid.y * rowElems + gid.x;
+    q[outIdx] = packed[packedBase];
+    gate[outIdx] = packed[packedBase + dim];
 }
 
 // hidden[i] += delta[i] — plain pre-norm residual add for architectures

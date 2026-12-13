@@ -371,6 +371,11 @@ final class HarmonyAssistantDecoder: @unchecked Sendable {
         return false
     }
 
+    var isInToolCall: Bool {
+        if case .content(_, let recipient) = state { return recipient != nil }
+        return false
+    }
+
     func consume(tokenID: Int32, delta: String) throws -> [StructuredAssistantEvent] {
         guard !failed else { throw ToolCallParserError.malformed }
         let control = tokens.structuralMarkerIDs.contains(tokenID)

@@ -176,12 +176,16 @@ struct OutputPaneView: View {
                     ? model.generationTranscriptMailbox : nil,
                 isTerminal: !model.isRunning,
                 // Only until something comes back: once the model is
-                // thinking, the Thinking row says so.
+                // thinking or running tools, the activity box says so.
                 showsPrefillPlaceholder: model.isRunning
                     && model.outputResponsePlainText.isEmpty
                     && model.outputThinkingText.isEmpty
-                    && model.phase != .tools,
-                smoothsText: model.smoothStreaming),
+                    && model.phase != .tools
+                    && model.outputToolRounds.isEmpty
+                    && model.outputCurrentToolActivities.isEmpty,
+                // Flush any buffered characters immediately when tools start so
+                // the last token before a search never trails behind the box.
+                smoothsText: model.smoothStreaming && model.phase != .tools),
             sources: model.outputSources)
     }
 

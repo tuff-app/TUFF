@@ -20,6 +20,7 @@ final class DequantInt8GEMV {
     }
 
     private let pso: MTLComputePipelineState
+    private let scalarGateRowsPSO: MTLComputePipelineState
     private let specializedPSOs: [Shape: MTLComputePipelineState]
     private static let realDecodeShapes: [Shape] = [
         Shape(m: 128, n: 2816),     // router.proj
@@ -35,6 +36,8 @@ final class DequantInt8GEMV {
         let wideConstants: [MetalFunctionConstant] = wide
             ? [MetalFunctionConstant(index: 75, value: .bool(true))] : []
         self.pso = try context.pipeline(kernelName, constants: wideConstants)
+        self.scalarGateRowsPSO = try context.pipeline("dequant_int8_scalar_gate_rows",
+                                                      constants: wideConstants)
 
         let shapes = Self.realDecodeShapes
             + additionalShapes.map { Shape(m: UInt32($0.m), n: UInt32($0.n)) }
@@ -84,6 +87,35 @@ final class DequantInt8GEMV {
         let tgCount = MTLSize(width: (Int(m) + rowsPerTG - 1) / rowsPerTG,
                               height: 1, depth: 1)
         enc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
+        enc.endEncoding()
+    }
+
+    /// Batched `M = 1` scalar gate over `rows` token rows in one dispatch.
+    func encodeScalarGateRows(commandBuffer: MTLCommandBuffer,
+                              weights: MTLBuffer, weightsOffset: Int = 0,
+                              scales:  MTLBuffer, scalesOffset:  Int = 0,
+                              biases:  MTLBuffer, biasesOffset:  Int = 0,
+                              x:       MTLBuffer, xOffset: Int = 0,
+                              y:       MTLBuffer, yOffset: Int = 0,
+                              rows: UInt32,
+                              n: UInt32,
+                              xStride: UInt32) {
+        precondition(rows > 0 && n % UInt32(Quantization.groupSize) == 0)
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+        enc.setComputePipelineState(scalarGateRowsPSO)
+        enc.setBuffer(weights, offset: weightsOffset, index: 0)
+        enc.setBuffer(scales,  offset: scalesOffset,  index: 1)
+        enc.setBuffer(biases,  offset: biasesOffset,  index: 2)
+        enc.setBuffer(x,       offset: xOffset,       index: 3)
+        enc.setBuffer(y,       offset: yOffset,       index: 4)
+        var tVar = rows, nVar = n, strideVar = xStride
+        enc.setBytes(&tVar, length: 4, index: 5)
+        enc.setBytes(&nVar, length: 4, index: 6)
+        enc.setBytes(&strideVar, length: 4, index: 7)
+        let rowsPerTG = 8
+        enc.dispatchThreadgroups(
+            MTLSize(width: (Int(rows) + rowsPerTG - 1) / rowsPerTG, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32 * rowsPerTG, height: 1, depth: 1))
         enc.endEncoding()
     }
 }

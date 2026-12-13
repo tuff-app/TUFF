@@ -8,11 +8,14 @@ import Metal
 /// address `[token][stream][d]` where the decode path addresses `[stream][d]`.
 /// See `prefill.metal` for the kernels themselves.
 final class PrefillHyperConnection {
+    static let vec4InjectEnabled =
+        ProcessInfo.processInfo.environment["TUFF_PREFILL_HC_VEC4"] != "off"
 
     private let groupedCenteredNormPSO: MTLComputePipelineState
     private let lowRankSiluPSO: MTLComputePipelineState
     private let combinePSO: MTLComputePipelineState
     private let injectPSO: MTLComputePipelineState
+    private let injectVec4PSO: MTLComputePipelineState
     private let tileEmbeddingPSO: MTLComputePipelineState
 
     /// The combine kernel splits each token's hidden dimension across this
@@ -20,11 +23,15 @@ final class PrefillHyperConnection {
     private static let combineGroups = 4
 
     init(context: MetalContext) throws {
+        let vec4Constants: [MetalFunctionConstant] = Self.vec4InjectEnabled
+            ? []
+            : [MetalFunctionConstant(index: 78, value: .bool(false))]
         self.groupedCenteredNormPSO = try context.pipeline(
-            "prefill_rmsnorm_bf16w_grouped_centered_block")
+            "prefill_rmsnorm_bf16w_grouped_centered_block", constants: vec4Constants)
         self.lowRankSiluPSO = try context.pipeline("prefill_hc_lowrank_silu_block")
-        self.combinePSO = try context.pipeline("prefill_hc_combine_block")
+        self.combinePSO = try context.pipeline("prefill_hc_combine_block", constants: vec4Constants)
         self.injectPSO = try context.pipeline("prefill_hc_inject_block")
+        self.injectVec4PSO = try context.pipeline("prefill_hc_inject_vec4_block")
         self.tileEmbeddingPSO = try context.pipeline("prefill_hc_tile_embedding_block")
     }
 
@@ -93,7 +100,8 @@ final class PrefillHyperConnection {
                       hidden: MTLBuffer, branch: MTLBuffer, injectionRaw: MTLBuffer,
                       tokens: Int, hiddenSize: Int, streamCount: Int) {
         guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
-        enc.setComputePipelineState(injectPSO)
+        let useVec4 = Self.vec4InjectEnabled && hiddenSize.isMultiple(of: 4) && streamCount <= 8
+        enc.setComputePipelineState(useVec4 ? injectVec4PSO : injectPSO)
         enc.setBuffer(hidden, offset: 0, index: 0)
         enc.setBuffer(branch, offset: 0, index: 1)
         enc.setBuffer(injectionRaw, offset: 0, index: 2)
@@ -103,7 +111,12 @@ final class PrefillHyperConnection {
         enc.setBytes(&d, length: 4, index: 4)
         enc.setBytes(&s, length: 4, index: 5)
         enc.setBytes(&scale, length: MemoryLayout<Float>.size, index: 6)
-        dispatch(enc, pipeline: injectPSO, threads: tokens * streamCount * hiddenSize)
+        if useVec4 {
+            enc.dispatchThreads(MTLSize(width: hiddenSize / 4, height: tokens, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 64, height: 4, depth: 1))
+        } else {
+            dispatch(enc, pipeline: injectPSO, threads: tokens * streamCount * hiddenSize)
+        }
         enc.endEncoding()
     }
 

@@ -52,6 +52,64 @@ import TUFFValidationSupport
         #expect(error < Tolerance.quantInt4 * 4, "shared-expert int4 rel=\(error)")
     }
 
+    @Test func fusedGateUpGeluMatchesUnfusedPairBitForBit() throws {
+        var rng = SeedTree(0x604).key("shared-expert-gelu-parity")
+        let x = (0..<Self.d).map { _ in rng.uniform(-0.8, 0.8) }
+        let gate = (0..<Self.f).map { _ in (0..<Self.d).map { _ in rng.uniform(-0.4, 0.4) } }
+        let up = (0..<Self.f).map { _ in (0..<Self.d).map { _ in rng.uniform(-0.4, 0.4) } }
+        let gatePack = Self.pack(gate)
+        let upPack = Self.pack(up)
+
+        let context = try MetalContext()
+        let int4 = try DequantInt4GEMV(context: context)
+        let geluPSO = try context.pipeline("gelu_mul_fp16")
+        let gateProj = Self.projection(context, gatePack, rows: Self.f, cols: Self.d)
+        let upProj = Self.projection(context, upPack, rows: Self.f, cols: Self.d)
+        let xBuffer = try #require(Fp16Buffer.make(context.device, values: x))
+        let gateScratch = try #require(Fp16Buffer.make(context.device, count: Self.f))
+        let upScratch = try #require(Fp16Buffer.make(context.device, count: Self.f))
+        let unfusedAct = try #require(Fp16Buffer.make(context.device, count: Self.f))
+        let fusedAct = try #require(Fp16Buffer.make(context.device, count: Self.f))
+
+        let cb = try #require(context.queue.makeCommandBuffer())
+        let paired = int4.encodePair(
+            commandBuffer: cb,
+            a: (gateProj.weights, gateProj.weightsOffset, gateProj.scales, gateProj.scalesOffset,
+                gateProj.biases, gateProj.biasesOffset),
+            b: (upProj.weights, upProj.weightsOffset, upProj.scales, upProj.scalesOffset,
+                upProj.biases, upProj.biasesOffset),
+            x: xBuffer, xOffset: 0,
+            yA: gateScratch, yAOffset: 0,
+            yB: upScratch, yBOffset: 0,
+            m: UInt32(Self.f), n: UInt32(Self.d))
+        #expect(paired)
+        if let enc = cb.makeComputeCommandEncoder() {
+            enc.setComputePipelineState(geluPSO)
+            enc.setBuffer(gateScratch, offset: 0, index: 0)
+            enc.setBuffer(upScratch, offset: 0, index: 1)
+            enc.setBuffer(unfusedAct, offset: 0, index: 2)
+            var count = UInt32(Self.f)
+            enc.setBytes(&count, length: 4, index: 3)
+            enc.dispatchThreads(MTLSize(width: Self.f, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: min(256, geluPSO.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+            enc.endEncoding()
+        }
+        let fused = int4.encodeGateUpAct(
+            commandBuffer: cb,
+            gate: (gateProj.weights, gateProj.weightsOffset, gateProj.scales, gateProj.scalesOffset,
+                   gateProj.biases, gateProj.biasesOffset),
+            up: (upProj.weights, upProj.weightsOffset, upProj.scales, upProj.scalesOffset,
+                 upProj.biases, upProj.biasesOffset),
+            x: xBuffer, xOffset: 0,
+            act: fusedAct, actOffset: 0,
+            m: UInt32(Self.f), n: UInt32(Self.d), silu: false)
+        #expect(fused)
+        cb.commit()
+        cb.waitUntilCompleted()
+        #expect(cb.status == .completed)
+        #expect(memcmp(unfusedAct.contents(), fusedAct.contents(), Self.f * 2) == 0)
+    }
+
     private static func pack(_ values: [[Float]]) ->
         (rows: [Quantization.Int4AffineRow], packed: [UInt8], scales: [UInt16], biases: [UInt16]) {
         let rows = values.map { Quantization.quantizeInt4Affine($0) }

@@ -233,6 +233,7 @@ public enum OpenAICompatibleWire {
         private struct PendingCall: Sendable { var id: String?; var name = ""; var arguments = "" }
         private let provider: String
         private var calls: [Int: PendingCall] = [:]
+        private var emittedPreparingToolCall = false
         private var finishReason: String?
         private var inputTokens: Int?
         private var outputTokens: Int?
@@ -264,6 +265,10 @@ public enum OpenAICompatibleWire {
                         events.append(.text(content))
                     }
                     for (position, call) in (delta[remote: "tool_calls"]?.remoteArray ?? []).enumerated() {
+                        if !emittedPreparingToolCall {
+                            emittedPreparingToolCall = true
+                            events.append(.preparingToolCall)
+                        }
                         let index = call[remote: "index"]?.remoteInt ?? position
                         guard calls[index] != nil || calls.count < RemoteWire.maximumToolCalls else {
                             throw RemoteProviderError.malformedToolCall("the response made too many tool calls")
@@ -504,6 +509,7 @@ public enum AnthropicWire {
         /// back, and the tool calls they preceded.
         public private(set) var thinkingBlocks: [JSONValue] = []
         public private(set) var toolCallIDs: [String] = []
+        private var emittedPreparingToolCall = false
 
         public init(provider: String) { self.provider = provider }
 
@@ -540,6 +546,10 @@ public enum AnthropicWire {
                     }
                     blocks[index] = .toolUse(id: block[remote: "id"]?.remoteString ?? "toolu_\(index)",
                                              name: block[remote: "name"]?.remoteString ?? "", json: json)
+                    if !emittedPreparingToolCall {
+                        emittedPreparingToolCall = true
+                        return [.preparingToolCall]
+                    }
                 default:
                     blocks[index] = .other
                 }

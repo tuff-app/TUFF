@@ -99,5 +99,9 @@ import TUFFAppCore
         #expect(ActivityBlockView(steps: [tool], isRunning: false).headline == "Searched the web")
         #expect(ActivityBlockView(steps: [think, tool], isRunning: false).headline == "Thought and searched the web")
         #expect(ActivityBlockView(steps: [tool, think], isRunning: true).headline == "Thinking…")
+        #expect(ActivityBlockView(steps: [think, tool], isRunning: true).headline == "Reading results…")
+        let genericRunning = ToolActivityEntry(id: "p", name: "", detail: "", summary: "",
+                                               resultText: "", state: .running)
+        #expect(ActivityBlockView(steps: [.tool(genericRunning)], isRunning: true).headline == "Using a tool…")
     }
 }

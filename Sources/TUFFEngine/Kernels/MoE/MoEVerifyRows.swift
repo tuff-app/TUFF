@@ -14,9 +14,13 @@ final class MoEVerifyRows {
     private let device: MTLDevice
     private let context: MetalContext
     private let constants: [MetalFunctionConstant]
-    /// Expert-major pipelines, keyed by the most pairs one expert carries.
+    /// Expert-major pipelines, keyed by (maxPairs, downKind).
     private var expertPipelines: [Int: (phase1: MTLComputePipelineState, down: MTLComputePipelineState)] = [:]
+    private let argBuffers: [MTLBuffer]
+    private var argCursor = 0
     static let maxTileExperts = MoE.maxStreamedExperts
+    private static let fastVerifyKernels =
+        ProcessInfo.processInfo.environment["TUFF_MOE_FAST_DECODE"] != "off"
 
     /// The constants mirror `MoE`'s specialized decode pipelines, so the
     /// helpers compile to the same code as the kernels decode runs.
@@ -49,24 +53,54 @@ final class MoEVerifyRows {
         device = context.device
         self.context = context
         self.constants = constants
+        var ring: [MTLBuffer] = []
+        ring.reserveCapacity(32)
+        for _ in 0..<32 {
+            guard let buf = device.makeBuffer(length: max(argumentEncoder.encodedLength, 16),
+                                              options: .storageModeShared) else {
+                throw PrefillGroupedRoutedMoEError.invalidStreamedTileBinding("argument buffer ring allocation failed")
+            }
+            ring.append(buf)
+        }
+        argBuffers = ring
     }
 
     /// The down kernel that keeps each pair's activations in registers
     /// across eight output rows (`moe_verify_down_experts_r8`) covers INT4
     /// weights and an intermediate size of at most 1,024.
-    private static func downKeepsActivations(d: Int, f: Int, bitWidths: MoEExpertBitWidths) -> Bool {
-        bitWidths.down == 4 && d % 8 == 0 && f <= 1024
+    private static func downKind(d: Int, f: Int, bitWidths: MoEExpertBitWidths) -> Int {
+        guard bitWidths.down == 4 && d % 8 == 0 && f <= 1024 else { return 0 }
+        if Self.fastVerifyKernels && f == 512 { return 2 }
+        return 1
     }
 
-    private func expertPipelines(maxPairs: Int, wideDown: Bool) throws
+    private func expertPipelines(maxPairs: Int, downKind: Int, aligned4: Bool) throws
         -> (phase1: MTLComputePipelineState, down: MTLComputePipelineState) {
-        let key = maxPairs * 2 + (wideDown ? 1 : 0)
+        let key = (maxPairs * 4 + downKind) * 2 + (aligned4 ? 1 : 0)
         if let made = expertPipelines[key] { return made }
         let pairs = constants + [MetalFunctionConstant(index: 35, value: .uint32(UInt32(maxPairs)))]
-        let made = (try context.pipeline("moe_verify_phase1_experts", constants: pairs,
+        let phase1Constants = aligned4 ? (pairs + [DequantInt4GEMV.aligned4Constant]) : pairs
+        let phase1Name: String
+        if Self.fastVerifyKernels {
+            switch maxPairs {
+            case 1: phase1Name = "moe_verify_phase1_experts_p1"
+            case 2: phase1Name = "moe_verify_phase1_experts_p2"
+            case 3...4: phase1Name = "moe_verify_phase1_experts_p4"
+            default: phase1Name = "moe_verify_phase1_experts"
+            }
+        } else {
+            phase1Name = "moe_verify_phase1_experts"
+        }
+        let downName: String
+        switch downKind {
+        case 2: downName = "moe_verify_down_experts_r8_b2"
+        case 1: downName = "moe_verify_down_experts_r8"
+        default: downName = "moe_verify_down_experts"
+        }
+        let made = (try context.pipeline(phase1Name, constants: phase1Constants,
                                          maxTotalThreadsPerThreadgroup: 256),
-                    try context.pipeline(wideDown ? "moe_verify_down_experts_r8" : "moe_verify_down_experts",
-                                         constants: pairs, maxTotalThreadsPerThreadgroup: 256))
+                    try context.pipeline(downName,
+                                         constants: phase1Constants, maxTotalThreadsPerThreadgroup: 256))
         expertPipelines[key] = made
         return made
     }
@@ -109,15 +143,18 @@ final class MoEVerifyRows {
         guard !groups.isEmpty else { return }
         let maxPairs = groups.map { Int($0.pairCount) }.max() ?? 1
         guard groups.count == views.count, (1...Self.maxTileExperts).contains(views.count),
-              (1...8).contains(maxPairs),
-              let argumentBuffer = device.makeBuffer(length: argumentEncoder.encodedLength,
-                                                     options: .storageModeShared) else {
+              (1...8).contains(maxPairs) else {
             throw PrefillGroupedRoutedMoEError.invalidStreamedTileBinding(
                 "verification tile needs 1...\(Self.maxTileExperts) bound experts and 1...8 pairs each")
         }
-        let wideDown = Self.downKeepsActivations(d: d, f: f, bitWidths: bitWidths)
-        let pipelines = try expertPipelines(maxPairs: maxPairs, wideDown: wideDown)
-        let downRowsPerSIMD = wideDown ? 8 : 1
+        let argumentBuffer = argBuffers[argCursor & 31]
+        argCursor &+= 1
+        let kind = Self.downKind(d: d, f: f, bitWidths: bitWidths)
+        let aligned4 = DequantInt4GEMV.alignedU32Enabled
+            && ((offsets.gateWOff | offsets.upWOff | offsets.downWOff) & 3) == 0
+            && views.allSatisfy { (($0.buffer.gpuAddress &+ $0.offset) & 3) == 0 }
+        let pipelines = try expertPipelines(maxPairs: maxPairs, downKind: kind, aligned4: aligned4)
+        let downRowsPerSIMD = kind > 0 ? 8 : 1
         argumentEncoder.setArgumentBuffer(argumentBuffer, offset: 0)
         for (index, view) in views.enumerated() {
             argumentEncoder.setBuffer(view.buffer, offset: Int(view.offset), index: index)

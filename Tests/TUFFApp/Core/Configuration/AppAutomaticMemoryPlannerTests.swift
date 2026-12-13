@@ -208,4 +208,26 @@ import TUFFModelCatalog
         #expect(busy.safeBudgetBytes == idle.safeBudgetBytes)
         #expect(busy.expertCacheSlots == idle.expertCacheSlots)
     }
+
+    @Test func quarantineStepDownPreservesChunkedPrefillFloorWhenPossible() throws {
+        let descriptor = AppModelInstallDescriptor.qwen4_35B_A3B
+        let layout = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: descriptor))
+        let base = try #require(AppAutomaticMemoryPlanner.plan(
+            for: descriptor, on: device(16), profile: .balanced, layoutSummary: layout))
+        let baseID = try #require(base.candidateID)
+        let paged = InferencePlanObservation(
+            candidateID: baseID,
+            workloadKey: "default",
+            decodeTokens: 32,
+            decodeSeconds: 4,
+            timeToFirstTokenSeconds: 1,
+            pressure: .critical,
+            swapGrowthBytes: 256 << 20)
+        let stepped = try #require(AppAutomaticMemoryPlanner.plan(
+            for: descriptor, on: device(16), profile: .balanced,
+            layoutSummary: layout, observations: [paged, paged]))
+        #expect(stepped.candidateID != base.candidateID)
+        #expect(stepped.expertCacheSlots >= RuntimeConfiguration.minimumExpertCacheSlotsForChunkedPrefill)
+        #expect(stepped.prefillChunkTokens > 32 || stepped.estimatedWorkingSetBytes < base.estimatedWorkingSetBytes)
+    }
 }

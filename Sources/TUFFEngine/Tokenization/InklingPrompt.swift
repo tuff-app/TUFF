@@ -203,6 +203,7 @@ final class InklingAssistantDecoder {
     }
 
     var isInReasoning: Bool { phase == .thinking }
+    var isInToolCall: Bool { phase == .tool }
     var hasToolCalls: Bool { emittedCalls > 0 }
 
     private func route(_ delta: String) -> [StructuredAssistantEvent] {

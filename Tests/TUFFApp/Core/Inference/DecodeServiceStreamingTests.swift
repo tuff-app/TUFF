@@ -62,4 +62,69 @@ import TUFFDecodeProtocol
         #expect(failed == (terminal == .failed))
         #expect(client.generationTranscriptMailbox.drain().completeText == text)
     }
+
+    @Test func visibleTextFlushesBeforeToolCallThinkingAndSilentGaps() throws {
+        let generationID = UUID()
+        // Session clients have no mailbox: every snapshot must forward immediately
+        // instead of holding the last token behind a 500 ms throttle.
+        var sessionTranslator = DecodeGenerationEventTranslator(options: AppRuntimeOptions(), mailbox: nil)
+        let first = try sessionTranslator.consume(DecodeServiceEvent(
+            kind: .snapshot, generationID: generationID, sequence: 1,
+            textDelta: "Let me check", tokenCount: 3, decodeSeconds: 0.1))
+        let second = try sessionTranslator.consume(DecodeServiceEvent(
+            kind: .snapshot, generationID: generationID, sequence: 2,
+            textDelta: " now.", tokenCount: 4, decodeSeconds: 0.2))
+        var prepEvent = DecodeServiceEvent(
+            kind: .snapshot, generationID: generationID, sequence: 3,
+            textDelta: "", tokenCount: 4, decodeSeconds: 0.25)
+        prepEvent.preparingToolCall = true
+        let third = try sessionTranslator.consume(prepEvent)
+        #expect(first.events.count == 1)
+        #expect(second.events.count == 1)
+        #expect(third.events == [.preparingToolCall])
+
+        // Even with a mailbox and 500 ms throttle active, switching to thinking
+        // or entering a silent memory-only gap flushes pending visible text.
+        let mailbox = GenerationTranscriptMailbox()
+        var throttled = DecodeGenerationEventTranslator(options: AppRuntimeOptions(), mailbox: mailbox)
+        _ = try throttled.consume(DecodeServiceEvent(
+            kind: .snapshot, generationID: generationID, sequence: 1,
+            textDelta: "Start", tokenCount: 1, decodeSeconds: 0.05))
+        let held = try throttled.consume(DecodeServiceEvent(
+            kind: .snapshot, generationID: generationID, sequence: 2,
+            textDelta: " last", tokenCount: 2, decodeSeconds: 0.1))
+        #expect(held.events.isEmpty)
+        let flushedOnThink = try throttled.consume(DecodeServiceEvent(
+            kind: .snapshot, generationID: generationID, sequence: 3,
+            textDelta: "", thinkingDelta: "hmm", tokenCount: 3, decodeSeconds: 0.15))
+        #expect(flushedOnThink.events.count == 2)
+        if case .token(let t) = flushedOnThink.events[0] {
+            #expect(t.textDelta == " last")
+            #expect(t.index == 1)
+            #expect(t.elapsedDecodeSeconds == 0.1)
+        } else {
+            Issue.record("Expected pending visible text flushed before thinking")
+        }
+        if case .thinking(let th) = flushedOnThink.events[1] {
+            #expect(th.textDelta == "hmm")
+            #expect(th.index == 2)
+            #expect(th.elapsedDecodeSeconds == 0.15)
+        } else {
+            Issue.record("Expected thinking event after flushed token")
+        }
+
+        let heldAgain = try throttled.consume(DecodeServiceEvent(
+            kind: .snapshot, generationID: generationID, sequence: 4,
+            textDelta: " tail", tokenCount: 4, decodeSeconds: 0.2))
+        #expect(heldAgain.events.isEmpty)
+        let flushedOnMemory = try throttled.consume(DecodeServiceEvent(
+            kind: .memory, generationID: generationID))
+        #expect(flushedOnMemory.events.count == 2)
+        if case .token(let t) = flushedOnMemory.events[0] {
+            #expect(t.textDelta == " tail")
+        } else {
+            Issue.record("Expected pending visible text flushed on silent memory heartbeat")
+        }
+        #expect(flushedOnMemory.events[1] == .memorySample)
+    }
 }

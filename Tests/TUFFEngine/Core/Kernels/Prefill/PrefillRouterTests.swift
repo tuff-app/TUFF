@@ -145,6 +145,218 @@ import TUFFValidationSupport
         #expect(block == scalar)
     }
 
+    @Test func tiledGemma4RouterIsBitExactWithScalarIncludingTiesAndNearTies() throws {
+        let ctx = try MetalContext()
+        for groupSize in [32, 64] {
+            let rows = 37
+            let numExperts = 256
+            let d = 128
+            let topK = 8
+            let hiddenStride = d + 7
+            let groupsPerRow = d / groupSize
+
+            var rng = SplitMix64(seed: 0x51C0_0000 ^ UInt64(groupSize))
+            var packed = [UInt8](repeating: 0, count: numExperts * d)
+            var scales = [UInt16](repeating: 0, count: numExperts * groupsPerRow)
+            var biases = [UInt16](repeating: 0, count: numExperts * groupsPerRow)
+            for i in packed.indices { packed[i] = UInt8(rng.next() & 0xFF) }
+            for i in scales.indices {
+                scales[i] = Quantization.bf16Bits(rng.uniform(-0.01, 0.01))
+                biases[i] = Quantization.bf16Bits(rng.uniform(-0.05, 0.05))
+            }
+            // Inject an exact tie between experts 19 and 203, and an adversarial
+            // near-tie where FP16 weight materialization would lose a 2^-11 bias
+            // between experts 50 and 51.
+            for k in 0..<d { packed[203 * d + k] = packed[19 * d + k] }
+            for g in 0..<groupsPerRow {
+                scales[203 * groupsPerRow + g] = scales[19 * groupsPerRow + g]
+                biases[203 * groupsPerRow + g] = biases[19 * groupsPerRow + g]
+            }
+            for e in [50, 51] {
+                for k in 0..<d { packed[e * d + k] = (k == 0) ? 3 : 0 }
+                for g in 0..<groupsPerRow {
+                    scales[e * groupsPerRow + g] = (g == 0) ? Quantization.bf16Bits(1.0) : 0
+                    biases[e * groupsPerRow + g] = 0
+                }
+            }
+            biases[51 * groupsPerRow + 0] = Quantization.bf16Bits(Float(1.0 / 2048.0))
+
+            var hidden = Self.makeHiddenBlock(
+                rows: rows, rowStride: hiddenStride, d: d, rng: &rng, sentinel: Float16(-9.0))
+            // Row 17 exercises the exact adversarial counterexample: x[0] = 1, rest 0.
+            for k in 0..<d { hidden[17 * hiddenStride + k] = (k == 0) ? Float16(1.0) : Float16(0.0) }
+
+            var effectiveScale = (0..<d).map { _ in
+                Quantization.bf16Bits(rng.uniform(0.5, 1.5))
+            }
+            effectiveScale[0] = Quantization.bf16Bits(1.0)
+            let perExpertScale = (0..<numExperts).map { _ in
+                Quantization.bf16Bits(rng.uniform(0.6, 1.4))
+            }
+
+            let prefill = try PrefillRouter(context: ctx, groupSize: groupSize)
+            let wBuf = ctx.device.makeBuffer(bytes: packed, length: packed.count, options: .storageModeShared)!
+            let sBuf = ctx.device.makeBuffer(bytes: scales, length: scales.count * 2, options: .storageModeShared)!
+            let bBuf = ctx.device.makeBuffer(bytes: biases, length: biases.count * 2, options: .storageModeShared)!
+            let hBuf = ctx.device.makeBuffer(bytes: hidden, length: hidden.count * 2, options: .storageModeShared)!
+            let eBuf = ctx.device.makeBuffer(bytes: effectiveScale, length: effectiveScale.count * 2, options: .storageModeShared)!
+            let pBuf = ctx.device.makeBuffer(bytes: perExpertScale, length: perExpertScale.count * 2, options: .storageModeShared)!
+            let scalarIdx = ctx.device.makeBuffer(length: rows * topK * 4, options: .storageModeShared)!
+            let scalarWt = ctx.device.makeBuffer(length: rows * topK * 2, options: .storageModeShared)!
+            let tiledIdx = ctx.device.makeBuffer(length: rows * topK * 4, options: .storageModeShared)!
+            let tiledWt = ctx.device.makeBuffer(length: rows * topK * 2, options: .storageModeShared)!
+
+            let cb = ctx.queue.makeCommandBuffer()!
+            prefill.encodeGemma4Block(
+                commandBuffer: cb, weights: wBuf, scales: sBuf, biases: bBuf,
+                hidden: hBuf, effectiveScale: eBuf, perExpertScale: pBuf,
+                outIndices: scalarIdx, outWeights: scalarWt,
+                queryCount: UInt32(rows), numExperts: UInt32(numExperts),
+                d: UInt32(d), topK: UInt32(topK),
+                hiddenStrideElements: UInt32(hiddenStride), forceScalar: true)
+            #expect(!prefill.lastGemma4UsedTiled)
+            prefill.encodeGemma4Block(
+                commandBuffer: cb, weights: wBuf, scales: sBuf, biases: bBuf,
+                hidden: hBuf, effectiveScale: eBuf, perExpertScale: pBuf,
+                outIndices: tiledIdx, outWeights: tiledWt,
+                queryCount: UInt32(rows), numExperts: UInt32(numExperts),
+                d: UInt32(d), topK: UInt32(topK),
+                hiddenStrideElements: UInt32(hiddenStride), forceScalar: false)
+            #expect(prefill.lastGemma4UsedTiled,
+                    "tiled router unexpectedly fell back to scalar for groupSize=\(groupSize)")
+            cb.commit()
+            cb.waitUntilCompleted()
+            #expect(cb.error == nil)
+
+            let gotIdx = Self.readUInt32(tiledIdx, count: rows * topK)
+            let expIdx = Self.readUInt32(scalarIdx, count: rows * topK)
+            let gotWt = Fp16Buffer.readHalf(tiledWt, count: rows * topK).map(\.bitPattern)
+            let expWt = Fp16Buffer.readHalf(scalarWt, count: rows * topK).map(\.bitPattern)
+            #expect(gotIdx == expIdx, "tiled router indices diverged for groupSize=\(groupSize)")
+            #expect(gotWt == expWt, "tiled router weights diverged for groupSize=\(groupSize)")
+            // Adversarial row 17 must pick expert 51 ahead of expert 50.
+            let row17 = Array(gotIdx[(17 * topK)..<(18 * topK)])
+            #expect(row17[0] == 51 && row17[1] == 50)
+        }
+    }
+
+    @Test func tiledGemma4RouterMatchesScalarOnEdgeCasesAndScratchReuse() throws {
+        let ctx = try MetalContext()
+        let prefill = try PrefillRouter(context: ctx, groupSize: 64)
+        let d = 128
+        let groupsPerRow = d / 64
+
+        // Cover max 512 experts, ragged count (37), topK > numExperts (5 < 8),
+        // nonfinite inputs (-inf/+inf/NaN), nonzero offsets, and scratch reuse
+        // from large (512 experts) down to smaller shapes on one PrefillRouter.
+        let configs: [(rows: Int, numExperts: Int, topK: Int, nonfinite: Bool, offsets: Bool)] = [
+            (20, 512, 8, false, false),
+            (19, 37, 6, true, true),
+            (17, 5, 8, false, true),
+        ]
+        var rng = SplitMix64(seed: 0x51ED_E6CE)
+        for cfg in configs {
+            let hiddenStride = d + 11
+            var packed = [UInt8](repeating: 0, count: cfg.numExperts * d)
+            for i in packed.indices { packed[i] = UInt8(truncatingIfNeeded: rng.next()) }
+            var scales = (0..<(cfg.numExperts * groupsPerRow)).map { _ in
+                Quantization.bf16Bits(rng.uniform(-0.02, 0.02))
+            }
+            let biases = (0..<(cfg.numExperts * groupsPerRow)).map { _ in
+                Quantization.bf16Bits(rng.uniform(-0.02, 0.02))
+            }
+            var hidden = Self.makeHiddenBlock(
+                rows: cfg.rows, rowStride: hiddenStride, d: d, rng: &rng, sentinel: Float16(-7.0))
+            let effectiveScale = (0..<d).map { _ in Quantization.bf16Bits(rng.uniform(0.5, 1.5)) }
+            let perExpertScale = (0..<cfg.numExperts).map { _ in Quantization.bf16Bits(rng.uniform(0.6, 1.4)) }
+
+            if cfg.nonfinite {
+                // Row 0: -infinity logits, Row 1: +infinity tie, Row 2: NaN.
+                hidden[0 * hiddenStride + 0] = -Float16.infinity
+                hidden[1 * hiddenStride + 0] = Float16.infinity
+                hidden[2 * hiddenStride + 0] = Float16.nan
+                scales[0] = Quantization.bf16Bits(1.0)
+                scales[groupsPerRow] = Quantization.bf16Bits(1.0)
+            }
+
+            let wOff = cfg.offsets ? 13 : 0
+            let sOff = cfg.offsets ? 6 : 0
+            let bOff = cfg.offsets ? 10 : 0
+            let hOff = cfg.offsets ? 14 : 0
+            let eOff = cfg.offsets ? 8 : 0
+            let pOff = cfg.offsets ? 4 : 0
+            let idxOff = cfg.offsets ? 12 : 0
+            let wtOff = cfg.offsets ? 16 : 0
+
+            let wBuf = ctx.device.makeBuffer(
+                bytes: [UInt8](repeating: 0x5A, count: wOff) + packed,
+                length: wOff + packed.count, options: .storageModeShared)!
+            let sBuf = ctx.device.makeBuffer(
+                bytes: [UInt16](repeating: 0x3C00, count: sOff / 2) + scales,
+                length: sOff + scales.count * 2, options: .storageModeShared)!
+            let bBuf = ctx.device.makeBuffer(
+                bytes: [UInt16](repeating: 0x3C00, count: bOff / 2) + biases,
+                length: bOff + biases.count * 2, options: .storageModeShared)!
+            let hBuf = ctx.device.makeBuffer(
+                bytes: [Float16](repeating: Float16(3.0), count: hOff / 2) + hidden,
+                length: hOff + hidden.count * 2, options: .storageModeShared)!
+            let eBuf = ctx.device.makeBuffer(
+                bytes: [UInt16](repeating: 0x3F80, count: eOff / 2) + effectiveScale,
+                length: eOff + effectiveScale.count * 2, options: .storageModeShared)!
+            let pBuf = ctx.device.makeBuffer(
+                bytes: [UInt16](repeating: 0x3F80, count: pOff / 2) + perExpertScale,
+                length: pOff + perExpertScale.count * 2, options: .storageModeShared)!
+
+            let outCount = cfg.rows * cfg.topK
+            let scalarIdx = ctx.device.makeBuffer(length: idxOff + outCount * 4, options: .storageModeShared)!
+            let scalarWt = ctx.device.makeBuffer(length: wtOff + outCount * 2, options: .storageModeShared)!
+            let tiledIdx = ctx.device.makeBuffer(length: idxOff + outCount * 4, options: .storageModeShared)!
+            let tiledWt = ctx.device.makeBuffer(length: wtOff + outCount * 2, options: .storageModeShared)!
+            memset(scalarIdx.contents(), 0xCC, scalarIdx.length)
+            memset(scalarWt.contents(), 0xCC, scalarWt.length)
+            memset(tiledIdx.contents(), 0xCC, tiledIdx.length)
+            memset(tiledWt.contents(), 0xCC, tiledWt.length)
+
+            let cb = ctx.queue.makeCommandBuffer()!
+            prefill.encodeGemma4Block(
+                commandBuffer: cb,
+                weights: wBuf, weightsOffset: wOff,
+                scales: sBuf, scalesOffset: sOff,
+                biases: bBuf, biasesOffset: bOff,
+                hidden: hBuf, hiddenOffset: hOff,
+                effectiveScale: eBuf, effectiveScaleOffset: eOff,
+                perExpertScale: pBuf, perExpertScaleOffset: pOff,
+                outIndices: scalarIdx, outIndicesOffset: idxOff,
+                outWeights: scalarWt, outWeightsOffset: wtOff,
+                queryCount: UInt32(cfg.rows), numExperts: UInt32(cfg.numExperts),
+                d: UInt32(d), topK: UInt32(cfg.topK),
+                hiddenStrideElements: UInt32(hiddenStride), forceScalar: true)
+            #expect(!prefill.lastGemma4UsedTiled)
+            prefill.encodeGemma4Block(
+                commandBuffer: cb,
+                weights: wBuf, weightsOffset: wOff,
+                scales: sBuf, scalesOffset: sOff,
+                biases: bBuf, biasesOffset: bOff,
+                hidden: hBuf, hiddenOffset: hOff,
+                effectiveScale: eBuf, effectiveScaleOffset: eOff,
+                perExpertScale: pBuf, perExpertScaleOffset: pOff,
+                outIndices: tiledIdx, outIndicesOffset: idxOff,
+                outWeights: tiledWt, outWeightsOffset: wtOff,
+                queryCount: UInt32(cfg.rows), numExperts: UInt32(cfg.numExperts),
+                d: UInt32(d), topK: UInt32(cfg.topK),
+                hiddenStrideElements: UInt32(hiddenStride), forceScalar: false)
+            #expect(prefill.lastGemma4UsedTiled)
+            cb.commit()
+            cb.waitUntilCompleted()
+            #expect(cb.error == nil)
+
+            #expect(memcmp(scalarIdx.contents(), tiledIdx.contents(), scalarIdx.length) == 0,
+                    "indices diverged for \(cfg)")
+            #expect(memcmp(scalarWt.contents(), tiledWt.contents(), scalarWt.length) == 0,
+                    "weights diverged for \(cfg)")
+        }
+    }
+
     @Test func blockMiniMaxRouterMatchesRepeatedScalarRows() throws {
         var rng = SplitMix64(seed: 0x4D32_7001)
         let rows = 3

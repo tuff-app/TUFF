@@ -343,12 +343,18 @@ final class Qwen4MTPExpertStore {
         }
         if !misses.isEmpty {
             reads += misses.count
+            struct ReadTarget: @unchecked Sendable {
+                let pointer: UnsafeMutableRawPointer
+                let offset: Int
+            }
             let fd = self.fd, stride = self.stride, first = self.firstExpert
-            let targets = misses.map { (slots[$0.slot].contents(), first + $0.expert * stride) }
+            let targets = misses.map { ReadTarget(pointer: slots[$0.slot].contents(), offset: first + $0.expert * stride) }
             nonisolated(unsafe) var failed = false
             let lock = NSLock()
             DispatchQueue.concurrentPerform(iterations: targets.count) { index in
-                let (pointer, offset) = targets[index]
+                let target = targets[index]
+                let pointer = target.pointer
+                let offset = target.offset
                 var done = 0
                 while done < stride {
                     let got = pread(fd, pointer + done, stride - done, off_t(offset + done))

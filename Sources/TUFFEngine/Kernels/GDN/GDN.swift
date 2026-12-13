@@ -11,17 +11,29 @@ import Metal
 ///  - recurrent state: FP32 `[Hv, Dv, Dk]` (owned by `GDNStateManager`)
 ///  - conv tail: FP16 `[convKernel - 1, convDim]`
 final class GDN {
+    static let decodeDk128Enabled =
+        ProcessInfo.processInfo.environment["TUFF_GDN_DECODE_FAST"] != "off"
+
     private let convDecodePSO: MTLComputePipelineState
     private let convPrefillPSO: MTLComputePipelineState
     private let convPrefillDecodeOrderPSO: MTLComputePipelineState
     private let convTailUpdatePSO: MTLComputePipelineState
     private let qkNormPSO: MTLComputePipelineState
     private let deltaDecodePSO: MTLComputePipelineState
+    private let deltaDecodeDk128PSO: MTLComputePipelineState?
+    /// Whether the most recent `encodeDeltaStepDecode` used the Dk = 128 kernel.
+    private(set) var lastDecodeUsedDk128 = false
     private let deltaPrefillPSO: MTLComputePipelineState
     private let deltaPrefillDk128PSO: MTLComputePipelineState?
     private let gatedNormPSO: MTLComputePipelineState
     private let inProjPSO: MTLComputePipelineState
+    private let inProjAligned4PSO: MTLComputePipelineState
     private let inProjSpecializedPSO: MTLComputePipelineState?
+    private let inProjSpecializedAligned4PSO: MTLComputePipelineState?
+    private let inProjR2PSO: MTLComputePipelineState
+    private let inProjR2Aligned4PSO: MTLComputePipelineState
+    private let inProjR2SpecializedPSO: MTLComputePipelineState?
+    private let inProjR2SpecializedAligned4PSO: MTLComputePipelineState?
 
     let config: LinearAttentionConfig
     let groupSize: Int
@@ -54,6 +66,7 @@ final class GDN {
         self.convTailUpdatePSO = try context.pipeline("gdn_conv_tail_update")
         self.qkNormPSO = try context.pipeline("gdn_qk_norm")
         self.deltaDecodePSO = try context.pipeline("gdn_delta_step_decode")
+        self.deltaDecodeDk128PSO = try? context.pipeline("gdn_delta_step_decode_dk128")
         self.deltaPrefillPSO = try context.pipeline("gdn_delta_step_prefill")
         // Optional: a device that rejects it keeps the general kernel.
         self.deltaPrefillDk128PSO = try? context.pipeline("gdn_delta_step_prefill_dk128")
@@ -68,20 +81,45 @@ final class GDN {
                     value: .uint32(UInt32(groupSize)))]
         self.inProjPSO = try context.pipeline("gdn_in_proj_gemv_simd",
                                               constants: groupConstants,
-                                              maxTotalThreadsPerThreadgroup: 512)
+                                              maxTotalThreadsPerThreadgroup: 256)
+        self.inProjAligned4PSO = try context.pipeline("gdn_in_proj_gemv_simd",
+                                                      constants: groupConstants + [DequantInt4GEMV.aligned4Constant],
+                                                      maxTotalThreadsPerThreadgroup: 256)
+        self.inProjR2PSO = try context.pipeline("gdn_in_proj_gemv_r2_sg8",
+                                                constants: groupConstants,
+                                                maxTotalThreadsPerThreadgroup: 256)
+        self.inProjR2Aligned4PSO = try context.pipeline("gdn_in_proj_gemv_r2_sg8",
+                                                        constants: groupConstants + [DequantInt4GEMV.aligned4Constant],
+                                                        maxTotalThreadsPerThreadgroup: 256)
         if let n = specializedHiddenSize {
+            let spec = groupConstants + [
+                MetalFunctionConstant(index: 90, value: .uint32(UInt32(config.qkvDim))),
+                MetalFunctionConstant(index: 91, value: .uint32(UInt32(config.valueDim))),
+                MetalFunctionConstant(index: 92, value: .uint32(UInt32(config.numVHeads))),
+                MetalFunctionConstant(index: 93, value: .uint32(UInt32(n))),
+                MetalFunctionConstant(index: 94, value: .bool(true)),
+            ]
             self.inProjSpecializedPSO = try context.pipeline(
                 "gdn_in_proj_gemv_simd",
-                constants: groupConstants + [
-                    MetalFunctionConstant(index: 90, value: .uint32(UInt32(config.qkvDim))),
-                    MetalFunctionConstant(index: 91, value: .uint32(UInt32(config.valueDim))),
-                    MetalFunctionConstant(index: 92, value: .uint32(UInt32(config.numVHeads))),
-                    MetalFunctionConstant(index: 93, value: .uint32(UInt32(n))),
-                    MetalFunctionConstant(index: 94, value: .bool(true)),
-                ],
-                maxTotalThreadsPerThreadgroup: 512)
+                constants: spec,
+                maxTotalThreadsPerThreadgroup: 256)
+            self.inProjSpecializedAligned4PSO = try context.pipeline(
+                "gdn_in_proj_gemv_simd",
+                constants: spec + [DequantInt4GEMV.aligned4Constant],
+                maxTotalThreadsPerThreadgroup: 256)
+            self.inProjR2SpecializedPSO = try context.pipeline(
+                "gdn_in_proj_gemv_r2_sg8",
+                constants: spec,
+                maxTotalThreadsPerThreadgroup: 256)
+            self.inProjR2SpecializedAligned4PSO = try context.pipeline(
+                "gdn_in_proj_gemv_r2_sg8",
+                constants: spec + [DequantInt4GEMV.aligned4Constant],
+                maxTotalThreadsPerThreadgroup: 256)
         } else {
             self.inProjSpecializedPSO = nil
+            self.inProjSpecializedAligned4PSO = nil
+            self.inProjR2SpecializedPSO = nil
+            self.inProjR2SpecializedAligned4PSO = nil
         }
     }
 
@@ -107,7 +145,21 @@ final class GDN {
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
             throw MetalError.commandBufferFailed("could not encode GDN input projections")
         }
-        encoder.setComputePipelineState(inProjSpecializedPSO ?? inProjPSO)
+        let aligned4 = DequantInt4GEMV.isAligned4(qkv.buffer, offset: Int(qkv.offset))
+            && DequantInt4GEMV.isAligned4(z.buffer, offset: Int(z.offset))
+            && DequantInt4GEMV.isAligned4(a.buffer, offset: Int(a.offset))
+            && DequantInt4GEMV.isAligned4(b.buffer, offset: Int(b.offset))
+        let useR2 = DequantInt4GEMV.fastDecodeEnabled
+            && (config.qkvDim & 1) == 0 && (config.valueDim & 1) == 0 && (config.numVHeads & 1) == 0
+        if useR2 {
+            encoder.setComputePipelineState(
+                aligned4 ? (inProjR2SpecializedAligned4PSO ?? inProjR2Aligned4PSO)
+                         : (inProjR2SpecializedPSO ?? inProjR2PSO))
+        } else {
+            encoder.setComputePipelineState(
+                aligned4 ? (inProjSpecializedAligned4PSO ?? inProjAligned4PSO)
+                         : (inProjSpecializedPSO ?? inProjPSO))
+        }
         for (slot, view) in [qkv, z, a, b].enumerated() {
             encoder.setBuffer(view.buffer, offset: Int(view.offset), index: slot * 3)
             encoder.setBuffer(view.buffer, offset: Int(view.scaleOffset), index: slot * 3 + 1)
@@ -127,8 +179,9 @@ final class GDN {
         encoder.setBytes(&abRows, length: MemoryLayout<UInt32>.size, index: 19)
         encoder.setBytes(&n, length: MemoryLayout<UInt32>.size, index: 20)
         let totalRows = config.qkvDim + config.valueDim + 2 * config.numVHeads
+        let rowsPerTG = useR2 ? 16 : 8
         encoder.dispatchThreadgroups(
-            MTLSize(width: (totalRows + 7) / 8, height: 1, depth: 1),
+            MTLSize(width: (totalRows + rowsPerTG - 1) / rowsPerTG, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         encoder.endEncoding()
     }
@@ -228,9 +281,17 @@ final class GDN {
                                aLog: MTLBuffer, aLogOffset: Int,
                                dtBias: MTLBuffer, dtBiasOffset: Int,
                                state: MTLBuffer,
-                               y: MTLBuffer, yOffset: Int = 0) {
+                               y: MTLBuffer, yOffset: Int = 0,
+                               generalKernel: Bool = false) {
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
-        encoder.setComputePipelineState(deltaDecodePSO)
+        let dk128PSO = (!generalKernel && Self.decodeDk128Enabled
+            && config.keyHeadDim == 128
+            && ((convOut.gpuAddress &+ UInt64(convOutOffset)) & 7) == 0
+            && (state.gpuAddress & 15) == 0
+            && (deltaDecodeDk128PSO?.maxTotalThreadsPerThreadgroup ?? 0) >= 128)
+            ? deltaDecodeDk128PSO : nil
+        lastDecodeUsedDk128 = dk128PSO != nil
+        encoder.setComputePipelineState(dk128PSO ?? deltaDecodePSO)
         encoder.setBuffer(convOut, offset: convOutOffset, index: 0)
         encoder.setBuffer(aProj, offset: aProjOffset, index: 1)
         encoder.setBuffer(bProj, offset: bProjOffset, index: 2)

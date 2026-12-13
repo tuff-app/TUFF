@@ -7,11 +7,13 @@ enum ProcessRole: Equatable {
     case app
     case server
     case commandLine
+    case repack
 
     init(invokedAs path: String) {
         switch URL(fileURLWithPath: path).lastPathComponent {
         case "TUFFServer": self = .server
         case "TUFFCLI": self = .commandLine
+        case "TUFFRepack": self = .repack
         default: self = .app
         }
     }

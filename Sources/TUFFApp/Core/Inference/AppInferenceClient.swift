@@ -49,7 +49,7 @@ private final class AppScopedInferenceClient: AppInferenceClient, @unchecked Sen
                 return
             }
             let stream = client.generate(request, sessionID: sessionID, requestID: requestID)
-            let task = Task {
+            _ = Task {
                 var failure: (any Error)?
                 do {
                     for try await event in stream {

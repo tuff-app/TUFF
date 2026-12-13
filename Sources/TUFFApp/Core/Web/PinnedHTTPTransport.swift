@@ -129,7 +129,8 @@ struct PinnedHTTPTransport: AppHTTPTransport {
                         continuation.resume(throwing: AppHTTPError.network("The host returned an invalid address."))
                         return
                     }
-                    addresses.append(String(cString: buffer))
+                    let addressText = String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+                    addresses.append(addressText)
                     cursor = entry.pointee.ai_next
                 }
                 continuation.resume(returning: addresses)
