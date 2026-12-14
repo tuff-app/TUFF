@@ -38,6 +38,7 @@ public struct Model {
     public var modelID: String { manifest.modelID }
     public var sourceSnapshotHash: String? { manifest.sourceSnapshotHash }
     public var sharedExpertWeightBits: Int { manifest.quant?.sharedExpert.weightBits ?? 8 }
+    public var routedExpertWeightBits: Int { manifest.quant?.routedExpert.weightBits ?? 4 }
 
     /// Start a cancellable, non-wiring GPU warm-up of the resident weights
     /// when they fit in half of memory alongside other allocations.

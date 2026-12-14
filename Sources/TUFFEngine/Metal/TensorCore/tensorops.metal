@@ -15,6 +15,32 @@ constant constexpr int kMPPAffineTileM = 64;
 constant constexpr int kMPPAffineTileN = 32;
 constant constexpr int kMPPAffineTileK = 64;
 
+template <uint Bits> struct MPPAffineCodeWord { typedef ulong type; };
+template <> struct MPPAffineCodeWord<2u> { typedef uint type; };
+template <> struct MPPAffineCodeWord<3u> { typedef uint type; };
+template <> struct MPPAffineCodeWord<4u> { typedef uint type; };
+
+template <uint Bits>
+static inline void mpp_affine_codes8(device const uint8_t* p, thread float4& low, thread float4& high) {
+    typedef typename MPPAffineCodeWord<Bits>::type W;
+    W packed = 0;
+    for (uint i = 0; i < Bits; ++i) packed |= W(p[i]) << (8u * i);
+    constexpr uint mask = (1u << Bits) - 1u;
+    low = float4(float(uint(packed) & mask), float(uint(packed >> Bits) & mask),
+                 float(uint(packed >> (2u * Bits)) & mask), float(uint(packed >> (3u * Bits)) & mask));
+    high = float4(float(uint(packed >> (4u * Bits)) & mask), float(uint(packed >> (5u * Bits)) & mask),
+                  float(uint(packed >> (6u * Bits)) & mask), float(uint(packed >> (7u * Bits)) & mask));
+}
+
+template <uint Bits>
+static inline uint mpp_affine_code(device const uint8_t* row, uint index) {
+    const uint bit = index * Bits;
+    const uint shift = bit & 7u;
+    uint word = uint(row[bit >> 3]);
+    if (shift + Bits > 8u) word |= uint(row[(bit >> 3) + 1u]) << 8;
+    return (word >> shift) & ((1u << Bits) - 1u);
+}
+
 kernel void mpp_prefill_affine_threadgroup_f16(
     device const uint8_t* packedWeights [[buffer(0)]],
     device const bfloat* scales         [[buffer(1)]],
@@ -181,15 +207,9 @@ static inline void mpp_prefill_affine_qmm_f16_impl(
                 const float scale = float(scales[group]);
                 const float bias = float(biases[group]);
                 float4 low, high;
-                if (Bits == 2u) {
-                    // Ternary Bonsai: sixteen low-first 2-bit codes per word;
-                    // these 8 codes are 2 bytes (byte-aligned reads).
-                    const uint packed = uint(*(device const uchar*)(packedWeights + globalN * rowBytes + (globalK >> 2)))
-                        | (uint(*(device const uchar*)(packedWeights + globalN * rowBytes + (globalK >> 2) + 1u)) << 8);
-                    low = float4(float(packed & 3u), float((packed >> 2) & 3u),
-                                 float((packed >> 4) & 3u), float((packed >> 6) & 3u));
-                    high = float4(float((packed >> 8) & 3u), float((packed >> 10) & 3u),
-                                  float((packed >> 12) & 3u), float((packed >> 14) & 3u));
+                if (Bits != 4u && Bits != 8u) {
+                    mpp_affine_codes8<Bits>(packedWeights + globalN * rowBytes + globalK / 8u * Bits,
+                                            low, high);
                 } else if (Bits == 4u) {
                     // Byte-aligned: .gturbo tensors are not 4-byte aligned.
                     const uint packed = as_type<uint>(uchar4(*(device const packed_uchar4*)(
@@ -313,6 +333,8 @@ static inline void mpp_prefill_affine_qmm_f16_rows8_impl(
             if (Bits == 4u) {
                 const uint packed = uint(row[k >> 1]);
                 q = float2(float(packed & 0xfu), float(packed >> 4));
+            } else if (Bits != 8u) {
+                q = float2(float(mpp_affine_code<Bits>(row, k)), float(mpp_affine_code<Bits>(row, k + 1u)));
             } else {
                 // Byte reads: .gturbo tensors are not 2-byte aligned.
                 q = float2(float(row[k]), float(row[k + 1u]));
@@ -383,6 +405,14 @@ kernel void NAME(                                                              \
     TUFF_MPP_AFFINE_QMM_KERNEL(NAME##_m128, BITS, GROUP, 128, 16, 256)         \
     TUFF_MPP_AFFINE_QMM_ROWS8_KERNEL(NAME##_m8t, BITS, GROUP)
 
+TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w2g32, 2u, 32u)
+TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w2g64, 2u, 64u)
+TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w3g32, 3u, 32u)
+TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w3g64, 3u, 64u)
+TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w5g32, 5u, 32u)
+TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w5g64, 5u, 64u)
+TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w6g32, 6u, 32u)
+TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w6g64, 6u, 64u)
 TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w4g32, 4u, 32u)
 TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w4g64, 4u, 64u)
 TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w8g64, 8u, 64u)

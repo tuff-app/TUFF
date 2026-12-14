@@ -349,7 +349,8 @@ public enum ManifestReader {
             }
         }
         let routed = quant.routedExpert
-        guard (routed.weightBits == 4 || (family == .flint && routed.weightBits == 8)),
+        guard (routed.weightBits == 4 || (family == .flint && routed.weightBits == 8)
+               || (family != .flint && [2, 3, 5, 6].contains(routed.weightBits))),
               routed.scheme.lowercased() == "affine",
               routed.scaleType.lowercased() == "bf16",
               routed.biasType.lowercased() == "bf16",

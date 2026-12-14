@@ -23,6 +23,14 @@ static inline uint quant_group_size() {
                                                         : kQuantGroupSizeDefault;
 }
 
+static inline uint affine_code(device const uint8_t* row, uint index, uint bits) {
+    const uint bit = index * bits;
+    const uint shift = bit & 7u;
+    uint word = uint(row[bit >> 3]);
+    if (shift + bits > 8u) word |= uint(row[(bit >> 3) + 1u]) << 8;
+    return (word >> shift) & ((1u << bits) - 1u);
+}
+
 // Routed experts one token can select. Eight until Qwen3.8 Flash Next, which
 // routes ten of its 512. The blob array is sized for the largest supported;
 // the active count is specialized so the eight-expert path keeps its

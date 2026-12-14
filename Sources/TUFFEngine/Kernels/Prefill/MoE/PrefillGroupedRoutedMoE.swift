@@ -369,15 +369,17 @@ final class PrefillGroupedRoutedMoE {
     /// group-32 checkpoint at 64 and routes real tokens through nonsense
     /// experts.
     init(context: MetalContext, siluActivation: Bool = false,
-         groupSize: Int = Quantization.groupSize) throws {
+         bits: Int = 4, groupSize: Int = Quantization.groupSize) throws {
         precondition(Quantization.supportedGroupSizes.contains(groupSize),
                      "unsupported affine group size \(groupSize)")
+        precondition([2, 3, 4, 5, 6].contains(bits), "unsupported routed expert width \(bits)")
         let groupConstants: [MetalFunctionConstant] =
-            groupSize == Quantization.groupSize
+            (groupSize == Quantization.groupSize
                 ? []
                 : [MetalFunctionConstant(
                     index: Quantization.groupSizeFunctionConstantIndex,
-                    value: .uint32(UInt32(groupSize)))]
+                    value: .uint32(UInt32(groupSize)))])
+            + (bits == 4 ? [] : [MetalFunctionConstant(index: 39, value: .uint32(UInt32(bits)))])
         let activationConstants: [MetalFunctionConstant] = groupConstants + (siluActivation
             ? [MetalFunctionConstant(index: 77, value: .bool(true))]
             : [])

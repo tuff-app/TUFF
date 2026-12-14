@@ -24,6 +24,7 @@ constant uint FC_PREFILL_KV_RING_CAP [[function_constant(76)]];
 // Unset/false = gelu_pytorch_tanh (Gemma), true = silu (Qwen 3.6 SwiGLU).
 constant bool FC_PREFILL_ACT_SILU [[function_constant(77)]];
 constant bool FC_PREFILL_HC_VEC4 [[function_constant(78)]];
+constant uint FC_PREFILL_EXPERT_BITS [[function_constant(39)]];
 
 static inline bool prefill_hc_vec4_enabled() {
     return !is_function_constant_defined(FC_PREFILL_HC_VEC4) || FC_PREFILL_HC_VEC4;
@@ -470,6 +471,22 @@ static inline float prefill_moe_int4_gemv_row_dev(
     uint N
 ) {
     const uint groups = N / quant_group_size();
+    if (is_function_constant_defined(FC_PREFILL_EXPERT_BITS) && FC_PREFILL_EXPERT_BITS != 4u) {
+        const uint bits = FC_PREFILL_EXPERT_BITS;
+        device const uint8_t* codes = W + row * (N * bits / 8u);
+        float acc = 0.0f;
+        for (uint g = 0; g < groups; ++g) {
+            float dot = 0.0f, sum = 0.0f;
+            for (uint k = g * quant_group_size(); k < (g + 1u) * quant_group_size(); ++k) {
+                const float v = float(x[k]);
+                dot = fma(float(affine_code(codes, k, bits)), v, dot);
+                sum += v;
+            }
+            acc = fma(float(S[row * groups + g]), dot, acc);
+            acc = fma(float(B[row * groups + g]), sum, acc);
+        }
+        return acc;
+    }
     const uint row_bytes = N / 2u;
     device const uint8_t* W_row = W + row * row_bytes;
     device const bfloat* s_row = S + row * groups;

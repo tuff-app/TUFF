@@ -58,7 +58,7 @@ final class MPPPrefillAffineQMM {
           shapes: [(suffix: String, rows: Int, columns: Int)] = MPPPrefillAffineQMM.shapes) {
         let layout = halfScales ? "w\(bits)g\(groupSize)h" : "w\(bits)g\(groupSize)"
         guard (halfScales ? (bits == 2 && groupSize == 128)
-                          : ([4, 8].contains(bits) && [32, 64].contains(groupSize))),
+                          : ([2, 3, 4, 5, 6, 8].contains(bits) && [32, 64].contains(groupSize))),
               let library = try? MetalContext.privateLibrary(device: context.device,
                                                              module: "tensorops")
         else { return nil }
@@ -141,7 +141,7 @@ final class MPPPrefillAffineQMM {
         }
         let packed = (0..<(n * k * bits / 8)).map { _ in UInt8(truncatingIfNeeded: next()) }
         let groups = n * k / groupSize
-        let scaleBase: Float = bits == 2 ? 0.02 : bits == 4 ? 0.004 : 0.0003
+        let scaleBase: Float = halfScales ? 0.02 : bits == 8 ? 0.0003 : 0.004
         let scales = (0..<groups).map { _ in bf16(scaleBase * (0.5 + unit())) }
         let biases = (0..<groups).map { _ in bf16(-0.04 + 0.02 * unit()) }
         let x = (0..<(m * k)).map { _ in Float16(4 * unit() - 2) }
