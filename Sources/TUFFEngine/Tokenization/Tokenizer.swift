@@ -168,8 +168,33 @@ public struct GFTokenizer: @unchecked Sendable {
         return hasTokenizerJSON(in: overrideURL, fileManager: fileManager) ? overrideURL : nil
     }
 
-    static func loadUncached(pretrained modelID: String = Self.modelID) async throws -> GFTokenizer {
-        try await make(from: LanguageModelConfigurationFromHub(modelName: modelID))
+    static func loadUncached(pretrained modelID: String = Self.modelID,
+                             environment: [String: String] = ProcessInfo.processInfo.environment) async throws -> GFTokenizer {
+        // The Hub client checks the network before it reads its own snapshot,
+        // so a cached tokenizer can still time out on a bad connection. Read a
+        // complete snapshot from disk; the Hub builds the tokenizer from the
+        // same folder after it downloads it.
+        if let cached = cachedPretrainedFolder(modelID: modelID, environment: environment) {
+            return try await loadUncached(from: cached, environment: environment)
+        }
+        return try await make(from: LanguageModelConfigurationFromHub(modelName: modelID))
+    }
+
+    /// The Hub snapshot of `modelID` when it holds everything the tokenizer
+    /// reads. `TUFF_TOKENIZER_HUB_REFRESH=1` skips it and asks the Hub.
+    static func cachedPretrainedFolder(modelID: String,
+                                       environment: [String: String] = ProcessInfo.processInfo.environment,
+                                       hubApi: HubApi = .shared,
+                                       fileManager: FileManager = .default) -> URL? {
+        guard environment["TUFF_TOKENIZER_HUB_REFRESH"] != "1" else { return nil }
+        let folder = hubApi.localRepoLocation(Hub.Repo(id: modelID))
+        for name in ["tokenizer.json", "tokenizer_config.json"] {
+            var isDirectory: ObjCBool = false
+            guard fileManager.fileExists(atPath: folder.appendingPathComponent(name).path,
+                                         isDirectory: &isDirectory),
+                  !isDirectory.boolValue else { return nil }
+        }
+        return folder
     }
 
     static func loadUncached(from folder: URL,

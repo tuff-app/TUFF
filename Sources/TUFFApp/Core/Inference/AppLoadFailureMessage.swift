@@ -20,8 +20,11 @@ enum AppLoadFailureMessage {
         }
         if let error = error as? URLError {
             switch error.code {
+            case .timedOut:
+                return "TUFF downloads the engine for this model once, and the download timed out. "
+                    + "If a VPN or proxy (such as Cloudflare WARP) is on, try turning it off or using another network, then try again."
             case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost,
-                 .dnsLookupFailed, .timedOut, .dataNotAllowed, .internationalRoamingOff:
+                 .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff:
                 return "TUFF downloads the engine for this model once, and it could not reach the internet. "
                     + "Connect and try again."
             default:

@@ -13,6 +13,11 @@ import TUFFRuntimeManagement
         let offline = AppLoadFailureMessage.text(for: URLError(.notConnectedToInternet))
         #expect(offline.contains("could not reach the internet"))
         #expect(!offline.contains("NSURLErrorDomain"))
+
+        let timedOut = AppLoadFailureMessage.text(for: URLError(.timedOut))
+        #expect(timedOut.contains("timed out"))
+        #expect(timedOut.contains("VPN"))
+        #expect(!timedOut.contains("NSURLErrorDomain"))
     }
 
     @Test func otherErrorsKeepTheirOwnDescription() {

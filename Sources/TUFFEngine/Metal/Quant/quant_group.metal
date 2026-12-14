@@ -23,6 +23,13 @@ static inline uint quant_group_size() {
                                                         : kQuantGroupSizeDefault;
 }
 
+// Shift mapping a SIMD lane (8 values per lane, 256 per 32-lane simdgroup)
+// to its quantization group index within a 256-value block: G/8 lanes per
+// group, so 16->1, 32->2, 64->3, 128->4, 256->5.
+static inline uint quant_group_lane_shift(uint G) {
+    return ctz(G) - 3u;
+}
+
 // Routed experts one token can select. Eight until Qwen3.8 Flash Next, which
 // routes ten of its 512. The blob array is sized for the largest supported;
 // the active count is specialized so the eight-expert path keeps its

@@ -136,7 +136,7 @@ static inline void dequant_int4_gemv_simd_body(
     // original 4 groups per block and 8 lanes per group.
     const uint G = quant_group_size();
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
     for (uint blk = 0; blk < full_blocks; ++blk) {
         const uint byte_base = blk * 128u + lane * 4u;
@@ -241,7 +241,7 @@ kernel void dequant_int4_gemv_splitk(
     device const bfloat*  s_row = scales + uint(row) * n_groups;
     device const bfloat*  b_row = biases + uint(row) * n_groups;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
 
     float acc = 0.0f;
@@ -353,7 +353,7 @@ kernel void dequant_int4_gemv_r2_sg8(
     device const bfloat* B0 = biases + uint(row0) * n_groups;
     device const bfloat* B1 = has1 ? (B0 + n_groups) : B0;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
 
     float a0 = 0.0f, a1 = 0.0f;
@@ -419,7 +419,7 @@ kernel void dequant_int4_gemv_r4_sg8(
     const uint n_groups = NN / G;
     const uint row_bytes = NN / 2u;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -507,7 +507,7 @@ kernel void shared_int4_gate_up_silu_simd(
     device const bfloat*  uB_row = uBiases + row * n_groups;
 
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
 
     float g_acc = 0.0f;
@@ -585,7 +585,7 @@ kernel void shared_int4_gate_up_gelu_simd(
     device const bfloat*  uB_row = uBiases + row * n_groups;
 
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
 
     float g_acc = 0.0f;
@@ -768,7 +768,7 @@ kernel void dequant_int4_qkv_gemv_r2_sg8(
     device const bfloat* B0 = biases + uint(local_row0) * n_groups;
     device const bfloat* B1 = B0 + n_groups;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
 
     float a0 = 0.0f, a1 = 0.0f;
@@ -843,7 +843,7 @@ static inline void dequant_int4_gemv_rows_impl(
     device const bfloat*  s_row = scales + uint(row) * n_groups;
     device const bfloat*  b_row = biases + uint(row) * n_groups;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
 
     float acc[MAX_R];
@@ -960,7 +960,7 @@ static inline void dequant_int4_gemv_rows_pair_impl(
     device const bfloat* bA = biases + uint(rowA) * n_groups;
     device const bfloat* bB = biases + uint(rowB) * n_groups;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
 
     float accA[MAX_R], accB[MAX_R];
@@ -1073,7 +1073,7 @@ static inline void dequant_int4_gemv_rows_x4_impl(
     const uint n_groups  = N / G;
     const uint row_bytes = N / 2;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
     const uint rowA = min(row0 + 0u, M - 1u);
     const uint rowB = min(row0 + 1u, M - 1u);
@@ -1227,7 +1227,7 @@ static inline void shared_int4_gate_up_silu_rows_impl(
     device const bfloat*  uS_row = uScales + row * n_groups;
     device const bfloat*  uB_row = uBiases + row * n_groups;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
 
     float g_acc[MAX_R], u_acc[MAX_R];

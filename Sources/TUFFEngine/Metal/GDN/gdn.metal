@@ -212,7 +212,7 @@ kernel void gdn_in_proj_gemv_r2_sg8(
     device const bfloat* B0 = biases + uint(local_row0) * n_groups;
     device const bfloat* B1 = B0 + n_groups;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
 
     float a0 = 0.0f, a1 = 0.0f;
