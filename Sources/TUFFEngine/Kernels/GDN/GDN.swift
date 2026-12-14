@@ -13,16 +13,28 @@ import Metal
 final class GDN {
     static let decodeDk128Enabled =
         ProcessInfo.processInfo.environment["TUFF_GDN_DECODE_FAST"] != "off"
+    static let decodeFusedConvEnabled =
+        ProcessInfo.processInfo.environment["TUFF_GDN_DECODE_FUSED"] != "off"
+        && ProcessInfo.processInfo.environment["TUFF_GDN_DECODE_FUSED_CONV"] != "off"
+    static let decodeFusedDeltaEnabled =
+        ProcessInfo.processInfo.environment["TUFF_GDN_DECODE_FUSED"] != "off"
+        && ProcessInfo.processInfo.environment["TUFF_GDN_DECODE_FUSED_DELTA"] != "off"
 
     private let convDecodePSO: MTLComputePipelineState
+    private let convQKNormDecodeDk128PSO: MTLComputePipelineState?
     private let convPrefillPSO: MTLComputePipelineState
     private let convPrefillDecodeOrderPSO: MTLComputePipelineState
     private let convTailUpdatePSO: MTLComputePipelineState
     private let qkNormPSO: MTLComputePipelineState
     private let deltaDecodePSO: MTLComputePipelineState
     private let deltaDecodeDk128PSO: MTLComputePipelineState?
+    private let deltaGatedNormDecodeDk128PSO: MTLComputePipelineState?
     /// Whether the most recent `encodeDeltaStepDecode` used the Dk = 128 kernel.
     private(set) var lastDecodeUsedDk128 = false
+    /// Whether the most recent `encodeConvAndQKNormDecode` used the fused kernel.
+    private(set) var lastDecodeUsedFusedConv = false
+    /// Whether the most recent `encodeDeltaAndGatedNormDecode` used the fused kernel.
+    private(set) var lastDecodeUsedFusedDelta = false
     private let deltaPrefillPSO: MTLComputePipelineState
     private let deltaPrefillDk128PSO: MTLComputePipelineState?
     private let gatedNormPSO: MTLComputePipelineState
@@ -61,12 +73,16 @@ final class GDN {
         self.config = config
         self.groupSize = groupSize
         self.convDecodePSO = try context.pipeline("gdn_conv_mix_decode")
+        self.convQKNormDecodeDk128PSO = try? context.pipeline(
+            "gdn_conv_qk_norm_decode_dk128", constants: [], maxTotalThreadsPerThreadgroup: 128)
         self.convPrefillPSO = try context.pipeline("gdn_conv_mix_prefill")
         self.convPrefillDecodeOrderPSO = try context.pipeline("gdn_conv_mix_prefill_decode_order")
         self.convTailUpdatePSO = try context.pipeline("gdn_conv_tail_update")
         self.qkNormPSO = try context.pipeline("gdn_qk_norm")
         self.deltaDecodePSO = try context.pipeline("gdn_delta_step_decode")
         self.deltaDecodeDk128PSO = try? context.pipeline("gdn_delta_step_decode_dk128")
+        self.deltaGatedNormDecodeDk128PSO = try? context.pipeline(
+            "gdn_delta_gated_norm_decode_dk128", constants: [], maxTotalThreadsPerThreadgroup: 256)
         self.deltaPrefillPSO = try context.pipeline("gdn_delta_step_prefill")
         // Optional: a device that rejects it keeps the general kernel.
         self.deltaPrefillDk128PSO = try? context.pipeline("gdn_delta_step_prefill_dk128")
@@ -207,6 +223,48 @@ final class GDN {
         encoder.endEncoding()
     }
 
+    /// Decode: fused conv + SiLU + per-head Q/K RMSNorm when Dk = 128.
+    /// Falls back to `encodeConvDecode` + `encodeQKNorm` otherwise.
+    func encodeConvAndQKNormDecode(commandBuffer: MTLCommandBuffer,
+                                   tail: MTLBuffer,
+                                   qkv: MTLBuffer, qkvOffset: Int = 0,
+                                   convWeight: MTLBuffer, convWeightOffset: Int,
+                                   out: MTLBuffer, outOffset: Int = 0,
+                                   unfused: Bool = false) {
+        if !unfused && Self.decodeFusedConvEnabled
+            && config.keyHeadDim == 128
+            && (convQKNormDecodeDk128PSO?.maxTotalThreadsPerThreadgroup ?? 0) >= 128,
+           let pso = convQKNormDecodeDk128PSO,
+           let encoder = commandBuffer.makeComputeCommandEncoder() {
+            lastDecodeUsedFusedConv = true
+            encoder.setComputePipelineState(pso)
+            encoder.setBuffer(tail, offset: 0, index: 0)
+            encoder.setBuffer(qkv, offset: qkvOffset, index: 1)
+            encoder.setBuffer(convWeight, offset: convWeightOffset, index: 2)
+            encoder.setBuffer(out, offset: outOffset, index: 3)
+            var channels = UInt32(config.qkvDim)
+            var taps = UInt32(config.convKernelSize)
+            var kHeads = UInt32(config.numKHeads)
+            encoder.setBytes(&channels, length: MemoryLayout<UInt32>.size, index: 4)
+            encoder.setBytes(&taps, length: MemoryLayout<UInt32>.size, index: 5)
+            encoder.setBytes(&kHeads, length: MemoryLayout<UInt32>.size, index: 6)
+            let qkGroups = 2 * config.numKHeads
+            let vGroups = (config.valueDim + 127) / 128
+            encoder.dispatchThreadgroups(
+                MTLSize(width: qkGroups + vGroups, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            encoder.endEncoding()
+            return
+        }
+        lastDecodeUsedFusedConv = false
+        encodeConvDecode(commandBuffer: commandBuffer,
+                         tail: tail,
+                         qkv: qkv, qkvOffset: qkvOffset,
+                         convWeight: convWeight, convWeightOffset: convWeightOffset,
+                         out: out, outOffset: outOffset)
+        encodeQKNorm(commandBuffer: commandBuffer, convOut: out, convOutOffset: outOffset)
+    }
+
     /// Prefill: conv over [tail | chunk rows]; the tail is read-only here.
     func encodeConvPrefill(commandBuffer: MTLCommandBuffer,
                            tail: MTLBuffer,
@@ -306,6 +364,67 @@ final class GDN {
                     depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
         encoder.endEncoding()
+    }
+
+    /// Decode: fused gated delta rule step + gated output norm when
+    /// Dk = 128 and Dv = 128. Falls back to `encodeDeltaStepDecode` +
+    /// `encodeGatedNorm` otherwise.
+    func encodeDeltaAndGatedNormDecode(commandBuffer: MTLCommandBuffer,
+                                       convOut: MTLBuffer, convOutOffset: Int = 0,
+                                       aProj: MTLBuffer, aProjOffset: Int = 0,
+                                       bProj: MTLBuffer, bProjOffset: Int = 0,
+                                       aLog: MTLBuffer, aLogOffset: Int,
+                                       dtBias: MTLBuffer, dtBiasOffset: Int,
+                                       state: MTLBuffer,
+                                       yScratch: MTLBuffer, yScratchOffset: Int = 0,
+                                       z: MTLBuffer, zOffset: Int = 0,
+                                       normWeight: MTLBuffer, normWeightOffset: Int,
+                                       out: MTLBuffer, outOffset: Int = 0,
+                                       unfused: Bool = false) {
+        if !unfused && Self.decodeFusedDeltaEnabled && Self.decodeDk128Enabled
+            && config.keyHeadDim == 128 && config.valueHeadDim == 128
+            && ((convOut.gpuAddress &+ UInt64(convOutOffset)) & 7) == 0
+            && (state.gpuAddress & 15) == 0
+            && (deltaGatedNormDecodeDk128PSO?.maxTotalThreadsPerThreadgroup ?? 0) >= 256,
+           let pso = deltaGatedNormDecodeDk128PSO,
+           let encoder = commandBuffer.makeComputeCommandEncoder() {
+            lastDecodeUsedFusedDelta = true
+            encoder.setComputePipelineState(pso)
+            encoder.setBuffer(convOut, offset: convOutOffset, index: 0)
+            encoder.setBuffer(aProj, offset: aProjOffset, index: 1)
+            encoder.setBuffer(bProj, offset: bProjOffset, index: 2)
+            encoder.setBuffer(aLog, offset: aLogOffset, index: 3)
+            encoder.setBuffer(dtBias, offset: dtBiasOffset, index: 4)
+            encoder.setBuffer(state, offset: 0, index: 5)
+            encoder.setBuffer(z, offset: zOffset, index: 6)
+            encoder.setBuffer(normWeight, offset: normWeightOffset, index: 7)
+            encoder.setBuffer(out, offset: outOffset, index: 8)
+            var kHeads = UInt32(config.numKHeads)
+            var vHeads = UInt32(config.numVHeads)
+            var gateKind: UInt32 = config.outputGate == .sigmoid ? 1 : 0
+            encoder.setBytes(&kHeads, length: MemoryLayout<UInt32>.size, index: 9)
+            encoder.setBytes(&vHeads, length: MemoryLayout<UInt32>.size, index: 10)
+            encoder.setBytes(&gateKind, length: MemoryLayout<UInt32>.size, index: 11)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: config.numVHeads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1))
+            encoder.endEncoding()
+            return
+        }
+        lastDecodeUsedFusedDelta = false
+        encodeDeltaStepDecode(commandBuffer: commandBuffer,
+                              convOut: convOut, convOutOffset: convOutOffset,
+                              aProj: aProj, aProjOffset: aProjOffset,
+                              bProj: bProj, bProjOffset: bProjOffset,
+                              aLog: aLog, aLogOffset: aLogOffset,
+                              dtBias: dtBias, dtBiasOffset: dtBiasOffset,
+                              state: state,
+                              y: yScratch, yOffset: yScratchOffset)
+        encodeGatedNorm(commandBuffer: commandBuffer,
+                        y: yScratch, yOffset: yScratchOffset,
+                        z: z, zOffset: zOffset,
+                        weight: normWeight, weightOffset: normWeightOffset,
+                        out: out, outOffset: outOffset)
     }
 
     /// Whether `encodeDeltaStepPrefill` takes the Dk = 128 kernel, which

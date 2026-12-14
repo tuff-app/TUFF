@@ -96,6 +96,91 @@ import TUFFValidationSupport
         #expect(memcmp(stateRef.contents(), stateFast.contents(), stateRef.length) == 0)
     }
 
+    @Test(arguments: [LinearAttentionConfig.OutputGate.silu, .sigmoid])
+    func decodeFusedConvAndDeltaMatchUnfusedBitForBit(gate: LinearAttentionConfig.OutputGate) throws {
+        let context = try MetalContext()
+        let config = LinearAttentionConfig(numKHeads: 16, numVHeads: 32,
+                                           keyHeadDim: 128, valueHeadDim: 128,
+                                           convKernelSize: 4, outputGate: gate)
+        let gdn = try GDN(context: context, config: config)
+        let device = context.device
+        var rng = SplitMix64(seed: gate == .sigmoid ? 0xF05E_D001 : 0xF05E_D002)
+        let C = config.qkvDim
+        let Hv = config.numVHeads
+        let valueDim = config.valueDim
+        let taps = config.convKernelSize
+
+        let qkvValues = (0..<C).map { _ in Float16(rng.uniform(-2, 2)) }
+        let zValues = (0..<valueDim).map { _ in Float16(rng.uniform(-4, 4)) }
+        let aValues = (0..<Hv).map { _ in Float16(rng.uniform(-6, 24)) }
+        let bValues = (0..<Hv).map { _ in Float16(rng.uniform(-8, 8)) }
+        let tailInit = (0..<((taps - 1) * C)).map { _ in Float16(rng.uniform(-2, 2)) }
+        let convWBits = (0..<(C * taps)).map { _ in Quantization.bf16Bits(rng.uniform(-0.6, 0.6)) }
+        let aLogBits = (0..<Hv).map { _ in Quantization.bf16Bits(rng.uniform(-3, 2)) }
+        let dtBiasBits = (0..<Hv).map { _ in Quantization.bf16Bits(rng.uniform(-3, 3)) }
+        let normWBits = (0..<config.valueHeadDim).map { _ in Quantization.bf16Bits(rng.uniform(0.5, 1.5)) }
+        let stateCount = Hv * config.valueHeadDim * config.keyHeadDim
+        let initialStateValues = (0..<stateCount).map { _ in rng.uniform(-0.5, 0.5) }
+
+        let qkv = try #require(Fp16Buffer.make(device, halves: qkvValues))
+        let z = try #require(Fp16Buffer.make(device, halves: zValues))
+        let a = try #require(Fp16Buffer.make(device, halves: aValues))
+        let b = try #require(Fp16Buffer.make(device, halves: bValues))
+        let convW = try #require(device.makeBuffer(bytes: convWBits, length: convWBits.count * 2, options: .storageModeShared))
+        let aLog = try #require(device.makeBuffer(bytes: aLogBits, length: aLogBits.count * 2, options: .storageModeShared))
+        let dtBias = try #require(device.makeBuffer(bytes: dtBiasBits, length: dtBiasBits.count * 2, options: .storageModeShared))
+        let normW = try #require(device.makeBuffer(bytes: normWBits, length: normWBits.count * 2, options: .storageModeShared))
+
+        let tailRef = try #require(Fp16Buffer.make(device, halves: tailInit))
+        let tailFused = try #require(Fp16Buffer.make(device, halves: tailInit))
+        let convOutRef = try #require(device.makeBuffer(length: C * 2, options: .storageModeShared))
+        let convOutFused = try #require(device.makeBuffer(length: C * 2, options: .storageModeShared))
+        let stateRef = try #require(device.makeBuffer(bytes: initialStateValues, length: stateCount * 4, options: .storageModeShared))
+        let stateFused = try #require(device.makeBuffer(bytes: initialStateValues, length: stateCount * 4, options: .storageModeShared))
+        let yScratch = try #require(device.makeBuffer(length: valueDim * 2, options: .storageModeShared))
+        let outRef = try #require(device.makeBuffer(length: valueDim * 2, options: .storageModeShared))
+        let outFused = try #require(device.makeBuffer(length: valueDim * 2, options: .storageModeShared))
+        memset(convOutRef.contents(), 0x11, convOutRef.length)
+        memset(convOutFused.contents(), 0x22, convOutFused.length)
+        memset(outRef.contents(), 0x33, outRef.length)
+        memset(outFused.contents(), 0x44, outFused.length)
+
+        let cb = try #require(context.queue.makeCommandBuffer())
+        gdn.encodeConvAndQKNormDecode(commandBuffer: cb, tail: tailRef, qkv: qkv,
+                                      convWeight: convW, convWeightOffset: 0,
+                                      out: convOutRef, unfused: true)
+        #expect(!gdn.lastDecodeUsedFusedConv)
+        gdn.encodeDeltaAndGatedNormDecode(commandBuffer: cb, convOut: convOutRef,
+                                          aProj: a, bProj: b,
+                                          aLog: aLog, aLogOffset: 0,
+                                          dtBias: dtBias, dtBiasOffset: 0,
+                                          state: stateRef, yScratch: yScratch, z: z,
+                                          normWeight: normW, normWeightOffset: 0,
+                                          out: outRef, unfused: true)
+        #expect(!gdn.lastDecodeUsedFusedDelta)
+
+        gdn.encodeConvAndQKNormDecode(commandBuffer: cb, tail: tailFused, qkv: qkv,
+                                      convWeight: convW, convWeightOffset: 0,
+                                      out: convOutFused, unfused: false)
+        #expect(gdn.lastDecodeUsedFusedConv, "Fused GDN conv+qk_norm unexpectedly fell back")
+        gdn.encodeDeltaAndGatedNormDecode(commandBuffer: cb, convOut: convOutFused,
+                                          aProj: a, bProj: b,
+                                          aLog: aLog, aLogOffset: 0,
+                                          dtBias: dtBias, dtBiasOffset: 0,
+                                          state: stateFused, yScratch: yScratch, z: z,
+                                          normWeight: normW, normWeightOffset: 0,
+                                          out: outFused, unfused: false)
+        #expect(gdn.lastDecodeUsedFusedDelta, "Fused GDN delta+gated_norm unexpectedly fell back")
+
+        cb.commit()
+        cb.waitUntilCompleted()
+        #expect(cb.status == .completed)
+        #expect(memcmp(tailRef.contents(), tailFused.contents(), tailRef.length) == 0)
+        #expect(memcmp(convOutRef.contents(), convOutFused.contents(), convOutRef.length) == 0)
+        #expect(memcmp(stateRef.contents(), stateFused.contents(), stateRef.length) == 0)
+        #expect(memcmp(outRef.contents(), outFused.contents(), outRef.length) == 0)
+    }
+
     private struct Run {
         let tail: MTLBuffer
         let state: MTLBuffer

@@ -1014,6 +1014,159 @@ void lm_head_greedy_int4_rows_chunk_r2(
     }
 }
 
+// Four-rows-per-SIMD variant of `lm_head_greedy_int4_rows_chunk_raw`: shares
+// `x_normed` loads, half->float conversions, and `sum` across 4 vocab rows per
+// SIMDgroup (32 rows/TG) and halves `rowSummariesBuffer` reduction work.
+// Preserves exact per-row FMA order and lower-index tie-breaking.
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void lm_head_greedy_int4_rows_chunk_r4(
+    device const half*    x_normed     [[buffer(0)]],
+    device const uint8_t* W            [[buffer(1)]],
+    device const bfloat*  scales       [[buffer(2)]],
+    device const bfloat*  biases       [[buffer(3)]],
+    device       float*   summaries    [[buffer(4)]],
+    constant     uint&    D            [[buffer(5)]],
+    constant     uint&    V            [[buffer(6)]],
+    uint  tg_idx         [[threadgroup_position_in_grid]],
+    uint  simd_lane_id   [[thread_index_in_simdgroup]],
+    uint  simd_group_id  [[simdgroup_index_in_threadgroup]],
+    uint  simdgroups     [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float partial_v[kLogitMaxSimdGroups];
+    threadgroup uint partial_i[kLogitMaxSimdGroups];
+    const uint DD = lmhead_fc_d(D);
+    const uint VV = lmhead_fc_v(V);
+
+    const uint row0 = (tg_idx * kLMHeadRowsPerTG + simd_group_id) * 4u;
+    float best_v = -INFINITY;
+    uint best_i = 0xFFFFFFFFu;
+
+    if (row0 < VV) {
+        const uint r1 = min(row0 + 1u, VV - 1u);
+        const uint r2 = min(row0 + 2u, VV - 1u);
+        const uint r3 = min(row0 + 3u, VV - 1u);
+        const uint G = quant_group_size();
+        const uint n_groups  = DD / G;
+        const uint row_bytes = DD / 2u;
+        const uint groups_per_block = 256u / G;
+        const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+        const uint full_blocks = n_groups / groups_per_block;
+
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint blk = 0; blk < full_blocks; ++blk) {
+            const uint byte_base = blk * 128u + simd_lane_id * 4u;
+            const uint g = blk * groups_per_block + (simd_lane_id >> lane_shift);
+            const uint elem = byte_base * 2u;
+            const half4 xa = *((device const half4*)(x_normed + elem));
+            const half4 xb = *((device const half4*)(x_normed + elem + 4u));
+            const float e0 = float(xa.x), e1 = float(xa.y), e2 = float(xa.z), e3 = float(xa.w);
+            const float e4 = float(xb.x), e5 = float(xb.y), e6 = float(xb.z), e7 = float(xb.w);
+            const float sum = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7;
+            {
+                const uint w4 = int4_load_w4(W + row0 * row_bytes + byte_base);
+                float dot = 0.0f;
+                dot = fma(float(w4 & 0x0Fu), e0, dot); dot = fma(float((w4 >> 4) & 0x0Fu), e1, dot);
+                dot = fma(float((w4 >> 8) & 0x0Fu), e2, dot); dot = fma(float((w4 >> 12) & 0x0Fu), e3, dot);
+                dot = fma(float((w4 >> 16) & 0x0Fu), e4, dot); dot = fma(float((w4 >> 20) & 0x0Fu), e5, dot);
+                dot = fma(float((w4 >> 24) & 0x0Fu), e6, dot); dot = fma(float(w4 >> 28), e7, dot);
+                a0 = fma(float(scales[row0 * n_groups + g]), dot, a0);
+                a0 = fma(float(biases[row0 * n_groups + g]), sum, a0);
+            }
+            {
+                const uint w4 = int4_load_w4(W + r1 * row_bytes + byte_base);
+                float dot = 0.0f;
+                dot = fma(float(w4 & 0x0Fu), e0, dot); dot = fma(float((w4 >> 4) & 0x0Fu), e1, dot);
+                dot = fma(float((w4 >> 8) & 0x0Fu), e2, dot); dot = fma(float((w4 >> 12) & 0x0Fu), e3, dot);
+                dot = fma(float((w4 >> 16) & 0x0Fu), e4, dot); dot = fma(float((w4 >> 20) & 0x0Fu), e5, dot);
+                dot = fma(float((w4 >> 24) & 0x0Fu), e6, dot); dot = fma(float(w4 >> 28), e7, dot);
+                a1 = fma(float(scales[r1 * n_groups + g]), dot, a1);
+                a1 = fma(float(biases[r1 * n_groups + g]), sum, a1);
+            }
+            {
+                const uint w4 = int4_load_w4(W + r2 * row_bytes + byte_base);
+                float dot = 0.0f;
+                dot = fma(float(w4 & 0x0Fu), e0, dot); dot = fma(float((w4 >> 4) & 0x0Fu), e1, dot);
+                dot = fma(float((w4 >> 8) & 0x0Fu), e2, dot); dot = fma(float((w4 >> 12) & 0x0Fu), e3, dot);
+                dot = fma(float((w4 >> 16) & 0x0Fu), e4, dot); dot = fma(float((w4 >> 20) & 0x0Fu), e5, dot);
+                dot = fma(float((w4 >> 24) & 0x0Fu), e6, dot); dot = fma(float(w4 >> 28), e7, dot);
+                a2 = fma(float(scales[r2 * n_groups + g]), dot, a2);
+                a2 = fma(float(biases[r2 * n_groups + g]), sum, a2);
+            }
+            {
+                const uint w4 = int4_load_w4(W + r3 * row_bytes + byte_base);
+                float dot = 0.0f;
+                dot = fma(float(w4 & 0x0Fu), e0, dot); dot = fma(float((w4 >> 4) & 0x0Fu), e1, dot);
+                dot = fma(float((w4 >> 8) & 0x0Fu), e2, dot); dot = fma(float((w4 >> 12) & 0x0Fu), e3, dot);
+                dot = fma(float((w4 >> 16) & 0x0Fu), e4, dot); dot = fma(float((w4 >> 20) & 0x0Fu), e5, dot);
+                dot = fma(float((w4 >> 24) & 0x0Fu), e6, dot); dot = fma(float(w4 >> 28), e7, dot);
+                a3 = fma(float(scales[r3 * n_groups + g]), dot, a3);
+                a3 = fma(float(biases[r3 * n_groups + g]), sum, a3);
+            }
+        }
+        for (uint g = full_blocks * groups_per_block; g < n_groups; ++g) {
+            if (simd_lane_id >= G / 2u) continue;
+            const float x0 = float(x_normed[g * G + simd_lane_id * 2u]);
+            const float x1 = float(x_normed[g * G + simd_lane_id * 2u + 1u]);
+            const float sum = x0 + x1;
+            const uint off = g * (G / 2u) + simd_lane_id;
+            const uint8_t b0 = W[row0 * row_bytes + off];
+            a0 = fma(float(scales[row0 * n_groups + g]), fma(float(uint(b0 >> 4)), x1, float(uint(b0 & 0x0Fu)) * x0), a0);
+            a0 = fma(float(biases[row0 * n_groups + g]), sum, a0);
+            const uint8_t b1 = W[r1 * row_bytes + off];
+            a1 = fma(float(scales[r1 * n_groups + g]), fma(float(uint(b1 >> 4)), x1, float(uint(b1 & 0x0Fu)) * x0), a1);
+            a1 = fma(float(biases[r1 * n_groups + g]), sum, a1);
+            const uint8_t b2 = W[r2 * row_bytes + off];
+            a2 = fma(float(scales[r2 * n_groups + g]), fma(float(uint(b2 >> 4)), x1, float(uint(b2 & 0x0Fu)) * x0), a2);
+            a2 = fma(float(biases[r2 * n_groups + g]), sum, a2);
+            const uint8_t b3 = W[r3 * row_bytes + off];
+            a3 = fma(float(scales[r3 * n_groups + g]), fma(float(uint(b3 >> 4)), x1, float(uint(b3 & 0x0Fu)) * x0), a3);
+            a3 = fma(float(biases[r3 * n_groups + g]), sum, a3);
+        }
+        const float z0 = simd_sum(a0);
+        const float z1 = simd_sum(a1);
+        const float z2 = simd_sum(a2);
+        const float z3 = simd_sum(a3);
+        if (simd_lane_id == 0) {
+            if (isfinite(z0)) {
+                best_v = z0;
+                best_i = row0;
+            }
+            if ((row0 + 1u) < VV && isfinite(z1) && z1 > best_v) {
+                best_v = z1;
+                best_i = row0 + 1u;
+            }
+            if ((row0 + 2u) < VV && isfinite(z2) && z2 > best_v) {
+                best_v = z2;
+                best_i = row0 + 2u;
+            }
+            if ((row0 + 3u) < VV && isfinite(z3) && z3 > best_v) {
+                best_v = z3;
+                best_i = row0 + 3u;
+            }
+        }
+    }
+
+    if (simd_lane_id == 0) {
+        partial_v[simd_group_id] = best_v;
+        partial_i[simd_group_id] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_group_id == 0) {
+        const bool active = simd_lane_id < simdgroups;
+        const float v = active ? partial_v[simd_lane_id] : -INFINITY;
+        const uint idx = active ? partial_i[simd_lane_id] : 0xFFFFFFFFu;
+        const float v_all = simd_max(v);
+        uint i_all = (v == v_all) ? idx : 0xFFFFFFFFu;
+        i_all = simd_min(i_all);
+        if (simd_lane_id == 0) {
+            device float* slot = summaries + tg_idx * kLMHeadRowSummaryStride;
+            slot[0] = v_all;
+            slot[1] = as_type<float>(i_all);
+        }
+    }
+}
+
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void lm_head_greedy_int4_rows_reduce(
     device const float*   summaries    [[buffer(0)]],

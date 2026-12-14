@@ -1,9 +1,12 @@
+import Foundation
 import Metal
 
 /// Final BF16 RMSNorm, INT4 affine lm-head projection, and greedy argmax.
 /// The hot path writes one token ID without materializing vocab-sized logits.
 final class LMHeadChainInt4 {
     static let rowsPerThreadgroup = 8
+    static let greedyR4Enabled =
+        ProcessInfo.processInfo.environment["TUFF_LM_HEAD_R4"] != "off"
 
     private static let rowSummaryStride = 2
 
@@ -22,6 +25,11 @@ final class LMHeadChainInt4 {
     private let rowGreedyR2Aligned4: MTLComputePipelineState
     private let rowGreedyR2Specialized: MTLComputePipelineState
     private let rowGreedyR2SpecializedAligned4: MTLComputePipelineState
+    private let rowGreedyR4: MTLComputePipelineState
+    private let rowGreedyR4Aligned4: MTLComputePipelineState
+    private let rowGreedyR4Specialized: MTLComputePipelineState
+    private let rowGreedyR4SpecializedAligned4: MTLComputePipelineState
+    private(set) var lastGreedyUsedR4 = false
     private let rowReducer: MTLComputePipelineState
     private let blockRowGreedy: MTLComputePipelineState
     private let blockRowGreedyAligned4: MTLComputePipelineState
@@ -93,6 +101,18 @@ final class LMHeadChainInt4 {
         self.rowGreedyR2SpecializedAligned4 = try context.pipeline(
             "lm_head_greedy_int4_rows_chunk_r2",
             constants: specConstants + alignedConst, maxTotalThreadsPerThreadgroup: 256)
+        self.rowGreedyR4 = try context.pipeline(
+            "lm_head_greedy_int4_rows_chunk_r4",
+            constants: groupConstants, maxTotalThreadsPerThreadgroup: 256)
+        self.rowGreedyR4Aligned4 = try context.pipeline(
+            "lm_head_greedy_int4_rows_chunk_r4",
+            constants: groupConstants + alignedConst, maxTotalThreadsPerThreadgroup: 256)
+        self.rowGreedyR4Specialized = try context.pipeline(
+            "lm_head_greedy_int4_rows_chunk_r4",
+            constants: specConstants, maxTotalThreadsPerThreadgroup: 256)
+        self.rowGreedyR4SpecializedAligned4 = try context.pipeline(
+            "lm_head_greedy_int4_rows_chunk_r4",
+            constants: specConstants + alignedConst, maxTotalThreadsPerThreadgroup: 256)
         self.rowReducer = try context.pipeline("lm_head_greedy_int4_rows_reduce")
         self.blockRowGreedy = try context.pipeline(
             "lm_head_greedy_int4_block_rows_raw", constants: groupConstants)
@@ -151,7 +171,8 @@ final class LMHeadChainInt4 {
                             outTokenOffset: Int = 0,
                             d: UInt32,
                             vocab: UInt32,
-                            rmsEps: Float = 1e-6) {
+                            rmsEps: Float = 1e-6,
+                            useReferenceKernel: Bool = false) {
         precondition(Int(d) <= maxD, "d=\(d) exceeds wrapper maxD=\(maxD)")
         precondition(Int(vocab) <= maxVocab,
                      "vocab=\(vocab) exceeds wrapper maxVocab=\(maxVocab)")
@@ -161,8 +182,11 @@ final class LMHeadChainInt4 {
         precondition(weightsOffset % 2 == 0,
                      "lm_head_greedy_int4_rows_chunk_raw needs a 2-aligned weightsOffset")
 
-        let useR2 = DequantInt4GEMV.fastDecodeEnabled
-        let rowsPerTG = useR2 ? (Self.rowsPerThreadgroup * 2) : Self.rowsPerThreadgroup
+        let useR4 = !useReferenceKernel && DequantInt4GEMV.fastDecodeEnabled && Self.greedyR4Enabled
+        let useR2 = !useReferenceKernel && !useR4 && DequantInt4GEMV.fastDecodeEnabled
+        lastGreedyUsedR4 = useR4
+        let rowsPerTG = useR4 ? (Self.rowsPerThreadgroup * 4)
+                              : (useR2 ? (Self.rowsPerThreadgroup * 2) : Self.rowsPerThreadgroup)
         let rowGroups = (Int(vocab) + rowsPerTG - 1) / rowsPerTG
         // A caller that already normalized the row (Flint, from its FP32
         // residual) passes it in and the kernel reads it directly.
@@ -180,7 +204,11 @@ final class LMHeadChainInt4 {
         if let encoder = commandBuffer.makeComputeCommandEncoder() {
             let specialized = d == specializedD && vocab == specializedVocab
             let aligned4 = DequantInt4GEMV.isAligned4(weights, offset: weightsOffset)
-            if useR2 {
+            if useR4 {
+                encoder.setComputePipelineState(
+                    aligned4 ? (specialized ? rowGreedyR4SpecializedAligned4 : rowGreedyR4Aligned4)
+                             : (specialized ? rowGreedyR4Specialized : rowGreedyR4))
+            } else if useR2 {
                 encoder.setComputePipelineState(
                     aligned4 ? (specialized ? rowGreedyR2SpecializedAligned4 : rowGreedyR2Aligned4)
                              : (specialized ? rowGreedyR2Specialized : rowGreedyR2))

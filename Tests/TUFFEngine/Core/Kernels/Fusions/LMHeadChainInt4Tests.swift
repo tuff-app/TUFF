@@ -223,4 +223,57 @@ import TUFFValidationSupport
             hiddenOffset: selectedRow * rowStride * MemoryLayout<Float16>.stride)
         #expect(result == UInt32(target))
     }
+
+    @Test(arguments: [31, 32, 33, 35, 1025, 2048])
+    func r4GreedyMatchesReferenceBitForBit(v: Int) throws {
+        let d = 512
+        var rng = SplitMix64(seed: 0x4A00_0000 ^ UInt64(v))
+        let hidden = (0..<d).map { _ in Float16(rng.uniform(-1.5, 1.5)) }
+        let norm = (0..<d).map { _ in Quantization.bf16Bits(rng.uniform(0.5, 1.5)) }
+        var rows = (0..<v).map { _ in
+            Quantization.quantizeInt4Affine((0..<d).map { _ in rng.uniform(-1, 1) })
+        }
+        // Plant an exact tie across adjacent rows in the last partial group.
+        if v >= 33 {
+            rows[v - 1] = rows[v - 2]
+        }
+        let (packed, scales, biases) = Self.packRows(rows)
+        let context = try MetalContext()
+        let chain = try LMHeadChainInt4(context: context, maxD: d, maxVocab: v)
+        let hiddenBuf = try #require(context.device.makeBuffer(
+            bytes: hidden, length: hidden.count * MemoryLayout<Float16>.stride, options: .storageModeShared))
+        let normBuf = try #require(context.device.makeBuffer(
+            bytes: norm, length: norm.count * MemoryLayout<UInt16>.stride, options: .storageModeShared))
+        let weights = try #require(context.device.makeBuffer(
+            bytes: packed, length: packed.count, options: .storageModeShared))
+        let scaleBuf = try #require(context.device.makeBuffer(
+            bytes: scales, length: scales.count * MemoryLayout<UInt16>.stride, options: .storageModeShared))
+        let biasBuf = try #require(context.device.makeBuffer(
+            bytes: biases, length: biases.count * MemoryLayout<UInt16>.stride, options: .storageModeShared))
+        let outRef = try #require(context.device.makeBuffer(
+            length: MemoryLayout<UInt32>.stride, options: .storageModeShared))
+        let outR4 = try #require(context.device.makeBuffer(
+            length: MemoryLayout<UInt32>.stride, options: .storageModeShared))
+        outRef.contents().storeBytes(of: UInt32(0xDEAD_BEEF), as: UInt32.self)
+        outR4.contents().storeBytes(of: UInt32(0xBEEF_DEAD), as: UInt32.self)
+
+        let cb = try #require(context.queue.makeCommandBuffer())
+        chain.encodeGreedyDecode(commandBuffer: cb, hidden: hiddenBuf, normWeight: normBuf,
+                                 weights: weights, scales: scaleBuf, biases: biasBuf,
+                                 outToken: outRef, d: UInt32(d), vocab: UInt32(v),
+                                 useReferenceKernel: true)
+        #expect(!chain.lastGreedyUsedR4)
+        chain.encodeGreedyDecode(commandBuffer: cb, hidden: hiddenBuf, normWeight: normBuf,
+                                 weights: weights, scales: scaleBuf, biases: biasBuf,
+                                 outToken: outR4, d: UInt32(d), vocab: UInt32(v),
+                                 useReferenceKernel: false)
+        #expect(chain.lastGreedyUsedR4, "r4 LM head kernel unexpectedly fell back")
+        cb.commit()
+        cb.waitUntilCompleted()
+        #expect(cb.status == .completed)
+        let refTok = outRef.contents().load(as: UInt32.self)
+        let r4Tok = outR4.contents().load(as: UInt32.self)
+        #expect(refTok < UInt32(v))
+        #expect(r4Tok == refTok)
+    }
 }

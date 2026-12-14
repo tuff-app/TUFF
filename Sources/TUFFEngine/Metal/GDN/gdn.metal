@@ -285,6 +285,82 @@ kernel void gdn_conv_mix_decode(
     }
 }
 
+// Fused decode conv + SiLU + per-head Q/K RMSNorm for Dk = 128. Threadgroups
+// `0 ..< 2*Hk` own the Q and K heads (128 threads/head, running conv+SiLU and
+// immediately computing the head's RMSNorm in registers/threadgroup memory
+// without a DRAM round-trip); remaining threadgroups run conv+SiLU on V.
+// Bit-for-bit identical to `gdn_conv_mix_decode` followed by `gdn_qk_norm`.
+[[kernel, max_total_threads_per_threadgroup(128)]]
+kernel void gdn_conv_qk_norm_decode_dk128(
+    device half*         tail     [[buffer(0)]],   // [K-1, C] shifted in place
+    device const half*   qkv      [[buffer(1)]],   // [C] current raw row
+    device const bfloat* conv_w   [[buffer(2)]],   // [C, K]
+    device half*         out      [[buffer(3)]],   // [C] normed q/k + silu(conv) v
+    constant uint&       channels [[buffer(4)]],
+    constant uint&       taps     [[buffer(5)]],
+    constant uint&       kHeads   [[buffer(6)]],
+    uint tg        [[threadgroup_position_in_grid]],
+    uint tid       [[thread_position_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_idx  [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[4];
+    const uint C = channels;
+    const uint K = taps;
+    const uint Hk = kHeads;
+    const uint history = K - 1u;
+
+    if (tg < 2u * Hk) {
+        const bool isQ = tg < Hk;
+        const uint head = isQ ? tg : (tg - Hk);
+        const uint ch = (isQ ? 0u : Hk * 128u) + head * 128u + tid;
+
+        float acc = float(qkv[ch]) * float(conv_w[ch * K + history]);
+        for (uint j = 0; j < history; ++j) {
+            acc = fma(float(tail[j * C + ch]), float(conv_w[ch * K + j]), acc);
+        }
+        const half convHalf = half(gdn_silu(acc));
+        for (uint j = 0; j + 1u < history; ++j) {
+            tail[j * C + ch] = tail[(j + 1u) * C + ch];
+        }
+        if (history > 0u) {
+            tail[(history - 1u) * C + ch] = qkv[ch];
+        }
+
+        const float x = float(convHalf);
+        float sumsq = fma(x, x, 0.0f);
+        sumsq = simd_sum(sumsq);
+        if (simd_lane == 0u) partial[simd_idx] = sumsq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint i = 0; i < 4u; ++i) total += partial[i];
+            partial[0] = total;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float mean = partial[0] / 128.0f;
+        const float invRms = rsqrt(mean + kGdnRmsEps);
+        const float scale = isQ ? (1.0f / 128.0f) : rsqrt(128.0f);
+        out[ch] = half(x * invRms * scale);
+        return;
+    }
+
+    const uint ch = 2u * Hk * 128u + (tg - 2u * Hk) * 128u + tid;
+    if (ch >= C) return;
+
+    float acc = float(qkv[ch]) * float(conv_w[ch * K + history]);
+    for (uint j = 0; j < history; ++j) {
+        acc = fma(float(tail[j * C + ch]), float(conv_w[ch * K + j]), acc);
+    }
+    out[ch] = half(gdn_silu(acc));
+    for (uint j = 0; j + 1u < history; ++j) {
+        tail[j * C + ch] = tail[(j + 1u) * C + ch];
+    }
+    if (history > 0u) {
+        tail[(history - 1u) * C + ch] = qkv[ch];
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Causal depthwise conv, prefill. Threads (channel, row); the incoming tail is
 // read-only here — gdn_conv_tail_update refreshes it after the chunk.
@@ -583,6 +659,108 @@ kernel void gdn_delta_step_decode_dk128(
 
     out = simd_sum(out);
     if (lane == 0u) y[h * Dv + dv] = half(out);
+}
+
+// Fused decode delta-rule step + gated output norm for Dk = 128, Dv = 128.
+// One 256-thread (8-SIMD) threadgroup per value head keeps q, k, g and beta
+// resident across all 128 value rows, stages y[0..127] in threadgroup memory,
+// and immediately runs the head's gated RMSNorm without a DRAM round-trip.
+// Bit-for-bit identical to `gdn_delta_step_decode_dk128` + `gdn_gated_norm`.
+[[kernel, max_total_threads_per_threadgroup(256)]]
+kernel void gdn_delta_gated_norm_decode_dk128(
+    device const half*   conv_out [[buffer(0)]],   // [C] normed q,k + raw v
+    device const half*   a_proj   [[buffer(1)]],   // [Hv]
+    device const half*   b_proj   [[buffer(2)]],   // [Hv]
+    device const bfloat* A_log    [[buffer(3)]],   // [Hv]
+    device const bfloat* dt_bias  [[buffer(4)]],   // [Hv]
+    device float*        state    [[buffer(5)]],   // [Hv, 128, 128]
+    device const half*   z        [[buffer(6)]],   // [Hv * 128]
+    device const bfloat* weight   [[buffer(7)]],   // [128]
+    device half*         out      [[buffer(8)]],   // [Hv * 128]
+    constant uint&       kHeads   [[buffer(9)]],
+    constant uint&       vHeads   [[buffer(10)]],
+    constant uint&       gateKind [[buffer(11)]],  // 0 = silu, 1 = sigmoid
+    uint2 tg   [[threadgroup_position_in_grid]],
+    uint2 tpos [[thread_position_in_threadgroup]]
+) {
+    threadgroup half tg_y[128];
+    threadgroup float partial[4];
+    constexpr uint Dk = 128u;
+    constexpr uint Dv = 128u;
+    const uint Hk = kHeads;
+    const uint Hv = vHeads;
+    const uint h = tg.x;
+    if (h >= Hv) return;
+
+    const uint lane = tpos.x;
+    const uint sg = tpos.y;
+    const uint hk = h / (Hv / Hk);
+
+    const float4 q = float4(((device const half4*)(conv_out + hk * Dk))[lane]);
+    const float4 k = float4(((device const half4*)(conv_out + Hk * Dk + hk * Dk))[lane]);
+    device const half* vBase = conv_out + 2u * Hk * Dk + h * Dv;
+
+    float g = 0.0f;
+    float beta = 0.0f;
+    if (lane == 0u) {
+        g = exp(-exp(float(A_log[h]))
+                * gdn_softplus(float(a_proj[h]) + float(dt_bias[h])));
+        beta = 1.0f / (1.0f + exp(-float(b_proj[h])));
+    }
+    g = simd_broadcast_first(g);
+    beta = simd_broadcast_first(beta);
+
+    device float4* stateHead = (device float4*)(state + uint(h) * Dv * Dk);
+    for (uint step = 0; step < 16u; ++step) {
+        const uint dv = step * 8u + sg;
+        device float4* srow4 = stateHead + dv * (Dk / 4u);
+        float4 s = srow4[lane] * g;
+        float kv = 0.0f;
+        kv = fma(s.x, k.x, kv);
+        kv = fma(s.y, k.y, kv);
+        kv = fma(s.z, k.z, kv);
+        kv = fma(s.w, k.w, kv);
+        kv = simd_sum(kv);
+
+        const float delta = (float(vBase[dv]) - kv) * beta;
+
+        float yVal = 0.0f;
+        s.x = fma(k.x, delta, s.x); yVal = fma(s.x, q.x, yVal);
+        s.y = fma(k.y, delta, s.y); yVal = fma(s.y, q.y, yVal);
+        s.z = fma(k.z, delta, s.z); yVal = fma(s.z, q.z, yVal);
+        s.w = fma(k.w, delta, s.w); yVal = fma(s.w, q.w, yVal);
+        srow4[lane] = s;
+
+        yVal = simd_sum(yVal);
+        if (lane == 0u) tg_y[dv] = half(yVal);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tid = sg * 32u + lane;
+    float x = 0.0f;
+    if (tid < Dv) {
+        x = float(tg_y[tid]);
+        float sumsq = fma(x, x, 0.0f);
+        sumsq = simd_sum(sumsq);
+        if (lane == 0u) partial[sg] = sumsq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint i = 0; i < 4u; ++i) total += partial[i];
+        partial[0] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < Dv) {
+        const float mean = partial[0] / float(Dv);
+        const float invRms = rsqrt(mean + kGdnRmsEps);
+        const float normed = x * invRms * float(weight[tid]);
+        const float zv = float(z[h * Dv + tid]);
+        const float gate = (gateKind == 1u) ? (1.0f / (1.0f + exp(-zv)))
+                                            : gdn_silu(zv);
+        out[h * Dv + tid] = half(normed * gate);
+    }
 }
 
 // Prefill: identical math with the token loop inside the kernel. q/k/v/a/b

@@ -2470,6 +2470,64 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             }
         }
 
+        let concurrentPrefillProjectionsEnabled =
+            ProcessInfo.processInfo.environment["TUFF_PREFILL_CONCURRENT_PROJ"] != "off"
+
+        /// Runs independent batched MPP projections that read the same `x` into
+        /// disjoint output buffers in one concurrent compute encoder, keeping
+        /// `x` hot in L2 and overlapping narrow projections (e.g. GDN a/b, K/V)
+        /// with wider ones. Bit-identical to calling `encodeInt4Projection` in sequence.
+        func encodeConcurrentInt4Projections(
+            commandBuffer: MTLCommandBuffer,
+            x: MTLBuffer,
+            columns: Int,
+            tokenCount: Int,
+            projections: [(family: PrefillProjectionFamily, weights: TensorView, y: MTLBuffer, rows: Int)]
+        ) {
+            if concurrentPrefillProjectionsEnabled,
+               projections.count > 1,
+               PrefillBatchingPolicy.batchesProjections(
+                   tokenCount: tokenCount,
+                   speculativeVerification: isSpeculativeVerification),
+               let mpp = prefillMPPAffine,
+               projections.allSatisfy({
+                   $0.family != .routed && mpp.accepts(
+                       scalesOffset: Int($0.weights.scaleOffset),
+                       biasesOffset: Int($0.weights.biasOffset),
+                       xOffset: 0, yOffset: 0,
+                       m: tokenCount, n: $0.rows, k: columns)
+               }) {
+                SharedComputeEncoding.close(commandBuffer)
+                if let encoder = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) {
+                    for proj in projections {
+                        mpp.encode(into: encoder,
+                                   weights: proj.weights.buffer,
+                                   weightsOffset: Int(proj.weights.offset),
+                                   scales: proj.weights.buffer,
+                                   scalesOffset: Int(proj.weights.scaleOffset),
+                                   biases: proj.weights.buffer,
+                                   biasesOffset: Int(proj.weights.biasOffset),
+                                   x: x, xOffset: 0, y: proj.y, yOffset: 0,
+                                   m: tokenCount, n: proj.rows, k: columns)
+                    }
+                    encoder.endEncoding()
+                    return
+                }
+            }
+            for proj in projections {
+                encodeInt4Projection(commandBuffer: commandBuffer,
+                                     family: proj.family,
+                                     weights: proj.weights,
+                                     x: x,
+                                     y: proj.y,
+                                     rows: proj.rows,
+                                     columns: columns,
+                                     tokenCount: tokenCount,
+                                     xStrideElements: columns,
+                                     yStrideElements: proj.rows)
+            }
+        }
+
         func copyPrefillKV(commandBuffer: MTLCommandBuffer,
                            source: MTLBuffer,
                            destination: (buffer: MTLBuffer, offset: Int, stride: Int),
@@ -2988,46 +3046,17 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                      columns: la.valueDim, outputs: D, rows: t,
                                      inputStride: la.valueDim, outputStride: D)
                 } else {
-                encodeInt4Projection(commandBuffer: cb,
-                                     family: .q,
-                                     weights: views.linQKV!,
-                                     x: blockInput,
-                                     y: scratch.q,
-                                     rows: la.qkvDim,
-                                     columns: D,
-                                     tokenCount: t,
-                                     xStrideElements: D,
-                                     yStrideElements: la.qkvDim)
-                encodeInt4Projection(commandBuffer: cb,
-                                     family: .kv,
-                                     weights: views.linZ!,
-                                     x: blockInput,
-                                     y: scratch.gdnZ,
-                                     rows: la.valueDim,
-                                     columns: D,
-                                     tokenCount: t,
-                                     xStrideElements: D,
-                                     yStrideElements: la.valueDim)
-                encodeInt4Projection(commandBuffer: cb,
-                                     family: .kv,
-                                     weights: views.linA!,
-                                     x: blockInput,
-                                     y: scratch.gdnA,
-                                     rows: la.numVHeads,
-                                     columns: D,
-                                     tokenCount: t,
-                                     xStrideElements: D,
-                                     yStrideElements: la.numVHeads)
-                encodeInt4Projection(commandBuffer: cb,
-                                     family: .kv,
-                                     weights: views.linB!,
-                                     x: blockInput,
-                                     y: scratch.gdnB,
-                                     rows: la.numVHeads,
-                                     columns: D,
-                                     tokenCount: t,
-                                     xStrideElements: D,
-                                     yStrideElements: la.numVHeads)
+                encodeConcurrentInt4Projections(
+                    commandBuffer: cb,
+                    x: blockInput,
+                    columns: D,
+                    tokenCount: t,
+                    projections: [
+                        (.q, views.linQKV!, scratch.q, la.qkvDim),
+                        (.kv, views.linZ!, scratch.gdnZ, la.valueDim),
+                        (.kv, views.linA!, scratch.gdnA, la.numVHeads),
+                        (.kv, views.linB!, scratch.gdnB, la.numVHeads),
+                    ])
                 let convW = views.linConv!
                 let tail = gdnState.convTailBuffer(layer: L)
                 if isSpeculativeVerification {
@@ -3094,37 +3123,28 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                          outputs: width, rows: t, inputStride: D, outputStride: width)
                     }
                 } else {
-                encodeInt4Projection(commandBuffer: cb,
-                                     family: .q,
-                                     weights: views.q!,
-                                     x: blockInput,
-                                     y: scratch.q,
-                                     rows: qProjRows,
-                                     columns: D,
-                                     tokenCount: t,
-                                     xStrideElements: D,
-                                     yStrideElements: qProjRows)
                 if !cfg.layerSharesKV(L) {
+                    encodeConcurrentInt4Projections(
+                        commandBuffer: cb,
+                        x: blockInput,
+                        columns: D,
+                        tokenCount: t,
+                        projections: [
+                            (.q, views.q!, scratch.q, qProjRows),
+                            (.kv, views.k!, scratch.kStage, kvDim),
+                            (.kv, views.v!, scratch.vStage, kvDim),
+                        ])
+                } else {
                     encodeInt4Projection(commandBuffer: cb,
-                                         family: .kv,
-                                         weights: views.k!,
+                                         family: .q,
+                                         weights: views.q!,
                                          x: blockInput,
-                                         y: scratch.kStage,
-                                         rows: kvDim,
+                                         y: scratch.q,
+                                         rows: qProjRows,
                                          columns: D,
                                          tokenCount: t,
                                          xStrideElements: D,
-                                         yStrideElements: kvDim)
-                    encodeInt4Projection(commandBuffer: cb,
-                                         family: .kv,
-                                         weights: views.v!,
-                                         x: blockInput,
-                                         y: scratch.vStage,
-                                         rows: kvDim,
-                                         columns: D,
-                                         tokenCount: t,
-                                         xStrideElements: D,
-                                         yStrideElements: kvDim)
+                                         yStrideElements: qProjRows)
                 }
                 }
 
@@ -6343,27 +6363,24 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                    b: bW, bOut: gdnB,
                                    hiddenSize: cfg.hiddenSize)
 
-        gdn.encodeConvDecode(commandBuffer: cb,
-                             tail: gdnState.convTailBuffer(layer: L),
-                             qkv: gdnQKVRaw,
-                             convWeight: convW.buffer,
-                             convWeightOffset: Int(convW.offset),
-                             out: gdnConvOut)
-        gdn.encodeQKNorm(commandBuffer: cb, convOut: gdnConvOut)
-        gdn.encodeDeltaStepDecode(commandBuffer: cb,
-                                  convOut: gdnConvOut,
-                                  aProj: gdnA,
-                                  bProj: gdnB,
-                                  aLog: aLog.buffer, aLogOffset: Int(aLog.offset),
-                                  dtBias: dtBias.buffer, dtBiasOffset: Int(dtBias.offset),
-                                  state: gdnState.stateBuffer(layer: L),
-                                  y: gdnY)
-        gdn.encodeGatedNorm(commandBuffer: cb,
-                            y: gdnY,
-                            z: gdnZ,
-                            weight: gatedNormW.buffer,
-                            weightOffset: Int(gatedNormW.offset),
-                            out: gdnOut)
+        gdn.encodeConvAndQKNormDecode(commandBuffer: cb,
+                                      tail: gdnState.convTailBuffer(layer: L),
+                                      qkv: gdnQKVRaw,
+                                      convWeight: convW.buffer,
+                                      convWeightOffset: Int(convW.offset),
+                                      out: gdnConvOut)
+        gdn.encodeDeltaAndGatedNormDecode(commandBuffer: cb,
+                                          convOut: gdnConvOut,
+                                          aProj: gdnA,
+                                          bProj: gdnB,
+                                          aLog: aLog.buffer, aLogOffset: Int(aLog.offset),
+                                          dtBias: dtBias.buffer, dtBiasOffset: Int(dtBias.offset),
+                                          state: gdnState.stateBuffer(layer: L),
+                                          yScratch: gdnY,
+                                          z: gdnZ,
+                                          normWeight: gatedNormW.buffer,
+                                          normWeightOffset: Int(gatedNormW.offset),
+                                          out: gdnOut)
         int4.encode(commandBuffer: cb,
                     weights: outW.buffer, weightsOffset: Int(outW.offset),
                     scales: outW.buffer, scalesOffset: Int(outW.scaleOffset),
