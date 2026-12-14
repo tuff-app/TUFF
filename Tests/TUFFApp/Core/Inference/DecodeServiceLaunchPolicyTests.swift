@@ -28,3 +28,16 @@ import Testing
             "decode service socket did not become ready: No such file or directory; launchctl kickstart failed: Operation not permitted")
     }
 }
+
+@Suite struct DecodeServiceSocketRetryTests {
+    @Test func retriesStartFastThenSettleAtTenMilliseconds() {
+        let delays = (0..<8).map { DecodeServiceInferenceClient.socketRetryDelay(afterAttempt: $0) }
+        #expect(delays == [1_000, 1_000, 2_000, 2_000, 5_000, 10_000, 10_000, 10_000])
+    }
+
+    @Test func theRunAtLoadProbeIsShortAndTheFullWaitsAreUnchanged() {
+        #expect(DecodeServiceInferenceClient.launchdProbeSeconds <= 0.06)
+        #expect(DecodeServiceInferenceClient.launchdSocketTimeoutSeconds >= 1)
+        #expect(DecodeServiceInferenceClient.directSocketTimeoutSeconds >= 2)
+    }
+}

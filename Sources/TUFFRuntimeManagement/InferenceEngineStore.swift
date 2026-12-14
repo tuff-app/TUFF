@@ -1,5 +1,6 @@
 import Foundation
 import TUFFInferenceTypes
+import TUFFModelMetadata
 import CryptoKit
 import Darwin
 import Synchronization
@@ -28,15 +29,20 @@ public struct InferenceEngineLease: Sendable {
 public actor InferenceEngineStore {
     private let root: URL
     private let publisherKeys: [String: Data]
+    /// Skips re-reading engine files that already hashed to their manifest
+    /// digest and haven't changed since. Every other check still runs.
+    private let verifiedFiles: VerifiedFileMemo
     private var leases: [UUID: String] = [:]
     private var leaseDescriptors: [UUID: Int32] = [:]
     /// How many times this store found the bindings lock busy and waited.
     /// Readable while the store is waiting, which is when a test needs it.
     nonisolated let bindingsLockWaits = Atomic<Int>(0)
 
-    public init(root: URL, trustedPublisherKeys: [String: Data]) {
+    public init(root: URL, trustedPublisherKeys: [String: Data],
+                verifiedFiles: VerifiedFileMemo = .standard) {
         self.root = root.standardizedFileURL
         self.publisherKeys = trustedPublisherKeys
+        self.verifiedFiles = verifiedFiles
     }
 
     deinit {
@@ -609,10 +615,14 @@ public actor InferenceEngineStore {
                   !file.executable || info.st_mode & 0o111 != 0 else {
                 throw InferenceEngineStoreError.unsafeFile(file.path)
             }
+            // Only the byte read is memoized. The file set, ownership, mode,
+            // size and executable bit above are checked on every call.
+            let identity = VerifiedFileMemo.Identity(fileDescriptor: fd)
+            if let identity, verifiedFiles.hasRecord(identity, hashedTo: file.sha256) { continue }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
             var hash = SHA256()
             var readBytes: UInt64 = 0
-            while let bytes = try handle.read(upToCount: 1 << 20), !bytes.isEmpty {
+            while let bytes = try handle.read(upToCount: 4 << 20), !bytes.isEmpty {
                 try Task.checkCancellation()
                 let sum = readBytes.addingReportingOverflow(UInt64(bytes.count))
                 guard !sum.overflow, sum.partialValue <= file.bytes else {
@@ -624,6 +634,10 @@ public actor InferenceEngineStore {
             guard readBytes == file.bytes else { throw InferenceEngineStoreError.unsafeFile(file.path) }
             let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
             guard digest == file.sha256 else { throw InferenceEngineStoreError.digestMismatch(file.path) }
+            // A file written to while it was read proves nothing about its bytes now.
+            if let identity, VerifiedFileMemo.Identity(fileDescriptor: fd) == identity {
+                verifiedFiles.record(identity, hashedTo: digest)
+            }
         }
     }
 

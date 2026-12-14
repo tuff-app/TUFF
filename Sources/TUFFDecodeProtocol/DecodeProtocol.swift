@@ -59,16 +59,23 @@ public struct DecodeLoadRequest: Codable, Sendable {
     public var runtimeOptions: DecodeRuntimeOptions
     public var forceLogitsHead: Bool
     public var requestID: UUID
+    /// True asks the service for `loadProgress` events before the terminal
+    /// `ready` or `failed`. Absent from older clients, which would reject an
+    /// event kind they don't know, so the service only sends them on request.
+    /// An older service ignores the field and sends no progress.
+    public var reportsLoadProgress: Bool?
 
     public init(modelPath: String, maxContextTokens: Int,
                 runtimeOptions: DecodeRuntimeOptions = DecodeRuntimeOptions(),
                 forceLogitsHead: Bool = false,
-                requestID: UUID = UUID()) {
+                requestID: UUID = UUID(),
+                reportsLoadProgress: Bool? = nil) {
         self.modelPath = modelPath
         self.maxContextTokens = maxContextTokens
         self.runtimeOptions = runtimeOptions
         self.forceLogitsHead = forceLogitsHead
         self.requestID = requestID
+        self.reportsLoadProgress = reportsLoadProgress
     }
 }
 
@@ -276,6 +283,9 @@ public enum DecodeServiceCommand: Codable, Sendable {
 public enum DecodeServiceEventKind: String, Codable, Sendable {
     case hello
     case loading
+    /// A phase of a model load, named by `loadPhase`. Sent only to clients
+    /// that set `reportsLoadProgress` on the load request.
+    case loadProgress
     case ready
     case prefill
     case snapshot
@@ -389,6 +399,10 @@ public struct DecodeServiceEvent: Codable, Sendable {
     public var conversationCacheSource: String?
     public var retainedConversations: Int?
     public var retainedConversationBytes: Int?
+    /// The load phase on a `loadProgress` event, as a `ServingLoadPhase` raw
+    /// value. A string so a phase this client doesn't know is skipped rather
+    /// than failing the whole frame.
+    public var loadPhase: String?
 
     public init(kind: DecodeServiceEventKind, generationID: UUID,
                 sequence: UInt64 = 0, textDelta: String = "",

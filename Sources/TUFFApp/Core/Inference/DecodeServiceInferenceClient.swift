@@ -121,23 +121,51 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         let request = DecodeLoadRequest(
             modelPath: modelDirectory.path, maxContextTokens: maxContextTokens,
             runtimeOptions: Self.decodeRuntimeOptions(options),
-            forceLogitsHead: forceLogitsHead)
+            forceLogitsHead: forceLogitsHead, reportsLoadProgress: true)
         try send(.load(request), to: handles.input)
-        let event = try await handles.responses.next(matching: request.requestID)
-        switch event.kind {
-        case .ready:
-            break
-        case .failed:
-            throw AppInferenceError.modelLoadFailed(
-                event.error ?? "decode service load failed")
-        default:
-            throw AppInferenceError.modelLoadFailed(
-                "decode service returned \(event.kind.rawValue) for a load request")
-        }
+        let event = try await Self.awaitLoadResult(
+            requestID: request.requestID, responses: handles.responses, onState: onState)
         inferenceMemory.withLock { $0 = event.currentMemoryBytes }
         inferenceTowerMemory.withLock { $0 = event.visionTowerMappedBytes }
         connection.withLock { $0.loadedDirectory = modelDirectory.standardizedFileURL }
         onState(.ready(modelDirectory: modelDirectory, loadSeconds: 0))
+    }
+
+    /// Reads the load's events until its terminal one. Progress events become
+    /// load phases; a phase this build doesn't know is skipped. An older
+    /// service sends no progress, only the terminal event.
+    static func awaitLoadResult(
+        requestID: UUID, responses: DecodeServiceResponseRouter,
+        onState: @Sendable (AppModelLoadState) -> Void
+    ) async throws -> DecodeServiceEvent {
+        while true {
+            let event = try await responses.next(matching: requestID)
+            switch event.kind {
+            case .loadProgress:
+                if let phase = event.loadPhase.flatMap(ServingLoadPhase.init(rawValue:)) {
+                    onState(.loading(appLoadPhase(phase)))
+                }
+            case .ready:
+                return event
+            case .failed:
+                throw AppInferenceError.modelLoadFailed(
+                    event.error ?? "decode service load failed")
+            default:
+                throw AppInferenceError.modelLoadFailed(
+                    "decode service returned \(event.kind.rawValue) for a load request")
+            }
+        }
+    }
+
+    static func appLoadPhase(_ phase: ServingLoadPhase) -> AppModelLoadPhase {
+        switch phase {
+        case .preparingEngine: .preparingEngine
+        case .validatingDirectory: .validatingDirectory
+        case .tokenizer: .tokenizer
+        case .verifyingWeights: .verifyingWeights
+        case .preparingRunner: .preparingRunner
+        case .mappingImageTower: .mappingImageTower
+        }
     }
 
     public func unload() async {
@@ -364,9 +392,18 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         // authoritative, and the direct-spawn fallback below may still work.
         // Carry the detail so the final error can name what actually failed.
         var kickstartError: String?
-        if let bootstrapped = try? bootstrapViaLaunchd(label: label, socketPath: socketPath, serviceURL: serviceURL) {
-            kickstartError = bootstrapped
-            if let handles = try? connectSocketWithRetry(socketPath: socketPath, attempts: 100) {
+        if (try? bootstrapViaLaunchd(label: label, socketPath: socketPath, serviceURL: serviceURL)) != nil {
+            // RunAtLoad usually has the service listening within a few
+            // milliseconds of the bootstrap. Only when it hasn't is the job
+            // demanded, which costs another launchctl process.
+            var connected = try? connectSocketWithRetry(
+                socketPath: socketPath, timeout: Self.launchdProbeSeconds)
+            if connected == nil {
+                kickstartError = Self.kickstartLaunchJob(label: label)
+                connected = try? connectSocketWithRetry(
+                    socketPath: socketPath, timeout: Self.launchdSocketTimeoutSeconds)
+            }
+            if let handles = connected {
                 connection.withLock {
                     $0.input = handles.input
                     $0.responses = handles.responses
@@ -391,7 +428,8 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                 "decode service could not be started: \(error)")
         }
         do {
-            let handles = try connectSocketWithRetry(socketPath: socketPath, attempts: 200)
+            let handles = try connectSocketWithRetry(
+                socketPath: socketPath, timeout: Self.directSocketTimeoutSeconds)
             connection.withLock {
                 $0.input = handles.input
                 $0.responses = handles.responses
@@ -408,11 +446,9 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         }
     }
 
-    /// Register and demand the launchd job. Returns the `launchctl kickstart`
-    /// failure detail, if any — bootstrap succeeding while kickstart fails is a
-    /// diagnostic, not a fatal error, because the socket is authoritative.
-    @discardableResult
-    private func bootstrapViaLaunchd(label: String, socketPath: String, serviceURL: URL) throws -> String? {
+    /// Register the launchd job. `RunAtLoad` starts it as part of the
+    /// bootstrap; `kickstartLaunchJob` demands it if the socket is slow.
+    private func bootstrapViaLaunchd(label: String, socketPath: String, serviceURL: URL) throws {
         let propertyListURL = URL(
             fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("\(label).plist")
@@ -454,18 +490,20 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                 ?? "launchd could not start the decode service"
             throw AppInferenceError.modelLoadFailed(message)
         }
+    }
 
-        // Demand the job without restarting a RunAtLoad winner; the socket is
-        // authoritative. `bootstrap` alone does not always leave the job
-        // running, and the failure then looked like a socket timeout with no
-        // indication that launchd was the cause. Returns the failure detail
-        // rather than throwing so the direct-process fallback can still run.
+    /// Demand the job without restarting a RunAtLoad winner; the socket is
+    /// authoritative. `bootstrap` alone does not always leave the job
+    /// running, and the failure then looked like a socket timeout with no
+    /// indication that launchd was the cause. Returns the failure detail
+    /// rather than throwing so the direct-process fallback can still run.
+    private static func kickstartLaunchJob(label: String) -> String? {
         var kickstartError: String?
         do {
             let starter = Process()
             let starterErrors = Pipe()
             starter.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            starter.arguments = Self.kickstartArguments(uid: getuid(), label: label)
+            starter.arguments = kickstartArguments(uid: getuid(), label: label)
             starter.standardOutput = FileHandle.nullDevice
             starter.standardError = starterErrors
             try starter.run()
@@ -493,19 +531,40 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         return process
     }
 
-    private func connectSocketWithRetry(socketPath: String, attempts: Int) throws
+    /// How long to wait for the RunAtLoad job before kickstarting it.
+    static let launchdProbeSeconds: TimeInterval = 0.06
+    /// The launchd job's socket wait after a kickstart, and the direct child's.
+    static let launchdSocketTimeoutSeconds: TimeInterval = 1
+    static let directSocketTimeoutSeconds: TimeInterval = 2
+
+    /// Microseconds to sleep after the given failed connect attempt. Short at
+    /// first, because a starting service usually listens within milliseconds,
+    /// then 10 ms so a slow start doesn't spin.
+    static func socketRetryDelay(afterAttempt attempt: Int) -> useconds_t {
+        let schedule: [useconds_t] = [1_000, 1_000, 2_000, 2_000, 5_000]
+        return attempt < schedule.count ? schedule[attempt] : 10_000
+    }
+
+    /// Tries at least once, then until `timeout` has passed.
+    private func connectSocketWithRetry(socketPath: String, timeout: TimeInterval) throws
         -> (input: FileHandle, responses: DecodeServiceResponseRouter) {
+        let deadline = Date().addingTimeInterval(timeout)
         var lastError: Error?
-        for _ in 0..<attempts {
+        var attempt = 0
+        repeat {
             do {
                 let handles = try DecodeUnixSocket.connect(path: socketPath)
                 let responses = DecodeServiceResponseRouter(output: handles.output)
                 return (handles.input, responses)
             } catch {
                 lastError = error
-                usleep(10_000)
+                let remaining = deadline.timeIntervalSinceNow
+                guard remaining > 0 else { break }
+                let delay = Self.socketRetryDelay(afterAttempt: attempt)
+                usleep(min(delay, useconds_t(remaining * 1_000_000) + 1))
+                attempt += 1
             }
-        }
+        } while true
         throw lastError ?? AppInferenceError.modelLoadFailed("unknown error")
     }
 

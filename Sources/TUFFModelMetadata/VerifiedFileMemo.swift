@@ -74,6 +74,12 @@ public struct VerifiedFileMemo: Sendable {
         return try? JSONDecoder().decode(Identity.self, from: data)
     }
 
+    /// True when the file with `identity` was hashed to `hex` and hasn't
+    /// changed since. For callers that hash with their own reader.
+    public func hasRecord(_ identity: Identity, hashedTo hex: String) -> Bool {
+        recorded(hex.lowercased()) == identity
+    }
+
     /// Records that the file with `identity` hashed to `hex`. The caller
     /// hashed it itself and checked the identity didn't change meanwhile.
     public func record(_ identity: Identity, hashedTo hex: String) {

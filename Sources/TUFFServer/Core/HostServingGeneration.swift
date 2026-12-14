@@ -108,7 +108,7 @@ actor HostServingGeneration {
                     "The TUFF inference host connection ended before the generation started.")
             }
             switch event.kind {
-            case .memory, .hello, .loading, .ready, .unloaded:
+            case .memory, .hello, .loading, .loadProgress, .ready, .unloaded:
                 continue
             case .failed:
                 sawTerminal = true
