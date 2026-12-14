@@ -31,7 +31,7 @@ public struct BinaryDistinctString: Equatable, Hashable, Sendable, Comparable, C
 
     /// The Swift String representation of this binary-distinct string.
     public var string: String {
-        String(nsString)
+        String(decoding: value, as: UTF16.self)
     }
 
     /// The character count of the string.
@@ -93,6 +93,10 @@ public struct BinaryDistinctString: Equatable, Hashable, Sendable, Comparable, C
 
     public static func == (lhs: BinaryDistinctString, rhs: BinaryDistinctString) -> Bool {
         lhs.value == rhs.value
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        value.withUnsafeBytes { hasher.combine(bytes: $0) }
     }
 
     public static func < (lhs: BinaryDistinctString, rhs: BinaryDistinctString) -> Bool {

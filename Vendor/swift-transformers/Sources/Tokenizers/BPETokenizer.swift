@@ -9,6 +9,52 @@
 import Foundation
 import Hub
 
+@inline(__always)
+private func utf8BytesEqual(_ lhs: String, _ rhs: String) -> Bool {
+    if let outer: Bool? = lhs.utf8.withContiguousStorageIfAvailable({ a in
+        rhs.utf8.withContiguousStorageIfAvailable { b in
+            guard a.count == b.count else { return false }
+            guard a.count > 0 else { return true }
+            return memcmp(a.baseAddress!, b.baseAddress!, a.count) == 0
+        }
+    }), let result = outer {
+        return result
+    }
+    return lhs.utf8.elementsEqual(rhs.utf8)
+}
+
+@inline(__always)
+private func hashUTF8Bytes(_ s: String, into hasher: inout Hasher) {
+    let usedFastPath = s.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+        hasher.combine(bytes: UnsafeRawBufferPointer(buf))
+        return true
+    } ?? false
+    if !usedFastPath {
+        for byte in s.utf8 { hasher.combine(byte) }
+    }
+}
+
+/// Exact UTF-8 dictionary key for tokenizer vocabularies without Unicode
+/// normalization or Objective-C `NSString` bridging.
+private struct UTF8TokenKey: Hashable, Sendable {
+    let raw: String
+
+    @inline(__always)
+    init(_ raw: String) {
+        self.raw = raw
+    }
+
+    @inline(__always)
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        utf8BytesEqual(lhs.raw, rhs.raw)
+    }
+
+    @inline(__always)
+    func hash(into hasher: inout Hasher) {
+        hashUTF8Bytes(raw, into: &hasher)
+    }
+}
+
 /// A pair of byte/token strings used in Byte-Pair Encoding (BPE) merge operations.
 struct BytePair: Hashable, Sendable {
     let a: String
@@ -27,13 +73,13 @@ struct BytePair: Hashable, Sendable {
     // String's own == and hash normalize every non-ASCII token first, which
     // made building the merge table most of a tokenizer's load time.
     static func == (lhs: BytePair, rhs: BytePair) -> Bool {
-        lhs.a.utf8.elementsEqual(rhs.a.utf8) && lhs.b.utf8.elementsEqual(rhs.b.utf8)
+        utf8BytesEqual(lhs.a, rhs.a) && utf8BytesEqual(lhs.b, rhs.b)
     }
 
     func hash(into hasher: inout Hasher) {
-        for byte in a.utf8 { hasher.combine(byte) }
+        hashUTF8Bytes(a, into: &hasher)
         hasher.combine(UInt8(0xFF))
-        for byte in b.utf8 { hasher.combine(byte) }
+        hashUTF8Bytes(b, into: &hasher)
     }
 }
 
@@ -100,9 +146,17 @@ private struct BPEMergeCandidate: Comparable {
 /// or character sequences. This implementation supports various BPE-based models
 /// including GPT-2, RoBERTa, and other transformer models.
 class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
+    private static var fastLoadEnabled: Bool {
+        switch ProcessInfo.processInfo.environment["TUFF_FAST_TOKENIZER_LOAD"]?.lowercased() {
+        case "off", "0", "false", "no": return false
+        default: return true
+        }
+    }
+
     let bpeRanks: [BytePair: Int]
-    private let tokensToIds: [NSString: Int]
-    private let idsToTokens: [Int: NSString]
+    private let tokensToIds: [UTF8TokenKey: Int]
+    private let denseIdsToTokens: [String?]
+    private let sparseIdsToTokens: [Int: String]
 
     /// The total number of tokens in the vocabulary.
     var vocabCount: Int { tokensToIds.count }
@@ -149,6 +203,69 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
         return nil
     }
 
+    private static func buildBPERanksFast(from mergesConfig: Config?) -> [BytePair: Int]? {
+        guard let merges = mergesConfig?.array() else { return nil }
+        var ranks: [BytePair: Int] = [:]
+        ranks.reserveCapacity(merges.count)
+        var index = 0
+        for element in merges {
+            if let pair = element.array() {
+                if pair.count == 2, let a = pair[0].string(), let b = pair[1].string() {
+                    ranks[BytePair(a, b)] = index
+                    index += 1
+                } else if pair.count > 2,
+                          let a = pair[0].string(), let b = pair[1].string(),
+                          pair.dropFirst(2).allSatisfy({ $0.string() != nil }) {
+                    ranks[BytePair(a, b)] = index
+                    index += 1
+                }
+            } else if let line = element.string() {
+                let parts = line.unicodeScalars.split(separator: " ", omittingEmptySubsequences: false)
+                if parts.count >= 2 {
+                    ranks[BytePair(String(parts[0]), String(parts[1]))] = index
+                    index += 1
+                }
+            }
+        }
+        return ranks
+    }
+
+    private static func buildVocabTables(
+        vocab: [BinaryDistinctString: Config],
+        addedTokens: [String: Int]
+    ) -> (tokensToIds: [UTF8TokenKey: Int], denseIdsToTokens: [String?], sparseIdsToTokens: [Int: String]) {
+        var tokensToIds: [UTF8TokenKey: Int] = [:]
+        tokensToIds.reserveCapacity(vocab.count + addedTokens.count)
+        var maxDenseId = -1
+        let denseLimit = max(vocab.count + addedTokens.count, 1) * 2
+        for (key, value) in vocab {
+            if let id = value.integer() {
+                let token = key.string
+                tokensToIds[UTF8TokenKey(token)] = id
+                if id >= 0 && id < denseLimit && id > maxDenseId {
+                    maxDenseId = id
+                }
+            }
+        }
+        for (token, id) in addedTokens {
+            tokensToIds[UTF8TokenKey(token)] = id
+            if id >= 0 && id < denseLimit && id > maxDenseId {
+                maxDenseId = id
+            }
+        }
+
+        var denseIdsToTokens = [String?](repeating: nil, count: maxDenseId + 1)
+        var sparseIdsToTokens: [Int: String] = [:]
+        for (key, id) in tokensToIds {
+            if id >= 0 && id < denseIdsToTokens.count {
+                denseIdsToTokens[id] = key.raw
+            } else {
+                sparseIdsToTokens[id] = key.raw
+            }
+        }
+        return (tokensToIds, denseIdsToTokens, sparseIdsToTokens)
+    }
+
     /// Initializes a BPE tokenizer from configuration data.
     ///
     /// - Parameters:
@@ -157,43 +274,57 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
     ///   - addedTokens: Additional tokens to include in the vocabulary
     /// - Throws: `TokenizerError` if required configuration is missing
     required init(tokenizerConfig: Config, tokenizerData: Config, addedTokens: [String: Int]) throws {
-        guard let merges = Self.mergesFromConfig(tokenizerData.model.merges) else { fatalError("BPETokenizer requires merges") }
         guard let vocab = tokenizerData.model.vocab.dictionary() else {
             throw TokenizerError.missingVocab
         }
-        var bpeRanks: [BytePair: Int] = [:]
-        bpeRanks.reserveCapacity(merges.count)
-        for (i, merge) in merges.enumerated() {
-            let bp = BytePair(tuple: merge)
-            bpeRanks[bp] = i
-        }
-        self.bpeRanks = bpeRanks
 
-        let addedTokens = addedTokens.reduce(into: [BinaryDistinctString: Config]()) { result, element in
-            result[BinaryDistinctString(element.key)] = .init(element.value)
-        }
-        tokensToIds = vocab.merging(addedTokens) { $1 }.reduce(into: [NSString: Int]()) { result, element in
-            result[element.key.nsString] = element.value.integer()
-        }
-
-        idsToTokens = tokensToIds.reduce(into: [Int: NSString]()) { result, element in
-            result[element.value] = element.key
+        if Self.fastLoadEnabled {
+            let mergesConfig: Config? = tokenizerData.model.merges
+            var builtRanks: [BytePair: Int]?
+            var builtVocab: ([UTF8TokenKey: Int], [String?], [Int: String]) = ([:], [], [:])
+            DispatchQueue.concurrentPerform(iterations: 2) { worker in
+                if worker == 0 {
+                    builtRanks = Self.buildBPERanksFast(from: mergesConfig)
+                } else {
+                    builtVocab = Self.buildVocabTables(vocab: vocab, addedTokens: addedTokens)
+                }
+            }
+            guard let bpeRanks = builtRanks else { fatalError("BPETokenizer requires merges") }
+            self.bpeRanks = bpeRanks
+            self.tokensToIds = builtVocab.0
+            self.denseIdsToTokens = builtVocab.1
+            self.sparseIdsToTokens = builtVocab.2
+        } else {
+            guard let merges = Self.mergesFromConfig(tokenizerData.model.merges) else {
+                fatalError("BPETokenizer requires merges")
+            }
+            var bpeRanks: [BytePair: Int] = [:]
+            bpeRanks.reserveCapacity(merges.count)
+            for (i, merge) in merges.enumerated() {
+                let bp = BytePair(tuple: merge)
+                bpeRanks[bp] = i
+            }
+            self.bpeRanks = bpeRanks
+            let builtVocab = Self.buildVocabTables(vocab: vocab, addedTokens: addedTokens)
+            self.tokensToIds = builtVocab.0
+            self.denseIdsToTokens = builtVocab.1
+            self.sparseIdsToTokens = builtVocab.2
         }
 
         // Populate tokens
         if let unknownToken = TokenizerModel.unknownToken(from: tokenizerConfig) {
             self.unknownToken = unknownToken
-            unknownTokenId = tokensToIds[unknownToken as NSString]
+            unknownTokenId = tokensToIds[UTF8TokenKey(unknownToken)]
         } else {
             unknownToken = nil
             unknownTokenId = nil
         }
 
         eosToken = addedTokenAsString(tokenizerConfig.eosToken)
-        eosTokenId = eosToken == nil ? nil : tokensToIds[eosToken! as NSString]
+        eosTokenId = eosToken == nil ? nil : tokensToIds[UTF8TokenKey(eosToken!)]
 
         bosToken = addedTokenAsString(tokenizerConfig.bosToken)
-        bosTokenId = bosToken == nil ? nil : tokensToIds[bosToken! as NSString]
+        bosTokenId = bosToken == nil ? nil : tokensToIds[UTF8TokenKey(bosToken!)]
 
         fuseUnknownTokens = tokenizerConfig.fuseUnk.boolean(or: false)
         ignoreMerges = tokenizerData.model.ignoreMerges.boolean(or: false)
@@ -204,7 +335,7 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
     /// - Parameter token: The token string to convert
     /// - Returns: The numeric ID, or the unknown token ID if not found
     func convertTokenToId(_ token: String) -> Int? {
-        tokensToIds[token as NSString] ?? unknownTokenId
+        tokensToIds[UTF8TokenKey(token)] ?? unknownTokenId
     }
 
     /// Converts a numeric token ID back to its string representation.
@@ -212,7 +343,10 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
     /// - Parameter id: The numeric token ID to convert
     /// - Returns: The token string, or nil if the ID is invalid
     func convertIdToToken(_ id: Int) -> String? {
-        idsToTokens[id] as String?
+        if id >= 0 && id < denseIdsToTokens.count {
+            return denseIdsToTokens[id]
+        }
+        return sparseIdsToTokens[id]
     }
 
     /// Cached `<0x%02X>` byte fallback strings, indexed by byte value.
@@ -334,7 +468,7 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
     /// - Parameter text: The input text to tokenize
     /// - Returns: An array of BPE token strings
     func tokenize(text: String) -> [String] {
-        if ignoreMerges, tokensToIds[text as NSString] != nil { return [text] }
+        if ignoreMerges, tokensToIds[UTF8TokenKey(text)] != nil { return [text] }
         var tokens: [String] = []
         let bpeTokens = bpe(token: text)
         for token in bpeTokens {

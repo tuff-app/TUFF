@@ -146,13 +146,14 @@ enum TokenizerFiles {
             return Config(elements.map { convert($0, parallel: parallel) })
         }
         let converted = [Config](unsafeUninitializedCapacity: elements.count) { buffer, count in
-            let output = buffer.baseAddress!
-            forEachChunk(of: elements.count) { range in
+            nonisolated(unsafe) let output = buffer.baseAddress!
+            nonisolated(unsafe) let items = elements
+            forEachChunk(of: items.count) { range in
                 for index in range {
-                    (output + index).initialize(to: convert(elements[index], parallel: false))
+                    (output + index).initialize(to: convert(items[index], parallel: false))
                 }
             }
-            count = elements.count
+            count = items.count
         }
         return Config(converted)
     }
@@ -167,6 +168,7 @@ enum TokenizerFiles {
             keys.append(key)
         }
 
+        @Sendable
         func entry(_ key: UnsafeMutablePointer<yyjson_val>, nested: Bool) -> (BinaryDistinctString, Config)? {
             guard yyjson_get_str(key) != nil, let value = yyjson_obj_iter_get_val(key) else { return nil }
             return (BinaryDistinctString(string(key)), convert(value, parallel: nested))
@@ -182,13 +184,14 @@ enum TokenizerFiles {
             return Config(result)
         }
         let entries = [(BinaryDistinctString, Config)?](unsafeUninitializedCapacity: keys.count) { buffer, count in
-            let output = buffer.baseAddress!
-            forEachChunk(of: keys.count) { range in
+            nonisolated(unsafe) let output = buffer.baseAddress!
+            nonisolated(unsafe) let items = keys
+            forEachChunk(of: items.count) { range in
                 for index in range {
-                    (output + index).initialize(to: entry(keys[index], nested: false))
+                    (output + index).initialize(to: entry(items[index], nested: false))
                 }
             }
-            count = keys.count
+            count = items.count
         }
         for case let (name, value)? in entries {
             result[name] = value
@@ -197,7 +200,7 @@ enum TokenizerFiles {
     }
 
     /// Runs `body` over `0..<count` split into contiguous chunks on all cores.
-    private static func forEachChunk(of count: Int, _ body: (Range<Int>) -> Void) {
+    private static func forEachChunk(of count: Int, _ body: @Sendable (Range<Int>) -> Void) {
         let chunks = min(count, ProcessInfo.processInfo.activeProcessorCount * 4)
         let chunkSize = (count + chunks - 1) / chunks
         DispatchQueue.concurrentPerform(iterations: chunks) { chunk in
