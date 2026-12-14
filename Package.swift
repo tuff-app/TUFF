@@ -32,6 +32,9 @@ let package = Package(
         // swift-transformers 1.3.3, patched to load tokenizers faster.
         // See Vendor/swift-transformers/README.md.
         .package(path: "Vendor/swift-transformers"),
+        // The version swift-transformers pins. TUFFEngine reads local
+        // tokenizer files with it directly.
+        .package(url: "https://github.com/ibireme/yyjson.git", exact: "0.12.0"),
         .package(url: "https://github.com/apple/swift-nio.git", exact: "2.101.3"),
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.9.2"),
         // SwiftMath 1.7.3, patched to find its fonts inside a packaged app.
@@ -83,6 +86,7 @@ let package = Package(
                 "TUFFModelMetadata",
                 .product(name: "Tokenizers", package: "swift-transformers"),
                 .product(name: "Hub", package: "swift-transformers"),
+                .product(name: "yyjson", package: "yyjson"),
             ],
             path: "Sources/TUFFEngine",
             exclude: engineFamily == "gpt-oss-mxfp4"

@@ -172,8 +172,14 @@ public struct GFTokenizer: @unchecked Sendable {
         try await make(from: LanguageModelConfigurationFromHub(modelName: modelID))
     }
 
-    static func loadUncached(from folder: URL) async throws -> GFTokenizer {
-        try await make(from: LanguageModelConfigurationFromHub(modelFolder: folder))
+    static func loadUncached(from folder: URL,
+                             environment: [String: String] = ProcessInfo.processInfo.environment) async throws -> GFTokenizer {
+        if TokenizerFiles.isEnabled(environment: environment),
+           let files = TokenizerFiles.load(folder: folder) {
+            defer { TokenizerFiles.releaseInBackground(files) }
+            return try make(declaredConfig: files.tokenizerConfig, tokenizerData: files.tokenizerData)
+        }
+        return try await make(from: LanguageModelConfigurationFromHub(modelFolder: folder))
     }
 
     /// Build from the raw tokenizer configs so the decoder pipeline and the
@@ -183,8 +189,11 @@ public struct GFTokenizer: @unchecked Sendable {
         guard let declaredConfig = try await hub.tokenizerConfig else {
             throw GFTokenizerError.missingTokenizerConfig
         }
+        return try make(declaredConfig: declaredConfig, tokenizerData: try await hub.tokenizerData)
+    }
+
+    private static func make(declaredConfig: Config, tokenizerData: Config) throws -> GFTokenizer {
         let tokenizerConfig = preservingNullToolArguments(in: registeredTokenizerClass(declaredConfig))
-        let tokenizerData = try await hub.tokenizerData
         let underlying = try AutoTokenizer.from(
             tokenizerConfig: tokenizerConfig, tokenizerData: tokenizerData)
         return try GFTokenizer(tokenizer: underlying, tokenizerData: tokenizerData,
