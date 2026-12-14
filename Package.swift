@@ -267,7 +267,7 @@ let package = Package(
         ),
         .testTarget(
             name: "TUFFInferenceTypesTests",
-            dependencies: ["TUFFInferenceTypes", "TUFFDecodeProtocol", "TUFFRuntimeManagement", "TUFFRuntimeDescriptions", "TUFFModelMetadata"],
+            dependencies: ["TUFFInferenceTypes", "TUFFDecodeProtocol", "TUFFRuntimeManagement", "TUFFRuntimeDescriptions"],
             path: "Tests/TUFFInferenceTypes"
         ),
         .testTarget(

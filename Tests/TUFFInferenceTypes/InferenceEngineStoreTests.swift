@@ -4,7 +4,6 @@ import Darwin
 import Testing
 import TUFFInferenceTypes
 import TUFFRuntimeManagement
-import TUFFModelMetadata
 
 @Suite struct InferenceEngineStoreTests {
     private struct Fixture {
@@ -17,7 +16,7 @@ import TUFFModelMetadata
         let version = InferenceEngineVersion(major: 9, minor: 0, patch: 0)
     }
 
-    private func fixture(memo: VerifiedFileMemo = VerifiedFileMemo(directory: nil)) throws -> Fixture {
+    private func fixture() throws -> Fixture {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("TUFF-EngineStoreTests-\(UUID().uuidString)")
         let source = root.appendingPathComponent("source")
@@ -43,8 +42,7 @@ import TUFFModelMetadata
             signature: try key.signature(for: SignedInferenceEngineManifest.signatureMessage(for: payload)))
         return Fixture(root: root, source: source,
             store: InferenceEngineStore(root: root.appendingPathComponent("engines"),
-                    trustedPublisherKeys: ["test-key": key.publicKey.rawRepresentation],
-                    verifiedFiles: memo), signed: signed,
+                    trustedPublisherKeys: ["test-key": key.publicKey.rawRepresentation]), signed: signed,
             publicKey: key.publicKey.rawRepresentation, signingKey: key)
     }
 
@@ -152,74 +150,6 @@ import TUFFModelMetadata
         try await fixture.store.release(first)
         let modified = Data("#!/bin/sh\nexit 1\n".utf8)
         try modified.write(to: first.executableURL)
-        await #expect(throws: InferenceEngineStoreError.digestMismatch("helper")) {
-            try await acquire(fixture, architecture: "ornith-1.5-9b")
-        }
-    }
-
-    private func memoFixture() throws -> (Fixture, URL) {
-        let memoDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("TUFF-EngineStoreMemo-\(UUID().uuidString)")
-        return (try fixture(memo: VerifiedFileMemo(directory: memoDirectory)), memoDirectory)
-    }
-
-    private func helperDigest(_ fixture: Fixture) throws -> String {
-        let manifest = try JSONDecoder().decode(InferenceEngineManifest.self, from: fixture.signed.payload)
-        return manifest.files[0].sha256
-    }
-
-    @Test func aRememberedHashSkipsTheReadButNotTheOtherChecks() async throws {
-        let (fixture, memoDirectory) = try memoFixture()
-        defer {
-            try? FileManager.default.removeItem(at: fixture.root)
-            try? FileManager.default.removeItem(at: memoDirectory)
-        }
-        try await fixture.store.install(extractedDirectory: fixture.source, signedManifest: fixture.signed)
-        let digest = try helperDigest(fixture)
-        let lease = try await acquire(fixture, architecture: "ornith-1.5-9b")
-        try await fixture.store.release(lease)
-        #expect(FileManager.default.fileExists(
-            atPath: memoDirectory.appendingPathComponent(digest + ".json").path))
-
-        // The read is what's skipped: a record that matches the file's
-        // identity is trusted even for bytes that no longer hash to it.
-        let modified = Data("#!/bin/sh\nexit 1\n".utf8)
-        try modified.write(to: lease.executableURL)
-        let fd = open(lease.executableURL.path, O_RDONLY)
-        defer { close(fd) }
-        let identity = try #require(VerifiedFileMemo.Identity(fileDescriptor: fd))
-        VerifiedFileMemo(directory: memoDirectory).record(identity, hashedTo: digest)
-        let remembered = try await acquire(fixture, architecture: "ornith-1.5-9b")
-        try await fixture.store.release(remembered)
-
-        // Everything else still runs on every acquire.
-        let version = lease.executableURL.deletingLastPathComponent()
-        let extra = version.appendingPathComponent("extra")
-        try Data("extra".utf8).write(to: extra)
-        await #expect(throws: InferenceEngineStoreError.unexpectedFile("extra")) {
-            try await acquire(fixture, architecture: "ornith-1.5-9b")
-        }
-        try FileManager.default.removeItem(at: extra)
-        // A mode change moves the change time, so the record no longer
-        // matches; the executable check fails first either way.
-        guard chmod(lease.executableURL.path, 0o644) == 0 else { throw POSIXError(.EIO) }
-        await #expect(throws: InferenceEngineStoreError.unsafeFile("helper")) {
-            try await acquire(fixture, architecture: "ornith-1.5-9b")
-        }
-    }
-
-    @Test func alteredInstalledCodeIsRejectedWithTheMemoOn() async throws {
-        let (fixture, memoDirectory) = try memoFixture()
-        defer {
-            try? FileManager.default.removeItem(at: fixture.root)
-            try? FileManager.default.removeItem(at: memoDirectory)
-        }
-        try await fixture.store.install(extractedDirectory: fixture.source, signedManifest: fixture.signed)
-        let first = try await acquire(fixture, architecture: "ornith-1.5-9b")
-        try await fixture.store.release(first)
-        // Writing the file moves its change time, so the remembered hash no
-        // longer applies and the bytes are read again.
-        try Data("#!/bin/sh\nexit 1\n".utf8).write(to: first.executableURL)
         await #expect(throws: InferenceEngineStoreError.digestMismatch("helper")) {
             try await acquire(fixture, architecture: "ornith-1.5-9b")
         }
