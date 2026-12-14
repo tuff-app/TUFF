@@ -59,6 +59,19 @@ class CheckMetalFunctionConstantsTests(unittest.TestCase):
             )
             self.assertEqual(checker.find_collisions(root), [])
 
+    def test_declaration_wrapped_across_lines_is_found(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.metal").write_text("constant bool FC_INT4_ALIGNED4 [[function_constant(29)]];\n")
+            (root / "b.metal").write_text(
+                "// header\n"
+                "constant bool FC_OTHER\n"
+                "    [[function_constant(29)]];\n"
+            )
+            problems = checker.find_collisions(root)
+            self.assertEqual(len(problems), 1)
+            self.assertIn("FC_OTHER (b.metal:2)", problems[0])
+
     def test_repository_shaders_have_no_collisions(self) -> None:
         self.assertEqual(checker.find_collisions(checker.DEFAULT_METAL_DIR), [])
 

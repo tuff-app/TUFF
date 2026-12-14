@@ -34,11 +34,12 @@ def find_declarations(directory: Path) -> dict[int, list[tuple[str, Path, int]]]
     by_index: dict[int, list[tuple[str, Path, int]]] = {}
     for path in sorted(directory.rglob("*.metal")):
         cleaned = strip_comments(path.read_text(encoding="utf-8"))
-        for lineno, line in enumerate(cleaned.splitlines(), 1):
-            for match in DECL.finditer(line):
-                name = match.group(1)
-                index = int(match.group(2))
-                by_index.setdefault(index, []).append((name, path, lineno))
+        # Scan the whole file: a declaration may wrap before its attribute.
+        for match in DECL.finditer(cleaned):
+            name = match.group(1)
+            index = int(match.group(2))
+            lineno = cleaned.count("\n", 0, match.start()) + 1
+            by_index.setdefault(index, []).append((name, path, lineno))
     return by_index
 
 
