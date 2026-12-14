@@ -233,6 +233,128 @@ static inline void mpp_prefill_affine_qmm_f16_impl(
     }
 }
 
+// The 8-row tile, for projections of at most 8 rows: routed experts that
+// drew a few tokens, and the rows left after the larger tiles. It computes
+// Y^T = W * X^T with plain simdgroup matrices instead of the MPP matmul. Each
+// lane dequantizes its own two weights of every 8 x 8 weight fragment
+// straight into registers, so the weights never pass through threadgroup
+// memory; only the 8 x 64 slice of X is staged there. Each of the 4 SIMD groups
+// owns 8 output columns, so a threadgroup covers 32.
+//
+// Each weight is dequantized exactly as above, half(fma(q, scale, bias)), and
+// every output adds its 8-wide products into one FP32 accumulator in
+// ascending K order. On a 16 GB M2 that matches the MPP tiles bit for bit and
+// runs 1.3-2.2x faster than the 8 x 64 MPP tile. A device that rounds a probe
+// at load differently keeps the MPP tile, and TUFF_PREFILL_MPP_FAST=off turns
+// it off.
+template <uint Bits, uint GroupSize>
+static inline void mpp_prefill_affine_qmm_f16_rows8_impl(
+    device const uint8_t* packedWeights,
+    device const bfloat* scales,
+    device const bfloat* biases,
+    device const half* activations,
+    device half* output,
+    uint M, uint N, uint K,
+    uint3 tgid, uint lid, uint threads,
+    threadgroup half* xTile) {
+    constexpr uint TileK = 64u;
+    // Padding keeps the transposed fragment loads off one bank.
+    constexpr uint XStride = TileK + 8u;
+    constexpr uint FragmentsPerGroup = GroupSize / 8u;
+    static_assert(TileK % GroupSize == 0u, "a group never spans two K steps");
+
+    // The 8 x 8 fragment layout: lane l holds (row, column) and
+    // (row, column + 1).
+    const uint lane = lid % 32u;
+    const uint quad = lane / 4u;
+    const uint fragmentRow = (quad & 4u) + (lane / 2u) % 4u;
+    const uint fragmentColumn = (quad & 2u) * 2u + (lane % 2u) * 2u;
+
+    // This lane's weight row: output column n.
+    const uint n = tgid.x * 32u + (lid / 32u) * 8u + fragmentRow;
+    const bool rowValid = n < N;
+    const uint rowBytes = K * Bits / 8u;
+    const uint groupsPerRow = K / GroupSize;
+    device const uint8_t* row = packedWeights + (rowValid ? n : 0u) * rowBytes;
+    const uint groupBase = (rowValid ? n : 0u) * groupsPerRow;
+    const uint rowBase = tgid.y * 8u;
+
+    simdgroup_float8x8 accumulator = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const uint kTiles = K / TileK;
+    for (uint tile = 0; tile < kTiles; ++tile) {
+        // Stage X[rowBase..+8, tile*64..+64]; rows past M are zero.
+        for (uint chunk = lid; chunk < 8u * (TileK / 8u); chunk += threads) {
+            const uint localM = chunk / (TileK / 8u);
+            const uint localK = (chunk % (TileK / 8u)) * 8u;
+            const uint globalM = rowBase + localM;
+            threadgroup half4* destination =
+                (threadgroup half4*)(xTile + localM * XStride + localK);
+            if (globalM < M) {
+                device const half4* source = (device const half4*)(
+                    activations + globalM * K + tile * TileK + localK);
+                destination[0] = source[0];
+                destination[1] = source[1];
+            } else {
+                destination[0] = half4(0.0h);
+                destination[1] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float scale = 0.0f, bias = 0.0f;
+        for (uint slice = 0; slice < TileK / 8u; ++slice) {
+            const uint k = tile * TileK + slice * 8u + fragmentColumn;
+            if (slice % FragmentsPerGroup == 0u) {
+                const uint group = groupBase + k / GroupSize;
+                scale = rowValid ? float(scales[group]) : 0.0f;
+                bias = rowValid ? float(biases[group]) : 0.0f;
+            }
+            float2 q;
+            if (Bits == 4u) {
+                const uint packed = uint(row[k >> 1]);
+                q = float2(float(packed & 0xfu), float(packed >> 4));
+            } else {
+                // Byte reads: .gturbo tensors are not 2-byte aligned.
+                q = float2(float(row[k]), float(row[k + 1u]));
+            }
+            const half2 weights = half2(fma(q, scale, bias));
+            simdgroup_half8x8 w;
+            w.thread_elements()[0] = weights.x;
+            w.thread_elements()[1] = weights.y;
+            simdgroup_half8x8 x;
+            simdgroup_load(x, xTile + slice * 8u, XStride, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(accumulator, w, x, accumulator);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (!rowValid) return;
+    // This lane holds Y^T[n, m] and Y^T[n, m + 1].
+    const uint m = rowBase + fragmentColumn;
+    const auto values = accumulator.thread_elements();
+    if (m < M) output[m * N + n] = half(values[0]);
+    if (m + 1u < M) output[(m + 1u) * N + n] = half(values[1]);
+}
+
+#define TUFF_MPP_AFFINE_QMM_ROWS8_KERNEL(NAME, BITS, GROUP)                    \
+kernel void NAME(                                                              \
+    device const uint8_t* packedWeights [[buffer(0)]],                         \
+    device const bfloat* scales         [[buffer(1)]],                         \
+    device const bfloat* biases         [[buffer(2)]],                         \
+    device half* activations            [[buffer(3)]],                         \
+    device half* output                 [[buffer(4)]],                         \
+    constant uint& M                    [[buffer(5)]],                         \
+    constant uint& N                    [[buffer(6)]],                         \
+    constant uint& K                    [[buffer(7)]],                         \
+    uint3 tgid                          [[threadgroup_position_in_grid]],      \
+    uint3 lid3                          [[thread_position_in_threadgroup]],    \
+    uint3 threads3                      [[threads_per_threadgroup]]) {         \
+    threadgroup half xTile[8 * (64 + 8)];                                      \
+    mpp_prefill_affine_qmm_f16_rows8_impl<BITS, GROUP>(                        \
+        packedWeights, scales, biases, activations, output, M, N, K,           \
+        tgid, lid3.x, threads3.x, xTile);                                      \
+}
+
 #define TUFF_MPP_AFFINE_QMM_KERNEL(NAME, BITS, GROUP, TM, TN, TK)              \
 kernel void NAME(                                                              \
     device const uint8_t* packedWeights [[buffer(0)]],                         \
@@ -258,7 +380,8 @@ kernel void NAME(                                                              \
     TUFF_MPP_AFFINE_QMM_KERNEL(NAME##_m16n32, BITS, GROUP, 16, 32, kMPPAffineTileK) \
     TUFF_MPP_AFFINE_QMM_KERNEL(NAME##_m16, BITS, GROUP, 16, 64, kMPPAffineTileK) \
     TUFF_MPP_AFFINE_QMM_KERNEL(NAME##_m8, BITS, GROUP, 8, 64, kMPPAffineTileK) \
-    TUFF_MPP_AFFINE_QMM_KERNEL(NAME##_m128, BITS, GROUP, 128, 16, 256)
+    TUFF_MPP_AFFINE_QMM_KERNEL(NAME##_m128, BITS, GROUP, 128, 16, 256)         \
+    TUFF_MPP_AFFINE_QMM_ROWS8_KERNEL(NAME##_m8t, BITS, GROUP)
 
 TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w4g32, 4u, 32u)
 TUFF_MPP_AFFINE_QMM_LAYOUT(mpp_prefill_affine_qmm_f16_w4g64, 4u, 64u)
@@ -293,6 +416,7 @@ TUFF_MPP_AFFINE_QMM_KERNEL_HALF(mpp_prefill_affine_qmm_f16_w2g128h_m128, 2u, 128
 #undef TUFF_MPP_AFFINE_QMM_KERNEL_HALF
 
 #undef TUFF_MPP_AFFINE_QMM_LAYOUT
+#undef TUFF_MPP_AFFINE_QMM_ROWS8_KERNEL
 #undef TUFF_MPP_AFFINE_QMM_KERNEL
 
 // GPT-OSS MXFP4 experts as a batched MPP matmul: Y[M, N] = X[M, K] * W[N, K]^T

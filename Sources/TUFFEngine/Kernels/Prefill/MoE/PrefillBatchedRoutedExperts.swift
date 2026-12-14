@@ -22,6 +22,11 @@ final class PrefillBatchedRoutedExperts {
     private let gatherPSO: MTLComputePipelineState
     private let scatterPSO: MTLComputePipelineState
     private let activationPSO: MTLComputePipelineState
+    /// Keeps the projections on the MPP reference tiles, for parity tests.
+    var referenceTiles = false
+    /// Dispatches of the 8-row projection tile, which serves experts with at
+    /// most 8 rows. Tests read it.
+    var rows8TileDispatches: Int { qmm.rows8TileDispatches }
 
     struct Scratch {
         let rows: MTLBuffer
@@ -185,7 +190,7 @@ final class PrefillBatchedRoutedExperts {
                        scales: segment.view.buffer, scalesOffset: sOff,
                        biases: segment.view.buffer, biasesOffset: bOff,
                        x: x, xOffset: xOffset, y: y, yOffset: yOffset,
-                       m: segment.rowCount, n: n, k: k)
+                       m: segment.rowCount, n: n, k: k, referenceTiles: referenceTiles)
         }
 
         for segment in segments {

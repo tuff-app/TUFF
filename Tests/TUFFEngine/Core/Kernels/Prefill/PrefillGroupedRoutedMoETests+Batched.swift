@@ -106,4 +106,83 @@ extension PrefillGroupedRoutedMoETests {
     #expect(maxError(batchedOutput, perPairOutput) <= 0.003,
             "batched vs per-pair \(maxError(batchedOutput, perPairOutput))")
   }
+  /// Experts that drew only a few tokens run every projection on the 8-row
+  /// tile. Its output must match the MPP reference tiles bit for bit and stay
+  /// within the CPU reference.
+  @Test func batchedRoutedExpertsWithFewRowsMatchTheReferenceTilesBitForBit() throws {
+    let d = 256
+    let f = 128
+    let rows = 40
+    let topK = 2
+    let numExperts = 16
+    var pairs: [PrefillTokenExpertPair] = []
+    for token in 0..<rows {
+      let first = (token * 7) % numExperts
+      let second = (first + 1 + token % 5) % numExperts
+      pairs.append(Self.pair(token: UInt32(token), expert: UInt32(first), rank: 0))
+      pairs.append(Self.pair(token: UInt32(token), expert: UInt32(second), rank: 1))
+    }
+    let routes = try PrefillMoEGrouping.groupTokenExpertPairs(
+      pairs, queryCount: rows, topK: topK, numExperts: numExperts, tileExpertCount: 16)
+    #expect(routes.tiles.count == 1)
+
+    let pool = Self.makeSyntheticExpertPool(numExperts: numExperts, d: d, f: f)
+    let hidden = (0..<(rows * d)).map { i in Float16(Float((i % 23) - 11) * 0.01) }
+    let expected = Self.cpuSyntheticRoutePartials(
+      routes: routes, hidden: hidden, hiddenStride: d, pool: pool, topK: topK, d: d, f: f)
+
+    let ctx = try MetalContext()
+    guard let batched = PrefillBatchedRoutedExperts(
+      context: ctx, groupSize: Quantization.groupSize, siluActivation: false)
+    else {
+      if #available(macOS 26.0, *) {
+        #expect(!ctx.device.supportsFamily(.apple8), "batched routed experts must build on Apple8+")
+      }
+      return
+    }
+    let tile = routes.tiles[0]
+    let groups = Array(routes.groups[Int(tile.groupStart)..<Int(tile.groupStart + tile.groupCount)])
+    #expect(groups.allSatisfy { $0.pairCount <= 8 }, "every expert fits the 8-row tile")
+    let expertIDs = groups.map { Int($0.expert) }
+    let binding = try PrefillStreamedTileBinding(
+      expertIDs: expertIDs,
+      views: Self.streamedViewsWithNonzeroOffsets(
+        device: ctx.device, pool: pool, expertIDs: expertIDs))
+    let hiddenBuffer = try #require(Fp16Buffer.make(ctx.device, halves: hidden))
+    let pairBuffer = try #require(ctx.device.makeBuffer(
+      bytes: routes.sortedPairs,
+      length: routes.sortedPairs.count * MemoryLayout<PrefillTokenExpertPair>.stride,
+      options: .storageModeShared))
+
+    func run(referenceTiles: Bool) throws -> [UInt16] {
+      batched.referenceTiles = referenceTiles
+      let output = try #require(Fp16Buffer.make(
+        ctx.device, halves: [Float16](repeating: -77, count: rows * topK * d)))
+      let scratch = try PrefillBatchedRoutedExperts.makeScratch(device: ctx.device, d: d, f: f)
+      let commandBuffer = try #require(ctx.queue.makeCommandBuffer())
+      try batched.encodeTile(
+        commandBuffer: commandBuffer, hidden: hiddenBuffer, hiddenStrideElements: d,
+        sortedPairs: pairBuffer, groups: groups, views: binding.views,
+        offsets: pool.offsets, routePartials: output, scratch: scratch,
+        d: d, f: f, topK: topK)
+      commandBuffer.commit()
+      commandBuffer.waitUntilCompleted()
+      try checkCommandBufferError(commandBuffer)
+      return Fp16Buffer.readHalf(output, count: rows * topK * d).map(\.bitPattern)
+    }
+
+    let before = batched.rows8TileDispatches
+    let reference = try run(referenceTiles: true)
+    #expect(batched.rows8TileDispatches == before)
+    let candidate = try run(referenceTiles: false)
+    if MPPPrefillAffineQMM.rows8TileEnabled {
+      // Gate, up and down for every expert.
+      #expect(batched.rows8TileDispatches - before == 3 * groups.count)
+    }
+    #expect(candidate == reference, "8-row tile differs from the reference tiles")
+    let values = candidate.map { Float16(bitPattern: $0) }
+    #expect(!values.contains(-77), "every route slot is written")
+    let maxError = zip(values, expected).reduce(Float(0)) { max($0, abs(Float($1.0) - Float($1.1))) }
+    #expect(maxError <= 0.003, "batched vs CPU \(maxError)")
+  }
 }
