@@ -19,6 +19,37 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     private let kv: KVCacheManager?
     private let cfg: ArchConfig
 
+    /// A dense model's decode command buffers keep one serial compute
+    /// encoder open instead of one per dispatch. Same kernels in the same
+    /// order, so the output is unchanged. On Gemma 4 12B QAT this took
+    /// 19.5% off the token time; on the mixture-of-experts models it
+    /// measured neutral, so they keep one encoder per dispatch.
+    /// `TUFF_DECODE_SHARED_ENCODER=off` restores one encoder per dispatch.
+    static let decodeSharedEncoder: Bool =
+        ProcessInfo.processInfo.environment["TUFF_DECODE_SHARED_ENCODER"]?.lowercased() != "off"
+
+    /// This runner's copy of the switch above, so a test can compare both
+    /// settings in one process.
+    var decodeSharedEncoderEnabled = RealForwardRunner.decodeSharedEncoder
+    /// See `RMSNorm.residualAddFusedEnabled`.
+    var residualAddFusedEnabled: Bool {
+        get { rms.residualAddFusedEnabled }
+        set { rms.residualAddFusedEnabled = newValue }
+    }
+    /// Fused residual-add norm dispatches encoded so far, for tests.
+    var residualAddFusedDispatches: Int { rms.residualAddFusedDispatches }
+    /// The INT8 decode GEMVs' ushort path, for the shared or dense MLP and
+    /// the shared-expert gate. See `DequantInt8GEMV.u16Enabled`.
+    var int8U16Enabled: Bool {
+        get { shared.int8U16Enabled || (int8ScalarGate?.u16Enabled ?? false) }
+        set {
+            shared.int8U16Enabled = newValue
+            int8ScalarGate?.u16Enabled = newValue
+        }
+    }
+    /// INT8 decode dispatches encoded on the ushort path so far.
+    var int8U16Dispatches: Int { shared.int8U16Dispatches + (int8ScalarGate?.u16Dispatches ?? 0) }
+
     // Kernels
     private let embedInt4: EmbedLookupInt4
     private let flintEmbedding: FlintEmbedding?
@@ -4779,7 +4810,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         // command-buffer commit and synchronous wait were pure token overhead.
         let emb = model.embedding
         var firstLayerCommandBuffer: MTLCommandBuffer? = ctx.queue.makeCommandBuffer()!
-        if prism != nil { SharedComputeEncoding.share(firstLayerCommandBuffer!) }
+        let shareDecodeEncoders = decodeSharedEncoderEnabled && cfg.feedForwardKind == .dense
+        if prism != nil || shareDecodeEncoders {
+            SharedComputeEncoding.share(firstLayerCommandBuffer!)
+        }
         if let prism, let prismToken {
             prismToken.contents().storeBytes(of: token, as: Int32.self)
             try prism.encodeEmbedding(commandBuffer: firstLayerCommandBuffer!, model: model,
@@ -4852,6 +4886,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         // that read the residual at layer boundaries get the eager add.
         let flintDefersResidualAdd = flintResidual != nil && debugLayerSink == nil
         var flintPendingDelta: MTLBuffer?
+        // A dense Gemma layer can finish with the next layer's input norm
+        // already encoded into `normed`.
+        var inputNormEncodedForLayer: Int?
 
         for L in 0..<cfg.numLayers {
             if model.stagesDenseLayers {
@@ -4889,6 +4926,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 firstLayerCommandBuffer = nil
             } else {
                 cb = ctx.queue.makeCommandBuffer()!
+                if shareDecodeEncoders { SharedComputeEncoding.share(cb) }
             }
             if usesHyperConnections {
                 // The n-gram embedding joins the residual before the layer's
@@ -4912,7 +4950,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         flintResidual.norm(cb, weight: inNorm.buffer, weightOffset: Int(inNorm.offset),
                                            output: normed, count: cfg.hiddenSize, eps: eps)
                     }
-                } else {
+                } else if inputNormEncodedForLayer != L {
                 rms.encodeBF16W(commandBuffer: cb,
                                 x: hidden,
                                 weight: inNorm.buffer, weightOffset: Int(inNorm.offset),
@@ -5216,9 +5254,20 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                        delta: h1Buf, count: cfg.hiddenSize)
                     }
                 } else {
-                    try encodeDenseGemmaLayerDecode(
+                    // The next layer's input norm joins this layer's last
+                    // dispatch, unless something reads or stages between
+                    // the layers.
+                    let fuseNextInputNorm = L + 1 < cfg.numLayers
+                        && !model.stagesDenseLayers && debugLayerSink == nil
+                        && prism == nil && flintResidual == nil && !usesHyperConnections
+                    let nextInputNorm = fuseNextInputNorm
+                        ? try model.inputNorm(layer: L + 1) : nil
+                    if try encodeDenseGemmaLayerDecode(
                         cb, layer: L, postAttention: postAttn!,
-                        projections: sharedProj!, d: D, eps: eps)
+                        projections: sharedProj!, d: D, eps: eps,
+                        nextInputNorm: nextInputNorm) {
+                        inputNormEncodedForLayer = L + 1
+                    }
                 }
                 // A dense layer produces nothing the CPU reads, so the whole
                 // token stays on one command buffer: the layer's work is
@@ -5948,12 +5997,20 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         postAttention: TensorView,
         projections: LayerSharedExpertProjections,
         d: UInt32,
-        eps: Float
-    ) throws {
+        eps: Float,
+        nextInputNorm: TensorView? = nil
+    ) throws -> Bool {
         guard let elementwise else {
             preconditionFailure("dense Gemma layer requires elementwise kernels")
         }
         let preFFN = try model.preFFN(layer: layer)
+        // Post-attention norm, residual add and pre-FFN norm in one dispatch
+        // when the fused kernel is available, else the three kernels.
+        if !rms.encodeResidualAddFused(commandBuffer: cb, x: oOut,
+                                       firstNorm: (postAttention.buffer, Int(postAttention.offset)),
+                                       hidden: hidden,
+                                       secondNorm: (preFFN.buffer, Int(preFFN.offset)),
+                                       out: denseX, d: d, eps: eps) {
         rms.encodeBF16W(commandBuffer: cb,
                         x: oOut,
                         weight: postAttention.buffer,
@@ -5967,6 +6024,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         weight: preFFN.buffer,
                         weightOffset: Int(preFFN.offset),
                         out: denseX, d: d, eps: eps)
+        }
         try shared.encode(commandBuffer: cb,
                           x: denseX,
                           gate: projections.gate,
@@ -5977,6 +6035,29 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                           scratchUp: denseScratchUp,
                           scratchAct: denseScratchAct)
         let postFFN = projections.postF1!
+        let layerScalar = try model.layerScalar(layer: layer)
+        let scalarBits = layerScalar.buffer.contents()
+            .advanced(by: Int(layerScalar.offset))
+            .assumingMemoryBound(to: UInt16.self)[0]
+        let layerScale = Quantization.bf16ToFloat(scalarBits)
+        let next = nextInputNorm.map { ($0.buffer, Int($0.offset)) }
+        if !cfg.hasPerLayerInputs,
+           rms.encodeResidualAddFused(commandBuffer: cb, x: h1Buf,
+                                      firstNorm: (postFFN.buffer, Int(postFFN.offset)),
+                                      hidden: hidden, scale: .afterAdd(layerScale),
+                                      secondNorm: next, out: next == nil ? nil : normed,
+                                      d: d, eps: eps) {
+            // The post-FFN norm, residual add, layer scale and, when given,
+            // the next layer's input norm.
+            return next != nil
+        }
+        // With per-layer inputs the residual feeds the PLE gate before the
+        // layer scale, so only the norm and the add fuse here.
+        if !cfg.hasPerLayerInputs
+            || !rms.encodeResidualAddFused(commandBuffer: cb, x: h1Buf,
+                                           firstNorm: (postFFN.buffer, Int(postFFN.offset)),
+                                           hidden: hidden, secondNorm: nil, out: nil,
+                                           d: d, eps: eps) {
         rms.encodeBF16W(commandBuffer: cb,
                         x: h1Buf,
                         weight: postFFN.buffer,
@@ -5985,16 +6066,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         elementwise.encodeResidualAdd(commandBuffer: cb,
                                       hidden: hidden, delta: h1Buf,
                                       count: cfg.hiddenSize)
+        }
 
-        let layerScalar = try model.layerScalar(layer: layer)
-        let scalarBits = layerScalar.buffer.contents()
-            .advanced(by: Int(layerScalar.offset))
-            .assumingMemoryBound(to: UInt16.self)[0]
-        let layerScale = Quantization.bf16ToFloat(scalarBits)
         guard cfg.hasPerLayerInputs else {
             elementwise.encodeScale(commandBuffer: cb, values: hidden,
                                     count: cfg.hiddenSize, scale: layerScale)
-            return
+            return false
         }
         guard let perLayerEmbeddingKernel,
               let pleIdentity, let pleContext, let pleLayer, let pleGate else {
@@ -6035,6 +6112,13 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     x: pleGate, y: h2Buf,
                     m: d, n: UInt32(plan.perLayerHiddenSize))
         let postPLE = try model.postPerLayerInputNorm(layer: layer)
+        if rms.encodeResidualAddFused(commandBuffer: cb, x: h2Buf,
+                                      firstNorm: (postPLE.buffer, Int(postPLE.offset)),
+                                      hidden: hidden, scale: .withAdd(layerScale),
+                                      secondNorm: next, out: next == nil ? nil : normed,
+                                      d: d, eps: eps) {
+            return next != nil
+        }
         rms.encodeBF16W(commandBuffer: cb,
                         x: h2Buf,
                         weight: postPLE.buffer,
@@ -6046,6 +6130,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             delta: h2Buf,
             count: cfg.hiddenSize,
             scale: layerScale)
+        return false
     }
 
     /// Gated-DeltaNet linear attention (layer mask 2), one decode step.

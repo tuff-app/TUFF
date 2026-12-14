@@ -340,3 +340,122 @@ void rmsnorm_no_scale(
         out[i] = half(xv * inv);
     }
 }
+
+// ============================================================================
+// rmsnorm_residual_add_bf16w: a branch norm, the residual add and the next
+// norm in one dispatch. Dense Gemma 4 decode runs these three back to back
+// on one row, so separately they cost three single-threadgroup dispatches and
+// two round trips of `hidden` through memory.
+//
+//   d[i]      = half(x[i] * inv(x) * w1[i])               if FIRST_NORM
+//             = x[i]                                      otherwise
+//   hidden[i] = half(hidden[i] + d[i])                    SCALE_MODE 0
+//             = half(half(hidden[i] + d[i]) * scale)      SCALE_MODE 1
+//             = half((hidden[i] + d[i]) * scale)          SCALE_MODE 2
+//   out[i]    = half(hidden[i] * inv(hidden) * w2[i])     if SECOND_NORM
+//
+// Every value is rounded to FP16 exactly where the separate kernels store it
+// (`rmsnorm_bf16w`, `residual_add_fp16`, `scale_fp16`,
+// `residual_add_scale_fp16`), and each thread walks the same elements in the
+// same order as `rms_block_inv`, so with the same 256-thread group the result
+// is bit-identical to the unfused chain.
+//
+// The separate kernels round by storing to memory. Here the value stays in a
+// register, and fast math folds `float(half(v))` back to `v`, even through an
+// `as_type` round trip (measured: 5 of 64 elements came out one FP16 step
+// off). So each round XORs the FP16 bits with `zero`, a buffer argument the
+// host always sets to 0, which the compiler cannot see through.
+// ============================================================================
+
+constant bool FC_RMS_ADD_FIRST_NORM  [[function_constant(36)]];
+constant bool FC_RMS_ADD_SECOND_NORM [[function_constant(37)]];
+constant uint FC_RMS_ADD_SCALE_MODE  [[function_constant(38)]];
+
+static inline float rms_add_round_half(float v, ushort zero) {
+    const ushort bits = as_type<ushort>(half(v)) ^ zero;
+    return float(as_type<half>(bits));
+}
+
+// The second half of `rms_block_inv`: merge per-thread partial sums.
+static inline float rms_block_merge(float acc, uint D, float eps,
+                                    uint simd_lane_id, uint simd_group_id,
+                                    uint simdgroups,
+                                    threadgroup float* partial) {
+    acc = simd_sum(acc);
+    if (simd_lane_id == 0) {
+        partial[simd_group_id] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group_id == 0) {
+        float v = (simd_lane_id < simdgroups) ? partial[simd_lane_id] : 0.0f;
+        v = simd_sum(v);
+        if (simd_lane_id == 0) {
+            float mean_sq = v / float(D);
+            partial[0] = rsqrt(mean_sq + eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return partial[0];
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void rmsnorm_residual_add_bf16w(
+    device const half*   x          [[buffer(0)]],   // [D] branch output
+    device const bfloat* w1         [[buffer(1)]],   // [D] branch norm weight
+    device       half*   hidden     [[buffer(2)]],   // [D] residual, updated
+    device const bfloat* w2         [[buffer(3)]],   // [D] next norm weight
+    device       half*   out        [[buffer(4)]],   // [D] next norm output
+    constant     uint&   D          [[buffer(5)]],
+    constant     float&  eps        [[buffer(6)]],
+    constant     float&  scale      [[buffer(7)]],
+    constant     uint&   zero_arg   [[buffer(8)]],   // always 0, see above
+    uint  lid              [[thread_position_in_threadgroup]],
+    uint  lsize            [[threads_per_threadgroup]],
+    uint  simd_lane_id     [[thread_index_in_simdgroup]],
+    uint  simd_group_id    [[simdgroup_index_in_threadgroup]],
+    uint  simdgroups       [[simdgroups_per_threadgroup]]
+) {
+    // Separate slots per reduction: a fast thread must not overwrite the
+    // first broadcast before a slow one has read it.
+    threadgroup float partialFirst[kRmsMaxSimdGroups];
+    threadgroup float partialSecond[kRmsMaxSimdGroups];
+    const uint DD = rms_fc_d(D);
+    const ushort zero = ushort(zero_arg);
+    float inv1 = 1.0f;
+    if (FC_RMS_ADD_FIRST_NORM) {
+        inv1 = rms_block_inv(x, DD, eps, lid, lsize,
+                             simd_lane_id, simd_group_id, simdgroups,
+                             partialFirst);
+    }
+    float acc = 0.0f;
+    for (uint i = lid; i < DD; i += lsize) {
+        float d;
+        if (FC_RMS_ADD_FIRST_NORM) {
+            float xv = float(x[i]);
+            float wv = float(w1[i]);
+            d = rms_add_round_half(xv * inv1 * wv, zero);
+        } else {
+            d = float(x[i]);
+        }
+        float h;
+        if (FC_RMS_ADD_SCALE_MODE == 2u) {
+            h = rms_add_round_half((float(hidden[i]) + d) * scale, zero);
+        } else {
+            h = rms_add_round_half(float(hidden[i]) + d, zero);
+            if (FC_RMS_ADD_SCALE_MODE == 1u) {
+                h = rms_add_round_half(h * scale, zero);
+            }
+        }
+        hidden[i] = half(h);
+        acc = fma(h, h, acc);
+    }
+    if (!FC_RMS_ADD_SECOND_NORM) return;
+    const float inv2 = rms_block_merge(acc, DD, eps, simd_lane_id,
+                                       simd_group_id, simdgroups,
+                                       partialSecond);
+    for (uint i = lid; i < DD; i += lsize) {
+        float xv = float(hidden[i]);
+        float wv = float(w2[i]);
+        out[i] = half(xv * inv2 * wv);
+    }
+}

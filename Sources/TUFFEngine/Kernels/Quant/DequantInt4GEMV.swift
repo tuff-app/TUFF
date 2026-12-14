@@ -25,6 +25,12 @@ final class DequantInt4GEMV {
 
     static let fastDecodeEnabled =
         ProcessInfo.processInfo.environment["TUFF_INT4_GEMV_FAST"] != "off"
+    /// Fewest output rows that take the two-rows-per-SIMD kernel. It is
+    /// bit-identical to the one-row kernel; on an M2 it is 7 to 10% faster
+    /// from 1,536 rows (Gemma 4 E2B's o_proj and down_proj) and no faster at
+    /// 1,024 or below. `TUFF_INT4_R2_MIN_ROWS=2048` restores the old cutoff.
+    static let r2MinimumRows: UInt32 =
+        UInt32(ProcessInfo.processInfo.environment["TUFF_INT4_R2_MIN_ROWS"] ?? "") ?? 1_536
     static let alignedU32Enabled =
         ProcessInfo.processInfo.environment["TUFF_INT4_ALIGNED_U32"] != "off"
     static let aligned4Constant = MetalFunctionConstant(index: 29, value: .bool(true))
@@ -215,7 +221,7 @@ final class DequantInt4GEMV {
                 : (splitKSpecialized[shape] ?? splitKPipeline)
             encoder.setComputePipelineState(pso)
         } else if outputGate == nil && queryCount == 1 && aligned4 && Self.fastDecodeEnabled
-                    && m >= 2_048 && n >= 1024,
+                    && m >= Self.r2MinimumRows && n >= 1024,
                   let r2 = r2Sg8Pipeline(shape) {
             encoder.setComputePipelineState(r2)
             rowsPerTG = 16

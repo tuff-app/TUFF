@@ -56,6 +56,19 @@ final class SharedExpertInt8 {
     private let int8: DequantInt8GEMV
     private let fusedGateUpActPSO: MTLComputePipelineState
     private let specializedFusedGateUpActPSO: MTLComputePipelineState?
+    /// The gate/up kernel on the ushort path (see `DequantInt8GEMV`).
+    private let u16FusedGateUpActPSO: MTLComputePipelineState?
+    private let u16SpecializedFusedGateUpActPSO: MTLComputePipelineState?
+    /// Starts from `TUFF_INT8_GEMV_U16`; tests flip it per instance. Also
+    /// switches the down projection's GEMV.
+    var u16Enabled: Bool {
+        get { gateUpU16Enabled }
+        set { gateUpU16Enabled = newValue; int8.u16Enabled = newValue }
+    }
+    private var gateUpU16Enabled = DequantInt8GEMV.u16Default
+    /// Gate/up and down dispatches encoded on the ushort path.
+    var u16Dispatches: Int { gateUpU16Dispatches + int8.u16Dispatches }
+    private var gateUpU16Dispatches = 0
 
     init(context: MetalContext, siluActivation: Bool = false, wide: Bool = false) throws {
         self.int8 = try DequantInt8GEMV(context: context, wide: wide)
@@ -65,14 +78,25 @@ final class SharedExpertInt8 {
         self.fusedGateUpActPSO = try context.pipeline(
             "shared_int8_gate_up_act_simd",
             constants: activationConstants)
+        let specializedConstants = [
+            MetalFunctionConstant(index: 70, value: .uint32(2112)),
+            MetalFunctionConstant(index: 71, value: .uint32(2816)),
+            MetalFunctionConstant(index: 72, value: .bool(true)),
+            MetalFunctionConstant(index: 73, value: .uint32(8)),
+        ]
         self.specializedFusedGateUpActPSO = try? context.pipeline(
             "shared_int8_gate_up_act_simd",
-            constants: [
-                MetalFunctionConstant(index: 70, value: .uint32(2112)),
-                MetalFunctionConstant(index: 71, value: .uint32(2816)),
-                MetalFunctionConstant(index: 72, value: .bool(true)),
-                MetalFunctionConstant(index: 73, value: .uint32(8)),
-            ] + activationConstants)
+            constants: specializedConstants + activationConstants)
+        if wide {
+            self.u16FusedGateUpActPSO = nil
+            self.u16SpecializedFusedGateUpActPSO = nil
+        } else {
+            let u16 = activationConstants + [DequantInt8GEMV.u16Constant]
+            self.u16FusedGateUpActPSO = try context.pipeline("shared_int8_gate_up_act_simd",
+                                                             constants: u16)
+            self.u16SpecializedFusedGateUpActPSO = try? context.pipeline(
+                "shared_int8_gate_up_act_simd", constants: specializedConstants + u16)
+        }
     }
 
     func encode(commandBuffer cb: MTLCommandBuffer,
@@ -188,9 +212,17 @@ final class SharedExpertInt8 {
         guard let enc = cb.makeComputeCommandEncoder() else {
             throw SharedExpertInt8Error.dimensionMismatch("encoder alloc failed")
         }
-        enc.setComputePipelineState(
-            (gate.rows == 2112 && gate.cols == 2816 ? specializedFusedGateUpActPSO : nil)
-            ?? fusedGateUpActPSO)
+        let specializedShape = gate.rows == 2112 && gate.cols == 2816
+        if gateUpU16Enabled, let u16FusedGateUpActPSO,
+           DequantInt8GEMV.u16Aligned(weightsOffset: gate.weightsOffset, xOffset: xOffset),
+           DequantInt8GEMV.u16Aligned(weightsOffset: up.weightsOffset, xOffset: xOffset) {
+            enc.setComputePipelineState(
+                (specializedShape ? u16SpecializedFusedGateUpActPSO : nil) ?? u16FusedGateUpActPSO)
+            gateUpU16Dispatches += 1
+        } else {
+            enc.setComputePipelineState(
+                (specializedShape ? specializedFusedGateUpActPSO : nil) ?? fusedGateUpActPSO)
+        }
         enc.setBuffer(gate.weights, offset: gate.weightsOffset, index: 0)
         enc.setBuffer(gate.scales,  offset: gate.scalesOffset,  index: 1)
         enc.setBuffer(gate.biases,  offset: gate.biasesOffset,  index: 2)

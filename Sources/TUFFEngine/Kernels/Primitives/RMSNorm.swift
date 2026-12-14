@@ -57,6 +57,7 @@ final class RMSNorm {
             "rmsnorm_bf16w_grouped_centered")
         self.psoBF16PerHeadCentered = try context.pipeline(
             "rmsnorm_bf16w_perhead_centered")
+        self.residualAddContext = context
     }
 
     /// `y = x * inv * (1 + weight)` over `groups` independently normalized
@@ -260,6 +261,113 @@ final class RMSNorm {
         enc.dispatchThreadgroups(MTLSize(width: numHeads, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: w, height: 1, depth: 1))
         enc.endEncoding()
+    }
+
+    /// How the fused residual add scales the updated residual.
+    enum ResidualScale: Equatable {
+        /// `hidden = half(hidden + d)`, as `residual_add_fp16`.
+        case none
+        /// `hidden = half(half(hidden + d) * s)`: `residual_add_fp16` then
+        /// `scale_fp16`.
+        case afterAdd(Float)
+        /// `hidden = half((hidden + d) * s)`, as `residual_add_scale_fp16`.
+        case withAdd(Float)
+    }
+
+    /// The fused residual-add norm (`encodeResidualAddFused`) took 4.4% off
+    /// a Gemma 4 12B QAT token on an M2 and about 1% off E2B and E4B. `TUFF_RMSNORM_ADD_FUSED=off` keeps the separate norm,
+    /// add and scale dispatches.
+    static let residualAddFusedDefault: Bool =
+        ProcessInfo.processInfo.environment["TUFF_RMSNORM_ADD_FUSED"]?.lowercased() != "off"
+    /// Starts from `TUFF_RMSNORM_ADD_FUSED`; tests flip it per instance.
+    var residualAddFusedEnabled = RMSNorm.residualAddFusedDefault
+    /// Fused dispatches encoded so far, so tests can see the path ran.
+    private(set) var residualAddFusedDispatches = 0
+
+    private struct ResidualAddKey: Hashable {
+        var firstNorm: Bool
+        var secondNorm: Bool
+        var scaleMode: UInt32
+    }
+    private var residualAddPipelines: [ResidualAddKey: MTLComputePipelineState] = [:]
+    private let residualAddLock = NSLock()
+    private var residualAddContext: MetalContext?
+
+    private func residualAddPipeline(_ key: ResidualAddKey) -> MTLComputePipelineState? {
+        residualAddLock.lock()
+        defer { residualAddLock.unlock() }
+        if let pipeline = residualAddPipelines[key] { return pipeline }
+        guard let context = residualAddContext,
+              let pipeline = try? context.pipeline(
+                "rmsnorm_residual_add_bf16w",
+                constants: [
+                    MetalFunctionConstant(index: 36, value: .bool(key.firstNorm)),
+                    MetalFunctionConstant(index: 37, value: .bool(key.secondNorm)),
+                    MetalFunctionConstant(index: 38, value: .uint32(key.scaleMode)),
+                ]),
+              // Bit-identity with the separate kernels needs their exact
+              // 256-thread group: the reductions walk elements by stride.
+              pipeline.maxTotalThreadsPerThreadgroup >= 256,
+              psoBF16.maxTotalThreadsPerThreadgroup >= 256 else { return nil }
+        residualAddPipelines[key] = pipeline
+        return pipeline
+    }
+
+    /// One dispatch for a branch norm, the residual add and, optionally,
+    /// the next norm:
+    ///
+    ///     d      = firstNorm == nil ? x : half(rmsnorm(x) * firstNorm)
+    ///     hidden = half(hidden + d)              (scaled as `scale` says)
+    ///     out    = half(rmsnorm(hidden) * secondNorm)    if secondNorm
+    ///
+    /// Bit-identical to `encodeBF16W`, `Elementwise.encodeResidualAdd` (or
+    /// its scaled forms) and `encodeBF16W` in sequence, except that `d` is
+    /// never stored. Returns false, encoding nothing, when the fused kernel
+    /// is switched off or unavailable; the caller then encodes the chain.
+    @discardableResult
+    func encodeResidualAddFused(commandBuffer: MTLCommandBuffer,
+                                x: MTLBuffer,
+                                firstNorm: (buffer: MTLBuffer, offset: Int)?,
+                                hidden: MTLBuffer,
+                                scale: ResidualScale = .none,
+                                secondNorm: (buffer: MTLBuffer, offset: Int)?,
+                                out: MTLBuffer?,
+                                d: UInt32,
+                                eps: Float) -> Bool {
+        guard residualAddFusedEnabled else { return false }
+        precondition((secondNorm == nil) == (out == nil))
+        let scaleMode: UInt32
+        var scaleValue: Float
+        switch scale {
+        case .none: scaleMode = 0; scaleValue = 1
+        case .afterAdd(let s): scaleMode = 1; scaleValue = s
+        case .withAdd(let s): scaleMode = 2; scaleValue = s
+        }
+        let key = ResidualAddKey(firstNorm: firstNorm != nil,
+                                 secondNorm: secondNorm != nil,
+                                 scaleMode: scaleMode)
+        guard let pso = residualAddPipeline(key),
+              let enc = commandBuffer.makeComputeCommandEncoder() else { return false }
+        enc.setComputePipelineState(pso)
+        // Unused slots still need a binding; `x` stands in.
+        enc.setBuffer(x, offset: 0, index: 0)
+        enc.setBuffer(firstNorm?.buffer ?? x, offset: firstNorm?.offset ?? 0, index: 1)
+        enc.setBuffer(hidden, offset: 0, index: 2)
+        enc.setBuffer(secondNorm?.buffer ?? x, offset: secondNorm?.offset ?? 0, index: 3)
+        enc.setBuffer(out ?? x, offset: 0, index: 4)
+        var dVar = d
+        var epsVar = eps
+        enc.setBytes(&dVar, length: MemoryLayout<UInt32>.size, index: 5)
+        enc.setBytes(&epsVar, length: MemoryLayout<Float>.size, index: 6)
+        enc.setBytes(&scaleValue, length: MemoryLayout<Float>.size, index: 7)
+        // Keeps the FP16 rounds from being folded away; see the kernel.
+        var zero: UInt32 = 0
+        enc.setBytes(&zero, length: MemoryLayout<UInt32>.size, index: 8)
+        let threads = MTLSize(width: 256, height: 1, depth: 1)
+        enc.dispatchThreads(threads, threadsPerThreadgroup: threads)
+        enc.endEncoding()
+        residualAddFusedDispatches += 1
+        return true
     }
 
     private func encodeWeighted(commandBuffer: MTLCommandBuffer,

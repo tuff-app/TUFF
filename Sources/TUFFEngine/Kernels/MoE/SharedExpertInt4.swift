@@ -228,6 +228,18 @@ public final class SharedExpertRuntime {
     private let implementation: Implementation
     public let weightBits: Int
 
+    /// The INT8 implementation's ushort path (`SharedExpertInt8.u16Enabled`);
+    /// always false for INT4.
+    var int8U16Enabled: Bool {
+        get { if case .int8(let runtime) = implementation { return runtime.u16Enabled }; return false }
+        set { if case .int8(let runtime) = implementation { runtime.u16Enabled = newValue } }
+    }
+    /// INT8 dispatches encoded on the ushort path.
+    var int8U16Dispatches: Int {
+        if case .int8(let runtime) = implementation { return runtime.u16Dispatches }
+        return 0
+    }
+
     /// `groupSize` applies to the INT4 implementation only: an 8-bit shared
     /// expert is grouped at 64 in every architecture.
     public init(context: MetalContext, weightBits: Int,

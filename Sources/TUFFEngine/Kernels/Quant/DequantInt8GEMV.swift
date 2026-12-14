@@ -22,6 +22,28 @@ final class DequantInt8GEMV {
     private let pso: MTLComputePipelineState
     private let scalarGateRowsPSO: MTLComputePipelineState
     private let specializedPSOs: [Shape: MTLComputePipelineState]
+    /// The same kernels reading each lane's byte pair as one ushort and its
+    /// inputs as half2, four groups ahead (`FC_INT8_U16`). Same arithmetic in
+    /// the same order, so bit-identical; empty for the wide (Flint) kernel.
+    private let u16PSO: MTLComputePipelineState?
+    private let u16SpecializedPSOs: [Shape: MTLComputePipelineState]
+
+    /// The ushort path took 7.6% off a Gemma 4 12B QAT token on an M2, whose
+    /// MLP is INT8.
+    /// `TUFF_INT8_GEMV_U16=off` keeps the one-byte loads.
+    static let u16Default: Bool =
+        ProcessInfo.processInfo.environment["TUFF_INT8_GEMV_U16"]?.lowercased() != "off"
+    /// Starts from `TUFF_INT8_GEMV_U16`; tests flip it per instance.
+    var u16Enabled = DequantInt8GEMV.u16Default
+    /// GEMVs encoded on the ushort path, so tests can see it ran.
+    private(set) var u16Dispatches = 0
+    static let u16Constant = MetalFunctionConstant(index: 79, value: .bool(true))
+
+    /// The ushort path needs two-byte aligned weight rows and four-byte
+    /// aligned input. Rows are a multiple of 64 bytes apart.
+    static func u16Aligned(weightsOffset: Int, xOffset: Int) -> Bool {
+        weightsOffset % 2 == 0 && xOffset % 4 == 0
+    }
     private static let realDecodeShapes: [Shape] = [
         Shape(m: 128, n: 2816),     // router.proj
         Shape(m: 2112, n: 2816),    // shared expert gate/up
@@ -42,16 +64,22 @@ final class DequantInt8GEMV {
         let shapes = Self.realDecodeShapes
             + additionalShapes.map { Shape(m: UInt32($0.m), n: UInt32($0.n)) }
         var variants: [Shape: MTLComputePipelineState] = [:]
+        var u16Variants: [Shape: MTLComputePipelineState] = [:]
         for shape in shapes {
-            variants[shape] = try context.pipeline(
-                kernelName,
-                constants: [
-                    MetalFunctionConstant(index: 70, value: .uint32(shape.m)),
-                    MetalFunctionConstant(index: 71, value: .uint32(shape.n)),
-                    MetalFunctionConstant(index: 72, value: .bool(true)),
-                ] + wideConstants)
+            let shapeConstants = [
+                MetalFunctionConstant(index: 70, value: .uint32(shape.m)),
+                MetalFunctionConstant(index: 71, value: .uint32(shape.n)),
+                MetalFunctionConstant(index: 72, value: .bool(true)),
+            ]
+            variants[shape] = try context.pipeline(kernelName, constants: shapeConstants + wideConstants)
+            if !wide {
+                u16Variants[shape] = try context.pipeline(kernelName,
+                                                          constants: shapeConstants + [Self.u16Constant])
+            }
         }
         self.specializedPSOs = variants
+        self.u16SpecializedPSOs = u16Variants
+        self.u16PSO = wide ? nil : try context.pipeline(kernelName, constants: [Self.u16Constant])
     }
 
     /// Encodes the GEMV onto `commandBuffer`. Offsets allow passing the same
@@ -71,7 +99,14 @@ final class DequantInt8GEMV {
                      "N must be a multiple of \(Quantization.groupSize)")
         precondition(xOffset >= 0 && yOffset >= 0, "buffer offsets must be non-negative")
         guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
-        enc.setComputePipelineState(specializedPSOs[Shape(m: m, n: n)] ?? pso)
+        let shape = Shape(m: m, n: n)
+        if u16Enabled, let u16PSO,
+           Self.u16Aligned(weightsOffset: weightsOffset, xOffset: xOffset) {
+            enc.setComputePipelineState(u16SpecializedPSOs[shape] ?? u16PSO)
+            u16Dispatches += 1
+        } else {
+            enc.setComputePipelineState(specializedPSOs[shape] ?? pso)
+        }
         enc.setBuffer(weights, offset: weightsOffset, index: 0)
         enc.setBuffer(scales,  offset: scalesOffset,  index: 1)
         enc.setBuffer(biases,  offset: biasesOffset,  index: 2)
