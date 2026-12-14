@@ -44,6 +44,7 @@ constant uint FC_ATTN_NUM_KV_HEADS [[function_constant(62)]];
 constant bool FC_ATTN_USE_FC [[function_constant(63)]];
 constant float FC_ATTN_SCALE [[function_constant(64)]];
 constant uint FC_ATTN_NUM_CHUNKS [[function_constant(65)]];
+constant bool FC_ATTN_VECTOR_LOADS [[function_constant(66)]];
 constant uint FC_ATTN_RING_CAP [[function_constant(69)]];
 
 static inline uint attn_fc_head_dim(constant uint& head_dim) {
@@ -473,9 +474,21 @@ void attention_decode_simd_partial(
 
         float partial = 0.0f;
         float v_reg[kAttnSimdMaxPerLane];
-        for (uint i = 0; i < per_lane; ++i) {
-            partial = fma(q_reg[i], float(K_row[i]), partial);
-            v_reg[i] = float(V_row[i]);
+        if (is_function_constant_defined(FC_ATTN_VECTOR_LOADS) && FC_ATTN_VECTOR_LOADS) {
+            // Change only the loads. Dot products keep the scalar FMA chain.
+            for (uint i = 0; i < per_lane; i += 4) {
+                const half4 keys = *reinterpret_cast<device const half4*>(K_row + i);
+                const half4 values = *reinterpret_cast<device const half4*>(V_row + i);
+                for (uint j = 0; j < 4; ++j) {
+                    partial = fma(q_reg[i + j], float(keys[j]), partial);
+                    v_reg[i + j] = float(values[j]);
+                }
+            }
+        } else {
+            for (uint i = 0; i < per_lane; ++i) {
+                partial = fma(q_reg[i], float(K_row[i]), partial);
+                v_reg[i] = float(V_row[i]);
+            }
         }
         const float s = simd_sum(partial) * attn_fc_scale(scale);
 

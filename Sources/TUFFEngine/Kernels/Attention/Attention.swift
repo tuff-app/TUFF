@@ -29,6 +29,8 @@ struct AttentionSplitGeometry: Sendable, Equatable {
 ///   - `out` : `[numQHeads, headDim]`
 final class Attention {
     private let ctx: MetalContext
+    private let specializeCombine: Bool
+    private let vectorLoads: Bool
     private let psoPartial: MTLComputePipelineState
     private let psoGQAPartial: MTLComputePipelineState
     private let psoCombine: MTLComputePipelineState
@@ -51,6 +53,7 @@ final class Attention {
         var numKVHeads: UInt32
         var numChunks: UInt32
         var ringCapacity: UInt32
+        var vectorLoads: Bool
     }
 
     /// Most query heads one SIMD-per-head threadgroup serves; it gives each
@@ -91,7 +94,10 @@ final class Attention {
     private let dPartial: MTLBuffer
     private let oPartial: MTLBuffer
 
-    init(context: MetalContext) throws {
+    init(context: MetalContext,
+         environment: [String: String] = ProcessInfo.processInfo.environment) throws {
+        specializeCombine = environment["TUFF_ATTENTION_SPECIALIZE_COMBINE"] != "0"
+        vectorLoads = environment["TUFF_ATTENTION_VECTOR_LOADS"] != "0"
         self.ctx = context
         self.psoPartial = try context.pipeline("attention_decode_partial")
         self.psoSIMDPartial = try context.pipeline("attention_decode_simd_partial")
@@ -299,7 +305,7 @@ final class Attention {
                              ringCapacity: UInt32 = 0) {
         let plan = splitPlan(headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
                              seqLen: seqLen, kvStart: kvStart, preferGQASWA: preferGQASWA,
-                             ringCapacity: ringCapacity)
+                             ringCapacity: ringCapacity, kOffset: kOffset, vOffset: vOffset)
         guard let p1 = commandBuffer.makeComputeCommandEncoder() else { return }
         encodePartial(p1, plan: plan, q: q, qOffset: qOffset, k: k, kOffset: kOffset,
                       v: v, vOffset: vOffset,
@@ -319,7 +325,7 @@ final class Attention {
     /// Pipelines and grid for one split-KV dispatch pair. Decode and the
     /// row-batched verification path take the same plan for the same length,
     /// which is what keeps their outputs identical.
-    private struct SplitPlan {
+    struct SplitPlan {
         let partialPSO: MTLComputePipelineState
         let partialGroups: Int
         let partialWidth: Int
@@ -329,9 +335,9 @@ final class Attention {
         let chunkLength: Int
     }
 
-    private func splitPlan(headDim: UInt32, numQHeads: UInt32, numKVHeads: UInt32,
-                           seqLen: UInt32, kvStart: UInt32, preferGQASWA: Bool,
-                           ringCapacity: UInt32) -> SplitPlan {
+    func splitPlan(headDim: UInt32, numQHeads: UInt32, numKVHeads: UInt32,
+                   seqLen: UInt32, kvStart: UInt32, preferGQASWA: Bool,
+                   ringCapacity: UInt32, kOffset: Int = 0, vOffset: Int = 0) -> SplitPlan {
         precondition(Int(numQHeads) <= Self.maxQHeads,
                      "numQHeads \(numQHeads) exceeds split-KV scratch (max \(Self.maxQHeads))")
         precondition(Int(headDim) <= Self.maxHeadDim,
@@ -346,12 +352,17 @@ final class Attention {
                                           headDim: headDim)
         let useSWAGQAPartial = geometry.useSWAGroupedPartial
         let nChunks = geometry.numChunks
+        // E2B and E4B sliding layers. Each lane reads eight halves, and
+        // every row preserves the alignment of the two cache bindings.
+        let vectorKV = vectorLoads && nChunks == 16 && headDim == 256 && numQHeads == 8
+            && (numKVHeads == 1 || numKVHeads == 2)
+            && kOffset.isMultiple(of: 8) && vOffset.isMultiple(of: 8)
         var partialPSO = geometry.useSIMDPerHeadPartial
             ? simdPartialPipeline(headDim: headDim,
                                   numQHeads: numQHeads,
                                   numKVHeads: numKVHeads,
                                   numChunks: nChunks,
-                                  ringCapacity: ringCapacity)
+                                  ringCapacity: ringCapacity, vectorLoads: vectorKV)
             : partialPipeline(headDim: headDim,
                               numQHeads: numQHeads,
                               numKVHeads: numKVHeads,
@@ -360,6 +371,13 @@ final class Attention {
                               ringCapacity: ringCapacity)
         var partialGroups = geometry.partialThreadgroups
         var tgWidth = geometry.partialThreadgroupWidth
+        if vectorKV && partialPSO.maxTotalThreadsPerThreadgroup < tgWidth {
+            // Keep the same SIMD reduction if the vector variant needs
+            // more registers than this device can provide at this width.
+            partialPSO = simdPartialPipeline(headDim: headDim, numQHeads: numQHeads,
+                                              numKVHeads: numKVHeads, numChunks: nChunks,
+                                              ringCapacity: ringCapacity, vectorLoads: false)
+        }
         if geometry.useSIMDPerHeadPartial,
            partialPSO.maxTotalThreadsPerThreadgroup < tgWidth {
             // The SIMD-per-head kernel needs one SIMD group per query head in
@@ -537,7 +555,8 @@ final class Attention {
                                             numQHeads: UInt32,
                                             numKVHeads: UInt32,
                                             numChunks: UInt32? = nil,
-                                            ringCapacity: UInt32? = nil) throws -> MTLComputePipelineState {
+                                            ringCapacity: UInt32? = nil,
+                                            vectorLoads: Bool = false) throws -> MTLComputePipelineState {
         var constants = [
             MetalFunctionConstant(index: 60, value: .uint32(headDim)),
             MetalFunctionConstant(index: 61, value: .uint32(numQHeads)),
@@ -546,6 +565,9 @@ final class Attention {
         ]
         if let numChunks {
             constants.append(MetalFunctionConstant(index: 65, value: .uint32(numChunks)))
+        }
+        if vectorLoads {
+            constants.append(MetalFunctionConstant(index: 66, value: .bool(true)))
         }
         if let ringCapacity {
             constants.append(MetalFunctionConstant(index: 69, value: .uint32(ringCapacity)))
@@ -560,12 +582,13 @@ final class Attention {
                                      numQHeads: UInt32,
                                      numKVHeads: UInt32,
                                      numChunks: Int,
-                                     ringCapacity: UInt32) -> MTLComputePipelineState {
+                                     ringCapacity: UInt32,
+                                     vectorLoads: Bool) -> MTLComputePipelineState {
         let shape = SIMDPartialShape(headDim: headDim,
                                      numQHeads: numQHeads,
                                      numKVHeads: numKVHeads,
                                      numChunks: UInt32(numChunks),
-                                     ringCapacity: ringCapacity)
+                                     ringCapacity: ringCapacity, vectorLoads: vectorLoads)
         specializedLock.lock()
         let cached = psoSIMDPartialSpecialized[shape]
         specializedLock.unlock()
@@ -577,12 +600,17 @@ final class Attention {
                 numQHeads: numQHeads,
                 numKVHeads: numKVHeads,
                 numChunks: UInt32(numChunks),
-                ringCapacity: ringCapacity == 0 ? nil : ringCapacity)
+                ringCapacity: ringCapacity == 0 ? nil : ringCapacity, vectorLoads: vectorLoads)
             specializedLock.lock()
             psoSIMDPartialSpecialized[shape] = pipeline
             specializedLock.unlock()
             return pipeline
         } catch {
+            if vectorLoads {
+                return simdPartialPipeline(headDim: headDim, numQHeads: numQHeads,
+                                           numKVHeads: numKVHeads, numChunks: numChunks,
+                                           ringCapacity: ringCapacity, vectorLoads: false)
+            }
             return psoSIMDPartial
         }
     }
@@ -630,6 +658,14 @@ final class Attention {
                                  numQHeads: UInt32,
                                  numKVHeads: UInt32,
                                  numChunks: Int) -> MTLComputePipelineState {
+        // Combine indexes one query head per group. Only the head dimension
+        // and chunk count affect the kernel, so the same two pipelines serve
+        // the other GQA ratios without changing either reduction order.
+        if specializeCombine && numChunks == 16 && (numQHeads == 8 || numQHeads == 16)
+            && (numKVHeads == 1 || numKVHeads == 2) {
+            if headDim == 256 { return psoCombineSWAChunks16 }
+            if headDim == 512 { return psoCombineFullChunks16 }
+        }
         if headDim == 256 && numQHeads == 16 && numKVHeads == 8 {
             return numChunks == 16 ? psoCombineSWAChunks16 : psoCombineSWA
         }
