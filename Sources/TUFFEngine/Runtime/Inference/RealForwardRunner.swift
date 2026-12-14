@@ -5953,7 +5953,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             if let cb = pendingTokenCommandBuffer {
                 encodeMTPTap(cb, source: hidden, firstPosition: position, rows: 1)
                 try head(cb)
-                epilogue?(cb)
+                if let epilogue {
+                    SharedComputeEncoding.close(cb)
+                    epilogue(cb)
+                }
                 cb.commit()
                 waitUntilCompleted(cb)
                 try checkCommandBufferError(cb)

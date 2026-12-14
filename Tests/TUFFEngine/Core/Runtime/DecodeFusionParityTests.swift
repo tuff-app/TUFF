@@ -90,6 +90,29 @@ import TUFFValidationSupport
         }
     }
 
+    @Test func denseDecodeSharedEncoderClosesBeforeConcurrentEpilogue() async throws {
+        let directory = try Self.write(.denseGemma)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let context = try MetalContext()
+        let config = RuntimeConfiguration(forceLogitsHead: true)
+        let model = try Self.load(.denseGemma, directory: directory, context: context)
+        let runner = try RealForwardRunner(
+            model: model,
+            context: context, maxContext: 64, runtimeConfiguration: config)
+        Self.setAll(runner, true)
+        let logits = try #require(context.device.makeBuffer(
+            length: model.config.vocabSize * 2, options: .storageModeShared))
+        var concurrentEncoderOpened = false
+        let encoded = try await runner.produce(token: 3, position: 0, into: logits) { cb in
+            if let concurrent = cb.makeComputeCommandEncoder(dispatchType: .concurrent) {
+                concurrentEncoderOpened = true
+                concurrent.endEncoding()
+            }
+        }
+        #expect(encoded)
+        #expect(concurrentEncoderOpened)
+    }
+
     /// A real model, with timings. `TUFF_DECODE_AB_MODEL` names the model
     /// directory. Both runners decode the same tokens in alternating order,
     /// so a second GPU job slows both alike, and the per-token minimum

@@ -119,25 +119,26 @@ public enum SharedComputeEncoding {
 
         private func registerOpenEncoder(_ encoder: AnyObject, for id: ObjectIdentifier) {
             lock.lock()
+            defer { lock.unlock() }
+            if !encoderClassSwizzled {
+                guard let cls = object_getClass(encoder),
+                      let end = class_getInstanceMethod(cls, endSelector) else {
+                    return
+                }
+                let realEnd = unsafeBitCast(method_getImplementation(end), to: Void0.self)
+                originalEnd = realEnd
+                let endSelector = self.endSelector
+                let endBlock: @convention(block) (AnyObject) -> Void = { [unowned self] encoder in
+                    self.lock.lock()
+                    let shared = self.openEncoders.contains(ObjectIdentifier(encoder))
+                    self.lock.unlock()
+                    if !shared { realEnd(encoder, endSelector) }
+                }
+                method_setImplementation(end, imp_implementationWithBlock(endBlock))
+                encoderClassSwizzled = true
+            }
             open[id] = encoder
             openEncoders.insert(ObjectIdentifier(encoder))
-            let needsSwizzle = !encoderClassSwizzled
-            encoderClassSwizzled = true
-            lock.unlock()
-            guard needsSwizzle, let cls = object_getClass(encoder),
-                  let end = class_getInstanceMethod(cls, endSelector) else { return }
-            let realEnd = unsafeBitCast(method_getImplementation(end), to: Void0.self)
-            lock.lock()
-            originalEnd = realEnd
-            lock.unlock()
-            let endSelector = self.endSelector
-            let endBlock: @convention(block) (AnyObject) -> Void = { [unowned self] encoder in
-                self.lock.lock()
-                let shared = self.openEncoders.contains(ObjectIdentifier(encoder))
-                self.lock.unlock()
-                if !shared { realEnd(encoder, endSelector) }
-            }
-            method_setImplementation(end, imp_implementationWithBlock(endBlock))
         }
 
         func close(_ id: ObjectIdentifier) { closeOpenEncoder(of: id) }
