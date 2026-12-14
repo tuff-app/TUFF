@@ -6363,12 +6363,13 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                    b: bW, bOut: gdnB,
                                    hiddenSize: cfg.hiddenSize)
 
-        gdn.encodeConvAndQKNormDecode(commandBuffer: cb,
-                                      tail: gdnState.convTailBuffer(layer: L),
-                                      qkv: gdnQKVRaw,
-                                      convWeight: convW.buffer,
-                                      convWeightOffset: Int(convW.offset),
-                                      out: gdnConvOut)
+        gdn.encodeConvDecode(commandBuffer: cb,
+                             tail: gdnState.convTailBuffer(layer: L),
+                             qkv: gdnQKVRaw,
+                             convWeight: convW.buffer,
+                             convWeightOffset: Int(convW.offset),
+                             out: gdnConvOut)
+        gdn.encodeQKNorm(commandBuffer: cb, convOut: gdnConvOut)
         gdn.encodeDeltaAndGatedNormDecode(commandBuffer: cb,
                                           convOut: gdnConvOut,
                                           aProj: gdnA,

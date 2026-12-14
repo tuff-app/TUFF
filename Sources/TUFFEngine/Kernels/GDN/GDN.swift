@@ -13,15 +13,10 @@ import Metal
 final class GDN {
     static let decodeDk128Enabled =
         ProcessInfo.processInfo.environment["TUFF_GDN_DECODE_FAST"] != "off"
-    static let decodeFusedConvEnabled =
-        ProcessInfo.processInfo.environment["TUFF_GDN_DECODE_FUSED"] != "off"
-        && ProcessInfo.processInfo.environment["TUFF_GDN_DECODE_FUSED_CONV"] != "off"
     static let decodeFusedDeltaEnabled =
         ProcessInfo.processInfo.environment["TUFF_GDN_DECODE_FUSED"] != "off"
-        && ProcessInfo.processInfo.environment["TUFF_GDN_DECODE_FUSED_DELTA"] != "off"
 
     private let convDecodePSO: MTLComputePipelineState
-    private let convQKNormDecodeDk128PSO: MTLComputePipelineState?
     private let convPrefillPSO: MTLComputePipelineState
     private let convPrefillDecodeOrderPSO: MTLComputePipelineState
     private let convTailUpdatePSO: MTLComputePipelineState
@@ -31,8 +26,6 @@ final class GDN {
     private let deltaGatedNormDecodeDk128PSO: MTLComputePipelineState?
     /// Whether the most recent `encodeDeltaStepDecode` used the Dk = 128 kernel.
     private(set) var lastDecodeUsedDk128 = false
-    /// Whether the most recent `encodeConvAndQKNormDecode` used the fused kernel.
-    private(set) var lastDecodeUsedFusedConv = false
     /// Whether the most recent `encodeDeltaAndGatedNormDecode` used the fused kernel.
     private(set) var lastDecodeUsedFusedDelta = false
     private let deltaPrefillPSO: MTLComputePipelineState
@@ -73,8 +66,6 @@ final class GDN {
         self.config = config
         self.groupSize = groupSize
         self.convDecodePSO = try context.pipeline("gdn_conv_mix_decode")
-        self.convQKNormDecodeDk128PSO = try? context.pipeline(
-            "gdn_conv_qk_norm_decode_dk128", constants: [], maxTotalThreadsPerThreadgroup: 128)
         self.convPrefillPSO = try context.pipeline("gdn_conv_mix_prefill")
         self.convPrefillDecodeOrderPSO = try context.pipeline("gdn_conv_mix_prefill_decode_order")
         self.convTailUpdatePSO = try context.pipeline("gdn_conv_tail_update")
@@ -221,48 +212,6 @@ final class GDN {
         encoder.setBytes(&taps, length: MemoryLayout<UInt32>.size, index: 5)
         dispatch1D(encoder, pipeline: convDecodePSO, threads: config.qkvDim)
         encoder.endEncoding()
-    }
-
-    /// Decode: fused conv + SiLU + per-head Q/K RMSNorm when Dk = 128.
-    /// Falls back to `encodeConvDecode` + `encodeQKNorm` otherwise.
-    func encodeConvAndQKNormDecode(commandBuffer: MTLCommandBuffer,
-                                   tail: MTLBuffer,
-                                   qkv: MTLBuffer, qkvOffset: Int = 0,
-                                   convWeight: MTLBuffer, convWeightOffset: Int,
-                                   out: MTLBuffer, outOffset: Int = 0,
-                                   unfused: Bool = false) {
-        if !unfused && Self.decodeFusedConvEnabled
-            && config.keyHeadDim == 128
-            && (convQKNormDecodeDk128PSO?.maxTotalThreadsPerThreadgroup ?? 0) >= 128,
-           let pso = convQKNormDecodeDk128PSO,
-           let encoder = commandBuffer.makeComputeCommandEncoder() {
-            lastDecodeUsedFusedConv = true
-            encoder.setComputePipelineState(pso)
-            encoder.setBuffer(tail, offset: 0, index: 0)
-            encoder.setBuffer(qkv, offset: qkvOffset, index: 1)
-            encoder.setBuffer(convWeight, offset: convWeightOffset, index: 2)
-            encoder.setBuffer(out, offset: outOffset, index: 3)
-            var channels = UInt32(config.qkvDim)
-            var taps = UInt32(config.convKernelSize)
-            var kHeads = UInt32(config.numKHeads)
-            encoder.setBytes(&channels, length: MemoryLayout<UInt32>.size, index: 4)
-            encoder.setBytes(&taps, length: MemoryLayout<UInt32>.size, index: 5)
-            encoder.setBytes(&kHeads, length: MemoryLayout<UInt32>.size, index: 6)
-            let qkGroups = 2 * config.numKHeads
-            let vGroups = (config.valueDim + 127) / 128
-            encoder.dispatchThreadgroups(
-                MTLSize(width: qkGroups + vGroups, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            encoder.endEncoding()
-            return
-        }
-        lastDecodeUsedFusedConv = false
-        encodeConvDecode(commandBuffer: commandBuffer,
-                         tail: tail,
-                         qkv: qkv, qkvOffset: qkvOffset,
-                         convWeight: convWeight, convWeightOffset: convWeightOffset,
-                         out: out, outOffset: outOffset)
-        encodeQKNorm(commandBuffer: commandBuffer, convOut: out, convOutOffset: outOffset)
     }
 
     /// Prefill: conv over [tail | chunk rows]; the tail is read-only here.
