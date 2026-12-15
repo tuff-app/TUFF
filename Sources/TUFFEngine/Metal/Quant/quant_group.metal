@@ -1,8 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// =====================================================================}
-
+// ============================================================================
 // quant_group — affine quantization constants shared across shader modules.
 //
 // The runtime library is one concatenated translation unit, so a function
@@ -14,8 +13,7 @@ using namespace metal;
 // since its n-gram PLE rows are 160 values wide and 160 is not divisible by
 // 64. Leaving the constant undefined selects the historical 64, so the
 // shipping models compile to exactly what they did before it became variable.
-// =====================================================================}
-
+// ============================================================================
 
 constant constexpr uint kQuantGroupSizeDefault = 64;
 constant uint FC_QUANT_GROUP [[function_constant(100)]];

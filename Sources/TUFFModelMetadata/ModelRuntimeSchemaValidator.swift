@@ -503,7 +503,7 @@ public enum ModelRuntimeSchemaValidator {
                     scheme: quant.routedExpert.scheme, scaleType: quant.routedExpert.scaleType,
                     biasType: quant.routedExpert.biasType, groupSize: quant.routedExpert.groupSize)
                 let sizes = try affineSizes(
-                    rows: rows, columns: columns, slot: routedSlot, routed: true,
+                    rows: rows, columns: columns, slot: routedSlot, routed: config.family != .flint,
                     field: "routed layer \(layer.layer) \(role)")
                 let expectedRoles: [(String, String, [UInt32], Int?, UInt64, UInt64)] = [
                     (role, "U32", [sizes.shape.0, sizes.shape.1],
