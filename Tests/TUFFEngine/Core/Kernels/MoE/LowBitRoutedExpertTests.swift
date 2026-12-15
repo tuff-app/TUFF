@@ -168,8 +168,11 @@ import TUFFValidationSupport
                 binding: binding, params: params, pairMicrobatchRows: 32)
         }
         guard #available(macOS 26.0, *) else { return }
-        let batched = try #require(PrefillBatchedRoutedExperts(context: context, bits: bits, groupSize: group,
-                                                               siluActivation: true))
+        guard let batched = PrefillBatchedRoutedExperts(context: context, bits: bits, groupSize: group,
+                                                        siluActivation: true) else {
+            #expect(!device.supportsFamily(.apple8), "w\(bits)g\(group) must build on Apple8+")
+            return
+        }
         try run { cb, y in
             try batched.encodeTile(commandBuffer: cb, hidden: x, hiddenStrideElements: d, sortedPairs: pairBuffer,
                 groups: groups, views: views, offsets: offsets, routePartials: y,
