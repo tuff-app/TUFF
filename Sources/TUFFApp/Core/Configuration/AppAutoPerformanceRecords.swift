@@ -8,8 +8,10 @@ import TUFFRuntimeManagement
 import TUFFRuntimeDescriptions
 
 /// Stores timings and allocation choices only; prompts and responses never
-/// enter tuning records. A source, engine, device, OS or schema change gives a
-/// new identity. Workload classes keep cold/warm and image/text timings apart.
+/// enter tuning records. A change of model files, engine family or major
+/// version, Mac, disk, macOS version or `calibrationRevision` gives a new
+/// identity, so an ordinary app or engine update keeps what Auto learned.
+/// Workload classes keep cold/warm and image/text timings apart.
 public enum AppAutoPerformanceRecords {
     private struct Entry: Codable { let identity: String; let date: Date; let observation: InferencePlanObservation }
     private struct Records: Codable {
@@ -27,9 +29,19 @@ public enum AppAutoPerformanceRecords {
         return "\(url.path):\(attributes[.modificationDate] ?? ""):\(attributes[.size] ?? "")"
     }
 
+    /// Bump when a change makes old calibrations wrong, such as new planner
+    /// candidates, a different probe, or an engine change that moves the
+    /// cache and residency tradeoffs. Every model then calibrates again once.
+    static let calibrationRevision = "auto-v4"
+
+    /// `engineIdentity` is used only when there is no engine catalog, as in a
+    /// development build. With one, the engine family and major version are
+    /// used, so the app, `tuff prompt` and `tuff serve` share records whatever
+    /// build string each reports.
     public static func identity(summary: ModelWeightLayoutSummary, device: TUFFDeviceCapabilities,
                                 engineIdentity: String? = nil, modelDirectory: URL? = nil) -> String {
-        let engine = engineIdentity ?? (try? InferenceEngineEnvironment.identity(architectureID: summary.architectureID)) ?? "development"
+        let engine = (try? InferenceEngineEnvironment.calibrationGeneration(architectureID: summary.architectureID))
+            ?? engineIdentity ?? "development"
         func systemString(_ name: String) -> String {
             var count = 0
             guard sysctlbyname(name, nil, &count, nil, 0) == 0, count > 0, count <= 4096 else { return "unknown" }
@@ -46,7 +58,10 @@ public enum AppAutoPerformanceRecords {
         }
         let switches = ["TUFF_CONVERSATION_CACHE_MB", "TUFF_EXPERT_LOOKAHEAD", "TUFF_SHARED_EXPERT_OVERLAP"]
             .map { ProcessInfo.processInfo.environment[$0] ?? "default" }.joined(separator: ":")
-        let source = "auto-v3:\(TUFFVersion.current):\(summary.manifestSHA256):\(summary.weightsSHA256):\(engine):\(volume):\(switches):\(systemString("hw.model")):\(systemString("machdep.cpu.brand_string")):\(device.unifiedMemoryBytes):\(ProcessInfo.processInfo.operatingSystemVersionString)"
+        // macOS major and minor only: a security patch or a new build of the
+        // same release doesn't change GPU or disk speed enough to retune.
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let source = "\(calibrationRevision):\(summary.manifestSHA256):\(summary.weightsSHA256):\(engine):\(volume):\(switches):\(systemString("hw.model")):\(systemString("machdep.cpu.brand_string")):\(device.unifiedMemoryBytes):\(os.majorVersion).\(os.minorVersion)"
         return Sha256Verifier.hashData(Data(source.utf8))
     }
 

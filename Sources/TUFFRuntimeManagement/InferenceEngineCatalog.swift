@@ -22,6 +22,16 @@ public struct InferenceEngineRelease: Codable, Sendable, Equatable {
         self.archiveBytes = archiveBytes
         self.installedBytes = installedBytes
     }
+
+    /// What Auto's calibration is tied to: the engine family and major
+    /// version. Patch and minor releases ship with most app updates and keep
+    /// what Auto learned; a new major version starts it over.
+    public var calibrationGeneration: String {
+        Self.calibrationGeneration(packageID: packageID, version: version)
+    }
+    public static func calibrationGeneration(packageID: String, version: InferenceEngineVersion) -> String {
+        "\(packageID):\(version.major)"
+    }
 }
 
 /// Shipped with the signed host app. Keys are trust anchors; downloaded signed

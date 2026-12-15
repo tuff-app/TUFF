@@ -6,6 +6,21 @@ import TUFFInferenceTypes
 import TUFFRuntimeManagement
 
 @Suite struct InferenceEngineStoreTests {
+    @Test func calibrationOutlivesPatchAndMinorEngineReleases() throws {
+        func release(_ package: String, _ major: Int, _ minor: Int, _ patch: Int) -> InferenceEngineRelease {
+            let url = URL(string: "https://example.invalid/engine")!
+            return InferenceEngineRelease(packageID: package,
+                version: .init(major: major, minor: minor, patch: patch),
+                architectureIDs: ["gemma4-e4b"], minimumMacOSMajorVersion: 15,
+                manifestURL: url, archiveURL: url, archiveBytes: 1, installedBytes: 1)
+        }
+        let current = release("gemma-affine", 13, 5, 0).calibrationGeneration
+        #expect(release("gemma-affine", 13, 5, 1).calibrationGeneration == current)
+        #expect(release("gemma-affine", 13, 6, 0).calibrationGeneration == current)
+        #expect(release("gemma-affine", 14, 0, 0).calibrationGeneration != current)
+        #expect(release("qwen-hybrid-affine", 13, 5, 0).calibrationGeneration != current)
+    }
+
     private struct Fixture {
         let root: URL
         let source: URL

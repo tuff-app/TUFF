@@ -25,6 +25,11 @@ public final class InferenceEngineInstallation: @unchecked Sendable {
     public var executableURL: URL { lease.executableURL }
     public var lockFileURL: URL { lease.lockFileURL }
     public var identity: String { lease.manifest.archiveSHA256 }
+    /// The family and major version of the engine that will actually run.
+    public var calibrationGeneration: String {
+        InferenceEngineRelease.calibrationGeneration(
+            packageID: lease.manifest.packageID, version: lease.manifest.version)
+    }
 
     init(lease: InferenceEngineLease, controller: InferenceEngineDistributionController) {
         self.lease = lease
@@ -84,6 +89,12 @@ public enum InferenceEngineEnvironment {
               let manifest = try? signed.verifiedManifest(trustedPublisherKeys: controller.catalog.publisherKeys),
               manifest.packageID == release.packageID, manifest.version == release.version else { return fallback }
         return fallback + ":" + manifest.archiveSHA256
+    }
+    /// See `InferenceEngineRelease.calibrationGeneration`.
+    public static func calibrationGeneration(architectureID: String) throws -> String {
+        try controller().catalog.release(architectureID: architectureID,
+            macOSMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+            .calibrationGeneration
     }
     public static func catalogURL() throws -> URL {
         if let path = ProcessInfo.processInfo.environment["TUFF_ENGINE_CATALOG_PATH"], path.hasPrefix("/"), !path.contains("\0") {

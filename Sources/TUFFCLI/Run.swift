@@ -61,10 +61,10 @@ public func run(args: Args, stdout: FileHandle = .standardOutput,
         }
         defer { learning.map { try? FileManager.default.removeItem(at: $0.report) } }
         let installation = try await InferenceEngineEnvironment.acquireModel(at: URL(fileURLWithPath: args.model))
-        // The engine that will run, named the way its runs are recorded, so
-        // a replan in the engine reads the same history this run adds to.
-        let engineIdentity = installation.lease.manifest.packageID
-            + ":" + installation.lease.manifest.version.directoryName + ":" + installation.identity
+        // The engine that will run, named the way Auto keys its records. The
+        // engine has no catalog of its own, so a replan there falls back to
+        // this name and reads the same history the app and this run add to.
+        let engineIdentity = installation.calibrationGeneration
         if args.plannedWorkloadKey != nil { args.plannedEngineIdentity = engineIdentity }
         let window = AppAutoObservationWindow.begin()
         let child = CLIEngineProcess()
