@@ -141,7 +141,7 @@ void hc_down_inject_splitk(
     device const bfloat*  s_row = (isDown ? sd : si) + uint(row) * n_groups;
     device const bfloat*  b_row = (isDown ? bd : bi) + uint(row) * n_groups;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
 
     float acc = 0.0f;
@@ -242,7 +242,7 @@ void hc_down_inject_splitk_rows(
     device const bfloat*  s_row = (isDown ? sd : si) + uint(row) * n_groups;
     device const bfloat*  b_row = (isDown ? bd : bi) + uint(row) * n_groups;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
 
     float acc[max_rows];

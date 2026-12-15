@@ -1,7 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// ============================================================================
+// =====================================================================}
+
 // quant_group — affine quantization constants shared across shader modules.
 //
 // The runtime library is one concatenated translation unit, so a function
@@ -13,7 +14,8 @@ using namespace metal;
 // since its n-gram PLE rows are 160 values wide and 160 is not divisible by
 // 64. Leaving the constant undefined selects the historical 64, so the
 // shipping models compile to exactly what they did before it became variable.
-// ============================================================================
+// =====================================================================}
+
 
 constant constexpr uint kQuantGroupSizeDefault = 64;
 constant uint FC_QUANT_GROUP [[function_constant(100)]];
@@ -29,6 +31,13 @@ static inline uint affine_code(device const uint8_t* row, uint index, uint bits)
     uint word = uint(row[bit >> 3]);
     if (shift + bits > 8u) word |= uint(row[(bit >> 3) + 1u]) << 8;
     return (word >> shift) & ((1u << bits) - 1u);
+}
+
+// Shift mapping a SIMD lane (8 values per lane, 256 per 32-lane simdgroup)
+// to its quantization group index within a 256-value block: G/8 lanes per
+// group, so 16->1, 32->2, 64->3, 128->4, 256->5.
+static inline uint quant_group_lane_shift(uint G) {
+    return ctz(G) - 3u;
 }
 
 // Routed experts one token can select. Eight until Qwen3.8 Flash Next, which

@@ -12,6 +12,8 @@ python3 Scripts/test_benchmark_discussions.py
 python3 Scripts/test_release_recovery.py
 python3 Scripts/test_homebrew.py
 python3 Scripts/test_release.py
+python3 Scripts/test_check_metal_function_constants.py
+python3 Scripts/check_metal_function_constants.py
 ruby Scripts/test_benchmark_simple.rb
 ruby Scripts/test_benchmark_v2.rb
 ruby Scripts/test_github_config.rb

@@ -1,4 +1,5 @@
 import Foundation
+import Hub
 import Testing
 @testable import TUFFEngine
 
@@ -157,5 +158,28 @@ struct TokenizerLoadRetryTests {
     func exhaustedNetworkStopsRetrying() {
         #expect(GFTokenizerLoadRetry.attemptCount(
             for: .pretrained("some/model"), networkExhausted: true) == 1)
+    }
+
+    @Test("Only a Hub snapshot whose download finished is read from disk")
+    func cachedPretrainedFolderNeedsBothTokenizerFiles() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TUFF-HubSnapshot-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let hub = HubApi(downloadBase: base, cache: nil)
+        let folder = hub.localRepoLocation(Hub.Repo(id: "some/model"))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        #expect(GFTokenizer.cachedPretrainedFolder(modelID: "some/model", environment: [:], hubApi: hub) == nil)
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("tokenizer.json"))
+        #expect(GFTokenizer.cachedPretrainedFolder(modelID: "some/model", environment: [:], hubApi: hub) == nil)
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("tokenizer_config.json"))
+        // Both files but no finished download: an interrupted snapshot.
+        #expect(GFTokenizer.cachedPretrainedFolder(modelID: "some/model", environment: [:], hubApi: hub) == nil)
+        GFTokenizer.markPretrainedSnapshotComplete(folder)
+        #expect(GFTokenizer.cachedPretrainedFolder(modelID: "some/model", environment: [:], hubApi: hub) == folder)
+        // The Hub's offline mode skips hidden files, so the marker can't trip it.
+        #expect(GFTokenizer.pretrainedSnapshotMarker.hasPrefix("."))
+        #expect(GFTokenizer.cachedPretrainedFolder(
+            modelID: "some/model", environment: ["TUFF_TOKENIZER_HUB_REFRESH": "1"], hubApi: hub) == nil)
     }
 }

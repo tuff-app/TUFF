@@ -800,7 +800,7 @@ inline float lmhead_int4_gemv_row_simd_dev(device const uint8_t*    W,
     // See dequant_int4.metal: a 128-byte block spans 256/G groups, and G/8
     // lanes cover one group.
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
     for (uint blk = 0; blk < full_blocks; ++blk) {
         const uint byte_base = blk * 128u + lane * 4u;
@@ -933,7 +933,7 @@ void lm_head_greedy_int4_rows_chunk_r2(
         device const bfloat* B0 = biases + uint(row0) * n_groups;
         device const bfloat* B1 = has1 ? (B0 + n_groups) : B0;
         const uint groups_per_block = 256u / G;
-        const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+        const uint lane_shift = quant_group_lane_shift(G);
         const uint full_blocks = n_groups / groups_per_block;
 
         float a0 = 0.0f, a1 = 0.0f;
@@ -1049,7 +1049,7 @@ void lm_head_greedy_int4_rows_chunk_r4(
         const uint n_groups  = DD / G;
         const uint row_bytes = DD / 2u;
         const uint groups_per_block = 256u / G;
-        const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+        const uint lane_shift = quant_group_lane_shift(G);
         const uint full_blocks = n_groups / groups_per_block;
 
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -1317,7 +1317,7 @@ void lm_head_greedy_int4_block_rows_shared(
         device const bfloat*  s_row = scales + uint(row) * n_groups;
         device const bfloat*  b_row = biases + uint(row) * n_groups;
         const uint groups_per_block = 256u / G;
-        const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+        const uint lane_shift = quant_group_lane_shift(G);
         const uint full_blocks = n_groups / groups_per_block;
         for (uint blk = 0; blk < full_blocks; ++blk) {
             const uint byte_base = blk * 128u + lane * 4u;

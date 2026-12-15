@@ -532,6 +532,19 @@ import TUFFInferenceTypes
         #expect(InferenceEngineHTTPTransport.permits(URL(string: "https://github.com/tuff-app/TUFF/releases")!))
         #expect(InferenceEngineHTTPTransport.permits(URL(string: "https://release-assets.githubusercontent.com/asset")!))
     }
+
+    @Test func onlyConnectionFailuresAreRetriedWithAFreshSession() {
+        #expect(InferenceEngineHTTPTransport.attempts > 1)
+        for code in [URLError.Code.timedOut, .networkConnectionLost, .cannotConnectToHost,
+                     .dnsLookupFailed, .cannotFindHost, .secureConnectionFailed] {
+            #expect(InferenceEngineHTTPTransport.isTransient(URLError(code)))
+        }
+        for error: any Error in [URLError(.cancelled), URLError(.badServerResponse),
+                                 InferenceEngineDownloadError.unexpectedHTTPStatus(404),
+                                 InferenceEngineDownloadError.oversizedDownload, CancellationError()] {
+            #expect(!InferenceEngineHTTPTransport.isTransient(error))
+        }
+    }
 }
 
 private actor MockEngineDownloadTransport: InferenceEngineDownloadTransport {

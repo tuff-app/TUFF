@@ -613,7 +613,7 @@ static inline float moe_int4_gemv_row_simd_dev_vec(
     // A 128-byte block spans 256/G affine groups and G/8 lanes cover one of
     // them; see dequant_int4.metal. At G = 64 this is the original 4 and 8.
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
     for (uint blk = 0; blk < full_blocks; ++blk) {
         const uint byte_base = blk * 128u + lane * 4u;
@@ -682,7 +682,7 @@ static inline float2 moe_int4_gate_up_rows_simd_dev_vec_u16load(
 
     // Single fused gate+up loop sharing `x` loads and `sum`, using packed_ushort2.
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
 
     float g_acc = 0.0f;
@@ -1208,7 +1208,7 @@ kernel void moe_phase2_down_reduce_nobarrier_r2(
         const uint n_groups = FF / G;
         const uint row_bytes = FF / 2u;
         const uint groups_per_block = 256u / G;
-        const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+        const uint lane_shift = quant_group_lane_shift(G);
         const uint full_blocks = n_groups / groups_per_block;
 
         for (uint e = 0; e < experts; ++e) {
@@ -1428,7 +1428,7 @@ static inline void moe_verify_phase1_experts_impl(
     device const bfloat* uS_row = uS + uint(f) * n_groups;
     device const bfloat* uB_row = uB + uint(f) * n_groups;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
     for (uint blk = 0; blk < full_blocks; ++blk) {
         const uint byte_base = blk * 128u + lane * 4u;
@@ -1635,7 +1635,7 @@ kernel void moe_verify_down_experts(
     device const bfloat* s_row = dS + uint(d) * n_groups;
     device const bfloat* b_row = dB + uint(d) * n_groups;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = n_groups / groups_per_block;
     for (uint blk = 0; blk < full_blocks; ++blk) {
         const uint byte_base = blk * 128u + lane * 4u;
@@ -1732,7 +1732,7 @@ static inline void moe_verify_down_experts_rows(
     const uint n_groups = N / G;
     const uint row_bytes = N / 2;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     const uint full_blocks = min(n_groups / groups_per_block, kMoEVerifyDownMaxBlocks);
     const uint tail_start = full_blocks * groups_per_block;
     const uint tail = min(n_groups - tail_start, kMoEVerifyDownMaxTail);
@@ -1860,7 +1860,7 @@ kernel void moe_verify_down_experts_r8_b2(
     const uint n_groups = FF / G;
     const uint row_bytes = FF / 2u;
     const uint groups_per_block = 256u / G;
-    const uint lane_shift = (G == 64u) ? 3u : ((G == 32u) ? 2u : 1u);
+    const uint lane_shift = quant_group_lane_shift(G);
     for (uint i = 0; i < P; ++i) {
         if (i >= count) continue;
         device const half* x = acts + (first + i) * FF;

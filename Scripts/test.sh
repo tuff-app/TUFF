@@ -36,6 +36,7 @@ script_directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$script_directory/.."
 
 ruby Scripts/check_brand_assets.rb
+python3 Scripts/check_metal_function_constants.py
 
 # SwiftPM does not add the developer Frameworks directory to the compiler's
 # import search paths when the active toolchain is Command Line Tools. Tests

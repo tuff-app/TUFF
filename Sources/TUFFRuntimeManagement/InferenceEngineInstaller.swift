@@ -17,7 +17,23 @@ public struct InferenceEngineHTTPTransport: InferenceEngineDownloadTransport {
         "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
     ]
 
+    /// Attempts per download. Each attempt opens a fresh ephemeral session, so a
+    /// connection that stalled (seen behind some VPNs and hotspots) isn't reused.
+    public static let attempts = 3
+
     public init() {}
+
+    /// Errors a fresh connection can plausibly get past.
+    public static func isTransient(_ error: any Error) -> Bool {
+        guard let error = error as? URLError else { return false }
+        switch error.code {
+        case .timedOut, .networkConnectionLost, .cannotConnectToHost,
+             .dnsLookupFailed, .cannotFindHost, .secureConnectionFailed:
+            return true
+        default:
+            return false
+        }
+    }
 
     public static func permits(_ url: URL) -> Bool {
         url.scheme?.lowercased() == "https" && url.user == nil && url.password == nil
@@ -30,6 +46,21 @@ public struct InferenceEngineHTTPTransport: InferenceEngineDownloadTransport {
               maximumBytes <= InferenceEngineArchive.maximumArchiveBytes else {
             throw InferenceEngineDownloadError.unsupportedURL
         }
+        var attempt = 1
+        while true {
+            do {
+                return try await downloadOnce(from: url, maximumBytes: maximumBytes)
+            } catch {
+                guard attempt < Self.attempts, Self.isTransient(error), !Task.isCancelled else {
+                    throw error
+                }
+                try await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000)
+                attempt += 1
+            }
+        }
+    }
+
+    private func downloadOnce(from url: URL, maximumBytes: UInt64) async throws -> URL {
         try Task.checkCancellation()
         let delegate = EngineDownloadDelegate(maximumBytes: maximumBytes)
         let configuration = URLSessionConfiguration.ephemeral
