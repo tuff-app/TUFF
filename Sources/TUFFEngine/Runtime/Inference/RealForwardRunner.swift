@@ -31,6 +31,19 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     /// This runner's copy of the switch above, so a test can compare both
     /// settings in one process.
     var decodeSharedEncoderEnabled = RealForwardRunner.decodeSharedEncoder
+    static let hizErken = ProcessInfo.processInfo.environment["TUFF_HIZ_ERKEN"] ?? "4"
+    var commitsSharedEarly = ["1", "2", "3", "4"].contains(RealForwardRunner.hizErken)
+    var defersLookaheadRouter = ["2", "3", "4"].contains(RealForwardRunner.hizErken)
+    let speculatesRouted = ["3", "4"].contains(RealForwardRunner.hizErken)
+    let plansAfterNextCommit = RealForwardRunner.hizErken == "4"
+    struct RoutedGuess {
+        let layer: Int
+        let experts: [Int]
+        let ready: [UInt32]
+        let buffers: [MTLBuffer]
+    }
+    private lazy var guessActs: MTLBuffer = ctx.device.makeBuffer(length: moeActs.length, options: .storageModeShared)!
+    private lazy var guessSlots: MTLBuffer = ctx.device.makeBuffer(length: moeHitActiveSlots.length, options: .storageModeShared)!
     /// See `RMSNorm.residualAddFusedEnabled`.
     var residualAddFusedEnabled: Bool {
         get { rms.residualAddFusedEnabled }
@@ -4778,6 +4791,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             totalCb2Nanos &+= pending.encodeAndCommitNanos
         }
 
+        var routedGuess: RoutedGuess?
+        var deferredLookahead: (() throws -> Void)?
         func writeActiveSlots(_ slots: [UInt32], into buffer: MTLBuffer) {
             let ptr = buffer.contents().assumingMemoryBound(to: UInt32.self)
             for i in 0..<slots.count { ptr[i] = slots[i] }
@@ -5385,7 +5400,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             // read that was registered but not yet started, so no drain can
             // wait on it forever.
             defer { fireLookahead() }
-            func encodeLookaheadRouter(targetLayer: Int, indicesBuf: MTLBuffer, weightsBuf: MTLBuffer) throws -> Bool {
+            func encodeLookaheadRouter(into cb: MTLCommandBuffer, targetLayer: Int, indicesBuf: MTLBuffer, weightsBuf: MTLBuffer) throws -> Bool {
                 guard targetLayer < cfg.numLayers,
                       let nextRouter = try? model.router(layer: targetLayer) else { return false }
                 if let flintRouter {
@@ -5433,12 +5448,47 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 }
                 return true
             }
-            if lookahead.enabled, !model.stagesDenseLayers {
+            let defersLookahead = defersLookaheadRouter && commitsSharedEarly && usesHyperConnections
+                && sharedProj != nil && lookahead.enabled && !lookahead.staged && !model.stagesDenseLayers
+            if lookahead.enabled, !model.stagesDenseLayers, !defersLookahead {
                 lookaheadEncoded = try encodeLookaheadRouter(
-                    targetLayer: L + 1, indicesBuf: lookaheadIndices, weightsBuf: lookaheadWeights)
+                    into: cb, targetLayer: L + 1, indicesBuf: lookaheadIndices, weightsBuf: lookaheadWeights)
             }
             cb.commit()
+            inflightLayerCBs.append(cb)
             let tWait = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            try deferredLookahead?()
+            deferredLookahead = nil
+            var earlySharedCB: MTLCommandBuffer?
+            var usedGuess: RoutedGuess?
+            if commitsSharedEarly, usesHyperConnections, let sharedProj {
+                let early = ctx.queue.makeCommandBuffer()!
+                encodeSharedBranch(into: early, projections: sharedProj)
+                if defersLookahead {
+                    lookaheadEncoded = try encodeLookaheadRouter(
+                        into: early, targetLayer: L + 1,
+                        indicesBuf: lookaheadIndices, weightsBuf: lookaheadWeights)
+                }
+                if let guess = routedGuess, guess.layer == L, !guess.ready.isEmpty {
+                    writeActiveSlots(guess.ready, into: guessSlots)
+                    moe.encodeRoutedPersistentPhase1SubsetU16Load(
+                        commandBuffer: early,
+                        routedArgBuffer: moe.makeGuessArgumentBuffer(
+                            routedBlobs: guess.buffers, topK: UInt32(cfg.topKExperts)),
+                        routedBlobs: guess.buffers,
+                        routedOffsets: model.routedExpertOffsets(layer: L),
+                        x: ffnInput, acts: guessActs,
+                        activeSlots: guessSlots, activeSlotIndices: guess.ready,
+                        activeCount: UInt32(guess.ready.count),
+                        d: D, f: FmoE, topK: UInt32(cfg.topKExperts),
+                        bitWidths: model.routedExpertBitWidths(layer: L))
+                    usedGuess = guess
+                }
+                routedGuess = nil
+                early.commit()
+                inflightLayerCBs.append(early)
+                earlySharedCB = early
+            }
             waitUntilCompleted(cb)
             let waitNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tWait
             if let pending = pendingRoutedCommand {
@@ -5491,15 +5541,24 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 // turns a poor predictor off.
                 lookahead.pending = ExpertLookahead.Pending(layer: L + 1, experts: predicted,
                                                             reads: nil)
-            } else if lookaheadEncoded {
+            }
+            func planLookahead() throws {
                 func readPredicted(_ buf: MTLBuffer) -> [Int] {
                     let ptr = buf.contents().bindMemory(to: UInt32.self, capacity: cfg.topKExperts)
                     return (0..<cfg.topKExperts).map { min(Int(ptr[$0]), cfg.numExperts - 1) }
                 }
                 var reads: [(operation: @Sendable () throws -> Void, group: DispatchGroup)] = []
                 func planPrefetch(layer target: Int, experts predicted: [Int]) throws -> DispatchGroup? {
-                    guard let plan = try model.planRoutedExperts(layer: target, experts: predicted, purpose: .prefetch),
-                          !plan.misses.isEmpty else { return nil }
+                    guard let plan = try model.planRoutedExperts(layer: target, experts: predicted, purpose: .prefetch) else { return nil }
+                    if speculatesRouted, defersLookahead, predicted.count == cfg.topKExperts,
+                       try model.routedExpertStreamer(layer: target).mapsExperts {
+                        let missing = Set(plan.misses)
+                        routedGuess = RoutedGuess(
+                            layer: target, experts: predicted,
+                            ready: predicted.indices.filter { !missing.contains($0) }.map { UInt32($0) },
+                            buffers: try model.routedExpertBuffers(for: plan).map { $0.buffer })
+                    }
+                    guard !plan.misses.isEmpty else { return nil }
                     let group = DispatchGroup()
                     group.enter()
                     reads.append((try model.expertPrefetchOperation(plan: plan), group))
@@ -5529,6 +5588,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 }
                 if let observedGroup { try decodeLookaheadObserver?(observedGroup) }
             }
+            if lookaheadEncoded, !lookahead.staged, !defersLookahead { try planLookahead() }
 
             let routedOffsets = model.routedExpertOffsets(layer: L)
             let routedBitWidths = model.routedExpertBitWidths(layer: L)
@@ -5558,6 +5618,32 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     phase1HitSlots.append(UInt32(slot))
                 }
                 phase1MissSlots = plan.misses.map { UInt32($0) }
+            }
+            var guessed: [(from: Int, to: Int)] = []
+            if let usedGuess, plannedFetch != nil {
+                for slot in usedGuess.ready {
+                    if let to = experts.firstIndex(of: usedGuess.experts[Int(slot)]) {
+                        guessed.append((Int(slot), to))
+                    }
+                }
+                let done = Set(guessed.map { UInt32($0.to) })
+                phase1HitSlots.removeAll { done.contains($0) }
+                phase1MissSlots.removeAll { done.contains($0) }
+            }
+            var slotOrder = Array(0..<cfg.topKExperts)
+            if !guessed.isEmpty {
+                var free = Array(Set(slotOrder).subtracting(guessed.map(\.from))).sorted()
+                let places = Dictionary(uniqueKeysWithValues: guessed.map { ($0.to, $0.from) })
+                slotOrder = slotOrder.map { places[$0] ?? free.removeFirst() }
+                phase1HitSlots = phase1HitSlots.map { UInt32(slotOrder[Int($0)]) }
+                phase1MissSlots = phase1MissSlots.map { UInt32(slotOrder[Int($0)]) }
+            }
+            let routedActs = guessed.isEmpty ? moeActs : guessActs
+            func placed(_ buffers: [MTLBuffer]) -> [MTLBuffer] {
+                guard !guessed.isEmpty else { return buffers }
+                var result = buffers
+                for (rank, slot) in slotOrder.enumerated() { result[slot] = buffers[rank] }
+                return result
             }
             func encodeRoutedPhase1Full(
                 _ cb: MTLCommandBuffer,
@@ -5589,7 +5675,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     routedBlobs: routedBufs,
                     routedOffsets: routedOffsets,
                     x: ffnInput,
-                    acts: moeActs,
+                    acts: routedActs,
                     activeSlots: activeSlots,
                     activeSlotIndices: activeSlotIndices,
                     activeCount: activeCount,
@@ -5600,20 +5686,20 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
 
             // Cache-hit work and the shared expert use the same input and
             // can share a submission while the missing experts are read.
-            let sharedCB: MTLCommandBuffer? = (sharedProj != nil)
+            let sharedCB: MTLCommandBuffer? = (sharedProj != nil && earlySharedCB == nil)
                 ? ctx.queue.makeCommandBuffer()!
                 : nil
             if let plan = plannedFetch,
-               plan.hits > 0,
+               !phase1HitSlots.isEmpty,
                !plan.misses.isEmpty {
                 let plannedBlobs = try model.routedExpertBuffers(for: plan)
-                phase1HitSplitRoutedBufs = plannedBlobs.map { $0.buffer }
+                phase1HitSplitRoutedBufs = placed(plannedBlobs.map { $0.buffer })
                 // The router readback above has drained the previous layer,
                 // so its argument storage is safe to reuse for both subsets.
                 phase1HitSplitArgBuf = moe.makeReusedRoutedArgumentBuffer(
                     routedBlobs: phase1HitSplitRoutedBufs,
                     topK: topK)
-                if let argBuf = phase1HitSplitArgBuf, plan.hits > 0, !plan.misses.isEmpty {
+                if let argBuf = phase1HitSplitArgBuf {
                     writeActiveSlots(phase1HitSlots, into: moeHitActiveSlots)
                     let cb = sharedCB ?? ctx.queue.makeCommandBuffer()!
                     encodeRoutedPhase1Subset(
@@ -5739,7 +5825,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             stagedIssue = nil
             let layerIo = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tIoStart
             totalIoNanos &+= layerIo
-            let routedBufs = blobs.map { $0.buffer }
+            let routedBufs = placed(blobs.map { $0.buffer })
             let tCb2Start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             let gTail: (MTLCommandBuffer) -> Void
             if cfg.ffnSandwichNorms {
@@ -5788,21 +5874,20 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 }
             }
             let routedCB = ctx.queue.makeCommandBuffer()!
-            let splitArgBuf = phase1HitSplitArgBuf != nil && !phase1MissSlots.isEmpty
-                ? phase1HitSplitArgBuf
-                : nil
+            let splitArgBuf = phase1HitSplitArgBuf
+            let remaining = splitArgBuf != nil ? phase1MissSlots : phase1HitSlots + phase1MissSlots
             let argBuf = splitArgBuf ?? moe.makeReusedRoutedArgumentBuffer(
                 routedBlobs: routedBufs,
                 topK: topK)
-            if splitArgBuf != nil {
-                writeActiveSlots(phase1MissSlots, into: moeMissActiveSlots)
+            if splitArgBuf != nil || !guessed.isEmpty {
+                writeActiveSlots(remaining, into: moeMissActiveSlots)
                 encodeRoutedPhase1Subset(
                     routedCB,
                     argBuf: argBuf,
                     routedBufs: routedBufs,
                     activeSlots: moeMissActiveSlots,
-                    activeSlotIndices: phase1MissSlots,
-                    activeCount: UInt32(phase1MissSlots.count))
+                    activeSlotIndices: remaining,
+                    activeCount: UInt32(remaining.count))
             } else {
                 encodeRoutedPhase1Full(routedCB,
                                        argBuf: argBuf,
@@ -5812,7 +5897,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                    routedArgBuffer: argBuf,
                                                    routedBlobs: routedBufs,
                                                    routedOffsets: routedOffsets,
-                                                   acts: moeActs,
+                                                   acts: routedActs,
+                                                   slotOrder: slotOrder.map { UInt32($0) },
                                                    routingWeights: outWeights,
                                                    residual: (!cfg.ffnSandwichNorms && cfg.hasSharedExpert)
                                                        ? h1Buf : zeroResidual,
@@ -5822,12 +5908,25 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                    topK: topK, bitWidths: routedBitWidths)
             gTail(routedCB)
             routedCB.commit()
+            if defersLookahead, lookaheadEncoded, let earlySharedCB {
+                func finishLookahead() throws {
+                    defer { fireLookahead() }
+                    waitUntilCompleted(earlySharedCB)
+                    try checkCommandBufferError(earlySharedCB)
+                    try planLookahead()
+                }
+                if plansAfterNextCommit {
+                    deferredLookahead = finishLookahead
+                } else {
+                    try finishLookahead()
+                }
+            }
             precondition(pendingRoutedCommand == nil,
                          "routed command-buffer pipeline drained before queuing the next layer")
             inflightLayerCBs.removeAll(keepingCapacity: true)
             pendingRoutedCommand = PendingRoutedCommand(
                 cb: routedCB,
-                sharedCB: sharedCB,
+                sharedCB: earlySharedCB ?? sharedCB,
                 phase1HitCB: phase1HitCB,
                 encodeAndCommitNanos: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb2Start)
             continue
