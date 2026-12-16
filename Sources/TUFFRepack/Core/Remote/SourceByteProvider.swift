@@ -297,7 +297,11 @@ public final class HTTPRangeSourceByteProvider: SourceByteProvider, Sendable {
             guard scratch.count >= alignment, remaining.isMultiple(of: transform.sourceAlignment) else {
                 throw RepackError.configurationInvalid(detail: "conversion tile is not aligned")
             }
-            let count = min(Int(remaining), scratch.count) / alignment * alignment
+            let capacity = transform.maximumSourceBytes(fitting: scratch.count)
+            let count = min(Int(remaining), capacity) / alignment * alignment
+            guard count > 0 else {
+                throw RepackError.configurationInvalid(detail: "conversion tile is too small")
+            }
             try Posix.preadAll(
                 fd: sourceFD,
                 path: sourcePath,

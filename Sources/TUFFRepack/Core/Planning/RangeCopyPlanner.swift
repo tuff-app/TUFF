@@ -23,6 +23,8 @@ public enum RangeCopyTransform: UInt8, Sendable, Equatable {
     /// the scales and biases stay as they were.
     case q4LowNibblesToQ8 = 12
     case q4HighNibblesToQ8 = 13
+    case q3ToQ4 = 14
+    case q3ToQ8 = 15
 
     public var sourceAlignment: UInt64 {
         switch self {
@@ -30,6 +32,7 @@ public enum RangeCopyTransform: UInt8, Sendable, Equatable {
         case .fp32ToBF16: 4
         case .fp16ToBF16, .fp16SymmetricBias, .bf16NormPlusOne, .bf16NormMinusOne: 2
         case .q4LowNibblesToQ8, .q4HighNibblesToQ8: 4
+        case .q3ToQ4, .q3ToQ8: 3
         case .bf16Q4Weights, .bf16Q4Scales, .bf16Q4Biases: 64
         case .bf16Q8Weights, .bf16Q8Scales, .bf16Q8Biases: 128
         }
@@ -39,12 +42,18 @@ public enum RangeCopyTransform: UInt8, Sendable, Equatable {
         case .identity: 1
         case .fp32ToBF16, .fp16ToBF16, .fp16SymmetricBias, .bf16NormPlusOne, .bf16NormMinusOne: 2
         case .q4LowNibblesToQ8, .q4HighNibblesToQ8: 4
+        case .q3ToQ4: 4
+        case .q3ToQ8: 8
         case .bf16Q4Weights: 16
         case .bf16Q8Weights: 64
         case .bf16Q4Scales, .bf16Q4Biases, .bf16Q8Scales, .bf16Q8Biases: 2
         }
     }
     func outputBytes(_ sourceBytes: UInt64) -> UInt64 { sourceBytes / sourceAlignment * outputUnit }
+    func maximumSourceBytes(fitting capacity: Int) -> Int {
+        let bytes = UInt64(capacity)
+        return Int(min(bytes, bytes / outputUnit * sourceAlignment))
+    }
     public func destinationSize(sourceBytes: UInt64, name: String) throws -> UInt64 {
         guard sourceBytes.isMultiple(of: sourceAlignment) else {
             throw RepackError.configurationInvalid(detail: "conversion \(name) is not aligned to \(sourceAlignment) source bytes")
@@ -174,6 +183,13 @@ public enum RangeCopyPlanner {
                                                 transform: transform))
                     }
                 }
+            } else if let transform = entry.widensThreeBit {
+                copies.append(RangeCopy(shardID: entry.sourceWeight.shardPath,
+                                        sourceOffset: entry.sourceWeight.absoluteOffset,
+                                        size: entry.sourceWeight.sizeBytes,
+                                        destinationPath: repackPlan.resident.path,
+                                        destinationOffset: entry.fileOffset,
+                                        transform: transform))
             } else {
             copies.append(RangeCopy(shardID: entry.sourceWeight.shardPath,
                                     sourceOffset: entry.sourceWeight.absoluteOffset,
@@ -219,17 +235,18 @@ public enum RangeCopyPlanner {
         // row-interleaved layout would need.
         if let table = repackPlan.ngramTable {
             for shard in table.shards {
-                for (source, destination) in [
-                    (shard.sourceWeight, shard.weightOffset),
-                    (shard.sourceScales, shard.scaleOffset),
-                    (shard.sourceBiases, shard.biasOffset),
+                for (source, destination, transform) in [
+                    (shard.sourceWeight, shard.weightOffset, shard.weightTransform),
+                    (shard.sourceScales, shard.scaleOffset, RangeCopyTransform.identity),
+                    (shard.sourceBiases, shard.biasOffset, RangeCopyTransform.identity),
                 ] {
                     copies.append(RangeCopy(
                         shardID: source.shardPath,
                         sourceOffset: source.absoluteOffset,
                         size: source.sizeBytes,
                         destinationPath: table.path,
-                        destinationOffset: destination))
+                        destinationOffset: destination,
+                        transform: transform))
                 }
             }
         }
