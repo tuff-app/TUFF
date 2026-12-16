@@ -20,6 +20,7 @@ private final class ForegroundAppDelegate: NSObject, NSApplicationDelegate {
             Self.model?.flushPendingSettings()
             Self.model?.releaseAllAttachments()
             Self.model?.stopSandboxWhenQuitting()
+            Self.model?.shutdownMCPServers()
         }
     }
 
@@ -133,6 +134,7 @@ struct TUFFMacApp: App {
                 // from disk in init, and loadModelAtLaunchIfEnabled ignores a
                 // model that is missing or already busy.
                 .task {
+                    Task { await model.refreshMCPServers() }
                     model.prepareSandboxAtLaunch()
                     if loadModelRequested {
                         model.loadModel()

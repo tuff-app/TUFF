@@ -126,6 +126,20 @@ struct RootView: View {
             if let renameTarget { model.renameConversation(renameTarget, to: renameText) }
             renameTarget = nil
         }
+        .alert("Allow MCP tool?",
+               isPresented: Binding(
+                   get: { model.mcpApprovalRequest != nil },
+                   set: { presented in if !presented, model.mcpApprovalRequest != nil {
+                       model.answerMCPApproval(.deny)
+                   } }),
+               presenting: model.mcpApprovalRequest) { request in
+            Button("Deny", role: .cancel) { model.answerMCPApproval(.deny) }
+                .keyboardShortcut(.defaultAction)
+            Button("Allow once") { model.answerMCPApproval(.allowOnce) }
+            Button("Always allow this tool") { model.answerMCPApproval(.alwaysAllow) }
+        } message: { request in
+            Text("\(request.server) wants to run \(request.originalName) with arguments:\n\(request.displayArgumentsText)")
+        }
         .tuffConfirm("Delete \u{201C}\(deletionTarget?.title ?? "")\u{201D}?",
                      isPresented: deletionDialogIsPresented,
                      message: "This chat is removed from this Mac and can't be restored.",
