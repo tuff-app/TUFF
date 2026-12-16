@@ -19,6 +19,8 @@ import TUFFInferenceTypes
 /// results in call order, which is the order TUFF and its clients send them.
 enum Qwen4Prompt {
     /// The template line that identifies a Qwen 4 chat template.
+    static let detectionMarker = "Supported efforts are xhigh, high, low and off"
+
     static let templateMarker = "Reasoning effort is set to "
 
     static func effort(_ reasoning: ChatReasoning, level: ModelReasoningEffort?) -> String {
