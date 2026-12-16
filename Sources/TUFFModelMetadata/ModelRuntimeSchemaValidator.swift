@@ -118,9 +118,11 @@ public enum ModelRuntimeSchemaValidator {
         func affineSizes(rows: Int,
                          columns: Int,
                          slot: ManifestQuantSlot,
+                         routed: Bool = false,
                          field: String) throws -> (shape: (UInt32, UInt32), weight: UInt64, aux: UInt64) {
             let shape = try dimensions(rows, columns, field: field)
-            guard slot.weightBits == 4 || slot.weightBits == 8 || (isPrism && slot.weightBits == 2),
+            guard slot.weightBits == 4 || slot.weightBits == 8 || (isPrism && slot.weightBits == 2)
+                    || (routed && [2, 3, 5, 6].contains(slot.weightBits)),
                   slot.effectiveGroupSize > 0,
                   columns % slot.effectiveGroupSize == 0 else {
                 throw ModelError.indexCorrupt(detail: "\(field) has unsupported affine quantization")
@@ -501,7 +503,7 @@ public enum ModelRuntimeSchemaValidator {
                     scheme: quant.routedExpert.scheme, scaleType: quant.routedExpert.scaleType,
                     biasType: quant.routedExpert.biasType, groupSize: quant.routedExpert.groupSize)
                 let sizes = try affineSizes(
-                    rows: rows, columns: columns, slot: routedSlot,
+                    rows: rows, columns: columns, slot: routedSlot, routed: config.family != .flint,
                     field: "routed layer \(layer.layer) \(role)")
                 let expectedRoles: [(String, String, [UInt32], Int?, UInt64, UInt64)] = [
                     (role, "U32", [sizes.shape.0, sizes.shape.1],

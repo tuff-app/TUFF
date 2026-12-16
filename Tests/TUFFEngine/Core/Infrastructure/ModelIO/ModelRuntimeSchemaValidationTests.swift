@@ -197,6 +197,96 @@ import Testing
         }
     }
 
+    @Test func rejectsFlintLowBitGateOverride() throws {
+        let manifest = try loadToy().manifest
+        let index = flintResidentIndex()
+        for bits in [4, 8] {
+            try Model.validateRuntimeSchema(
+                residentIndex: index, layout: flintLayout(gateBits: bits),
+                manifest: manifest, config: .flint40B)
+        }
+        for bits in [2, 3, 5, 6] {
+            #expect {
+                try Model.validateRuntimeSchema(
+                    residentIndex: index, layout: flintLayout(gateBits: bits),
+                    manifest: manifest, config: .flint40B)
+            } throws: { "\($0)".contains("gate has unsupported affine quantization") }
+        }
+    }
+
+    private func flintResidentIndex() -> ResidentIndex {
+        let config = ArchConfig.flint40B
+        let hidden = config.hiddenSize
+        var entries: [String: ResidentIndexEntry] = [:]
+        func bf16(_ name: String, _ count: Int) {
+            entries[name] = ResidentIndexEntry(
+                name: name, dtype: 1, fileOffset: 0, sizeBytes: UInt64(count * 2),
+                shape: (UInt32(count), 0, 0, 0),
+                scaleOffset: 0, scaleSize: 0, biasOffset: 0, biasSize: 0)
+        }
+        func int4(_ name: String, _ rows: Int, _ columns: Int) {
+            let aux = UInt64(rows * columns / 64 * 2)
+            entries[name] = ResidentIndexEntry(
+                name: name, dtype: 0, fileOffset: 0, sizeBytes: UInt64(rows * columns / 2),
+                shape: (UInt32(rows), UInt32(columns), 0, 0),
+                scaleOffset: 0, scaleSize: aux, biasOffset: 0, biasSize: aux)
+        }
+        int4("language_model.model.embed_tokens.weight", config.vocabSize, hidden)
+        int4("language_model.lm_head.weight", config.vocabSize, hidden)
+        bf16("language_model.model.norm.weight", hidden)
+        for layer in 0..<config.numLayers {
+            let prefix = "language_model.model.layers.\(layer)"
+            bf16("\(prefix).input_layernorm.weight", hidden)
+            bf16("\(prefix).post_attention_layernorm.weight", hidden)
+            bf16("\(prefix).self_attn.q_norm.weight", config.headDim)
+            bf16("\(prefix).self_attn.k_norm.weight", config.headDim)
+            bf16("\(prefix).self_attn.sinks", config.numHeads)
+            int4("\(prefix).self_attn.q_proj.weight", config.numHeads * config.headDim, hidden)
+            int4("\(prefix).self_attn.k_proj.weight", config.numKVHeads * config.headDim, hidden)
+            int4("\(prefix).self_attn.v_proj.weight", config.numKVHeads * config.headDim, hidden)
+            int4("\(prefix).self_attn.o_proj.weight", hidden, config.numHeads * config.headDim)
+            let mlp = layer < 2 ? "\(prefix).mlp" : "\(prefix).mlp.shared_expert"
+            let width = config.ffnIntermediateSize(layer: layer)
+            int4("\(mlp).gate_proj.weight", width, hidden)
+            int4("\(mlp).up_proj.weight", width, hidden)
+            int4("\(mlp).down_proj.weight", hidden, width)
+            if layer >= 2 { int4("\(prefix).mlp.gate.weight", config.numExperts, hidden) }
+        }
+        return ResidentIndex(
+            header: ResidentIndexHeader(
+                indexSize: 0, residentSize: 0, entryCount: UInt64(entries.count)),
+            entries: entries)
+    }
+
+    private func flintLayout(gateBits: Int) -> PackedExpertsLayout {
+        let config = ArchConfig.flint40B
+        var tensors: [String: SubTensorEntry] = [:]
+        var offset: UInt64 = 0
+        func add(_ name: String, _ size: Int, _ dtype: String, _ shape: [Int], _ bits: Int?) {
+            tensors[name] = SubTensorEntry(
+                offset: offset, size: UInt64(size), dtype: dtype,
+                shape: shape.map(UInt32.init), bits: bits)
+            offset += UInt64(size)
+        }
+        for (role, rows, columns, bits) in [
+            ("gate", config.moeIntermediateSize, config.hiddenSize, gateBits),
+            ("up", config.moeIntermediateSize, config.hiddenSize, 4),
+            ("down", config.hiddenSize, config.moeIntermediateSize, 4),
+        ] {
+            add(role, rows * columns * bits / 8, "U32", [rows, columns], bits)
+            for component in ["scales", "biases"] {
+                add("\(role)_\(component)", rows * columns / 64 * 2, "BF16",
+                    [rows, columns / 64], nil)
+            }
+        }
+        let expert = ExpertEntry(expert: 0, offset: 0, size: offset, subTensors: tensors)
+        return PackedExpertsLayout(
+            expertStride: offset, numLayers: config.numLayers, expertsPerLayer: 1,
+            layers: (0..<config.numLayers).map {
+                LayerLayout(layer: $0, file: "layer_\($0).bin", experts: $0 < 2 ? [] : [expert])
+            })
+    }
+
     private func loadToy() throws -> Model {
         let directory = try ModelLoaderTests.writeToySynthetic()
         let device = try #require(MTLCreateSystemDefaultDevice())

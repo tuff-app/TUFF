@@ -96,7 +96,7 @@ extension Model {
                 preconditionFailure("missing routed expert metadata for role \(role)")
             }
             let width = tensor.bits ?? manifest.quant?.routedExpert.weightBits ?? 4
-            guard width == 4 || width == 8 else {
+            guard MoEExpertBitWidths.supported.contains(UInt32(width)) else {
                 preconditionFailure("unsupported routed expert width \(width) for \(role)")
             }
             return UInt32(width)

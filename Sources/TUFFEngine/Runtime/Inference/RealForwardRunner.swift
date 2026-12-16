@@ -540,8 +540,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             weightBits: isPrism ? 4 : model.sharedExpertWeightBits,
             siluActivation: silu,
             groupSize: int4Groups)
+        let routedBits = cfg.feedForwardKind == .mixtureOfExperts && cfg.family != .flint
+            ? model.routedExpertWeightBits : 4
         if cfg.feedForwardKind == .mixtureOfExperts,
            let batchedRouted = PrefillBatchedRoutedExperts(context: context,
+                                                           bits: routedBits,
                                                            groupSize: int4Groups,
                                                            siluActivation: silu),
            batchedRouted.supports(d: cfg.hiddenSize, f: cfg.moeIntermediateSize) {
@@ -554,6 +557,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         }
         self.prefillGroupedMoE = try PrefillGroupedRoutedMoE(context: context,
                                                              siluActivation: silu,
+                                                             bits: routedBits,
                                                              groupSize: int4Groups)
         self.prefillMoE = try PrefillMoE(context: context)
         self.prefillLayerTail = try PrefillLayerTail(context: context)

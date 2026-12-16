@@ -755,12 +755,93 @@ static inline float2 moe_int4_gate_up_rows_simd_dev_vec_u16load(
 
 struct ExpertBitWidths { uint gate; uint up; uint down; };
 
+template <uint Bits> struct MoELowBitWord { typedef ulong type; };
+template <> struct MoELowBitWord<2u> { typedef uint type; };
+template <> struct MoELowBitWord<3u> { typedef uint type; };
+
+template <uint Bits, typename W>
+static inline float moe_lowbit_dot8(W w, float4 a, float4 b) {
+    constexpr uint mask = (1u << Bits) - 1u;
+    float d = fma(float(uint(w) & mask), a.x, 0.0f);
+    d = fma(float(uint(w >> Bits) & mask), a.y, d);
+    d = fma(float(uint(w >> (2u * Bits)) & mask), a.z, d);
+    d = fma(float(uint(w >> (3u * Bits)) & mask), a.w, d);
+    d = fma(float(uint(w >> (4u * Bits)) & mask), b.x, d);
+    d = fma(float(uint(w >> (5u * Bits)) & mask), b.y, d);
+    d = fma(float(uint(w >> (6u * Bits)) & mask), b.z, d);
+    return fma(float(uint(w >> (7u * Bits)) & mask), b.w, d);
+}
+
+template <uint Bits>
+static inline float moe_lowbit_dot16(device const uint8_t* codes, float4 xa, float4 xb,
+                                     float4 xc, float4 xd) {
+    typedef typename MoELowBitWord<Bits>::type W;
+    constexpr uint per_word = sizeof(W) / 2u;
+    device const ushort* p = (device const ushort*)codes;
+    W w0 = 0, w1 = 0;
+    for (uint i = 0; i < Bits; ++i) {
+        if (i < per_word) w0 |= W(p[i]) << (16u * i);
+        else w1 |= W(p[i]) << (16u * (i - per_word));
+    }
+    const W hi = (w0 >> (8u * Bits)) | (w1 << (8u * sizeof(W) - 8u * Bits));
+    return moe_lowbit_dot8<Bits>(w0, xa, xb) + moe_lowbit_dot8<Bits>(hi, xc, xd);
+}
+
+static inline bool moe_lowbit_rows_fit(uint bits, uint N) {
+    return (bits == 2u || bits == 3u || bits == 5u || bits == 6u)
+        && (N & 511u) == 0u && (quant_group_size() & 15u) == 0u;
+}
+
+template <uint Bits, uint Rows, typename Activation>
+static inline float2 moe_lowbit_rows(device const uint8_t* W0, device const bfloat* S0,
+    device const bfloat* B0, device const uint8_t* W1, device const bfloat* S1,
+    device const bfloat* B1, device const Activation* x, uint row, uint N, uint lane) {
+    const uint G = quant_group_size();
+    const uint row_bytes = N * Bits / 8u, groups = N / G;
+    W0 += row * row_bytes; S0 += row * groups; B0 += row * groups;
+    W1 += row * row_bytes; S1 += row * groups; B1 += row * groups;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint blk = 0; blk < N / 512u; ++blk) {
+        const uint elem = blk * 512u + lane * 16u;
+        const uint g = elem / G;
+        const uint byte = elem / 8u * Bits;
+        const float4 xa = float4(*(device const vec<Activation, 4>*)(x + elem));
+        const float4 xb = float4(*(device const vec<Activation, 4>*)(x + elem + 4u));
+        const float4 xc = float4(*(device const vec<Activation, 4>*)(x + elem + 8u));
+        const float4 xd = float4(*(device const vec<Activation, 4>*)(x + elem + 12u));
+        const float4 s4 = xa + xb + xc + xd;
+        const float sum = s4.x + s4.y + s4.z + s4.w;
+        const float dot0 = moe_lowbit_dot16<Bits>(W0 + byte, xa, xb, xc, xd);
+        acc0 = fma(float(B0[g]), sum, fma(float(S0[g]), dot0, acc0));
+        if (Rows == 2u) {
+            const float dot1 = moe_lowbit_dot16<Bits>(W1 + byte, xa, xb, xc, xd);
+            acc1 = fma(float(B1[g]), sum, fma(float(S1[g]), dot1, acc1));
+        }
+    }
+    return float2(simd_sum(acc0), Rows == 2u ? simd_sum(acc1) : 0.0f);
+}
+
+template <uint Rows, typename Activation>
+static inline float2 moe_lowbit_rows_any(uint bits, device const uint8_t* W0, device const bfloat* S0,
+    device const bfloat* B0, device const uint8_t* W1, device const bfloat* S1,
+    device const bfloat* B1, device const Activation* x, uint row, uint N, uint lane) {
+    switch (bits) {
+    case 2u: return moe_lowbit_rows<2u, Rows>(W0, S0, B0, W1, S1, B1, x, row, N, lane);
+    case 3u: return moe_lowbit_rows<3u, Rows>(W0, S0, B0, W1, S1, B1, x, row, N, lane);
+    case 5u: return moe_lowbit_rows<5u, Rows>(W0, S0, B0, W1, S1, B1, x, row, N, lane);
+    default: return moe_lowbit_rows<6u, Rows>(W0, S0, B0, W1, S1, B1, x, row, N, lane);
+    }
+}
+
 // MLX U32 packing is little-endian: its bytes are the same consecutive
 // nibbles/bytes consumed here, independent of the stored integer dtype.
 template <typename Activation>
 static inline float moe_affine_row(device const uint8_t* W, device const bfloat* S,
     device const bfloat* B, device const Activation* x, uint row, uint N,
     uint lane, uint bits) {
+    if (moe_lowbit_rows_fit(bits, N)) {
+        return moe_lowbit_rows_any<1u>(bits, W, S, B, W, S, B, x, row, N, lane).x;
+    }
     const uint G = quant_group_size();
     const uint groups = N / G;
     device const uint8_t* weights = W + row * (N * bits / 8u);
@@ -786,8 +867,7 @@ static inline float moe_affine_row(device const uint8_t* W, device const bfloat*
     for (uint group = 0; group < groups; ++group) {
         for (uint i = lane; i < G; i += 32u) {
             const uint element = group * G + i;
-            const uint q = bits == 8u ? uint(weights[element])
-                : ((uint(weights[element / 2u]) >> (4u * (element & 1u))) & 15u);
+            const uint q = affine_code(weights, element, bits);
             const float v = float(x[element]);
             sum = fma(fma(float(scales[group]), float(q), float(biases[group])), v, sum);
         }
@@ -801,6 +881,9 @@ static inline float2 moe_gate_up_rows(device const uint8_t* gW, device const bfl
     constant ExpertBitWidths& widths) {
     if (widths.gate == 4u && widths.up == 4u) {
         return moe_int4_gate_up_rows_simd_dev_vec_u16load(gW, gS, gB, uW, uS, uB, x, row, N, lane);
+    }
+    if (widths.gate == widths.up && moe_lowbit_rows_fit(widths.gate, N)) {
+        return moe_lowbit_rows_any<2u>(widths.gate, gW, gS, gB, uW, uS, uB, x, row, N, lane);
     }
     return float2(moe_affine_row(gW, gS, gB, x, row, N, lane, widths.gate),
                   moe_affine_row(uW, uS, uB, x, row, N, lane, widths.up));

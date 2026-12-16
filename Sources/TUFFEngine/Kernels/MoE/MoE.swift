@@ -31,12 +31,14 @@ public struct MoEExpertOffsets {
 
 /// Affine packed widths for the three projections in one routed layer.
 struct MoEExpertBitWidths {
+    static let supported: Set<UInt32> = [2, 3, 4, 5, 6, 8]
+
     let gate: UInt32
     let up: UInt32
     let down: UInt32
 
     init(gate: UInt32 = 4, up: UInt32 = 4, down: UInt32 = 4) {
-        precondition([4, 8].contains(gate) && [4, 8].contains(up) && [4, 8].contains(down))
+        precondition([gate, up, down].allSatisfy { Self.supported.contains($0) })
         self.gate = gate
         self.up = up
         self.down = down

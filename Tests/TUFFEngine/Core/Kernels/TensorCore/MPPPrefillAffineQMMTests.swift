@@ -21,6 +21,8 @@ import TUFFValidationSupport
         (4, 64, 5, 70, 192),
         (8, 64, 8, 45, 192),
         (4, 32, 3, 33, 128),
+        (2, 64, 70, 45, 192), (3, 64, 70, 45, 192), (5, 32, 70, 45, 192), (6, 64, 70, 45, 192),
+        (3, 32, 16, 45, 192), (5, 64, 33, 64, 192), (2, 32, 5, 70, 192), (6, 32, 3, 33, 128),
     ])
     func matchesTheCPUReference(_ c: (Int, Int, Int, Int, Int)) throws {
         let (bits, group, m, n, k) = c
@@ -40,11 +42,11 @@ import TUFFValidationSupport
         for i in packed.indices { packed[i] = UInt8(truncatingIfNeeded: i &* 37 &+ 0x29) }
         var scales = [UInt16](repeating: 0, count: n * groups)
         var biases = [UInt16](repeating: 0, count: n * groups)
-        let step: Float = bits == 4 ? 0.00025 : 0.00002
+        let step: Float = bits == 8 ? 0.00002 : 0.00025
         for row in 0..<n {
             for g in 0..<groups {
                 scales[row * groups + g] = Quantization.bf16Bits(
-                    (bits == 4 ? 0.001 : 0.0001) + Float((row + g) % 5) * step)
+                    (bits == 8 ? 0.0001 : 0.001) + Float((row + g) % 5) * step)
                 biases[row * groups + g] = Quantization.bf16Bits(
                     -0.01 + Float((row * 3 + g) % 7) * 0.002)
             }
@@ -57,13 +59,12 @@ import TUFFValidationSupport
             for row in 0..<n {
                 var acc: Float = 0
                 for kk in 0..<k {
-                    let q: Float
-                    if bits == 4 {
-                        let byte = packed[row * rowBytes + kk / 2]
-                        q = Float(kk % 2 == 0 ? byte & 0x0F : byte >> 4)
-                    } else {
-                        q = Float(packed[row * rowBytes + kk])
+                    var code = 0
+                    for b in 0..<bits {
+                        let bit = kk * bits + b
+                        code |= Int(packed[row * rowBytes + bit / 8] >> UInt8(bit % 8) & 1) << b
                     }
+                    let q = Float(code)
                     let g = row * groups + kk / group
                     // The kernel stages each dequantized weight as FP16.
                     let w = Float(Float16(q * Quantization.bf16ToFloat(scales[g])
@@ -113,7 +114,7 @@ import TUFFValidationSupport
                             scales: buffer, scalesOffset: 0,
                             biases: buffer, biasesOffset: 0,
                             x: buffer, y: buffer, m: 4, n: 4, k: 96))
-        #expect(MPPPrefillAffineQMM(context: context, bits: 3, groupSize: 64) == nil)
+        #expect(MPPPrefillAffineQMM(context: context, bits: 7, groupSize: 64) == nil)
     }
 
     /// Row counts around the 128-row blocks the wide tile serves, including
@@ -132,6 +133,7 @@ import TUFFValidationSupport
         (4, 32, 4096, 2048), (8, 32, 2048, 512),
         // N that does not fill the last 16-column tile.
         (4, 64, 1034, 1024), (8, 64, 72, 512),
+        (2, 64, 512, 2048), (3, 64, 2048, 512), (5, 32, 1034, 1024), (6, 64, 72, 512),
     ])
     func wideTileMatchesTheReferenceTilesBitForBit(_ c: (Int, Int, Int, Int)) throws {
         let (bits, group, n, k) = c
@@ -158,7 +160,7 @@ import TUFFValidationSupport
         }
         let weights = try #require(device.makeBuffer(bytes: packed, length: packed.count,
                                                      options: .storageModeShared))
-        let scaleBase: Float = bits == 4 ? 0.004 : 0.0003
+        let scaleBase: Float = bits == 8 ? 0.0003 : 0.004
         let scales = (0..<(n * groups)).map { _ in
             Quantization.bf16Bits(scaleBase * rng.uniform(0.5, 1.5))
         }
@@ -221,6 +223,7 @@ import TUFFValidationSupport
         (8, 64, 15360, 3840), (8, 64, 3840, 15360),
         (4, 32, 1034, 1024), (8, 32, 72, 512),
         (8, 64, 40, 128), (4, 64, 1034, 1024),
+        (2, 64, 512, 2048), (3, 64, 2048, 512), (5, 32, 1034, 1024), (6, 64, 72, 512),
     ])
     func rows8TileMatchesTheReferenceTilesBitForBit(_ c: (Int, Int, Int, Int)) throws {
         let (bits, group, n, k) = c
@@ -253,7 +256,7 @@ import TUFFValidationSupport
         }
         let weights = try #require(device.makeBuffer(bytes: packed, length: packed.count,
                                                      options: .storageModeShared))
-        let scaleBase: Float = bits == 4 ? 0.004 : 0.0003
+        let scaleBase: Float = bits == 8 ? 0.0003 : 0.004
         let scales = (0..<(n * groups)).map { _ in
             Quantization.bf16Bits(scaleBase * rng.uniform(0.5, 1.5))
         }

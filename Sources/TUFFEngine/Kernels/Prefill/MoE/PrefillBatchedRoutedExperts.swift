@@ -37,8 +37,8 @@ final class PrefillBatchedRoutedExperts {
     }
 
     /// Nil where the MPP path is unavailable; the per-pair kernels serve then.
-    init?(context: MetalContext, groupSize: Int, siluActivation: Bool) {
-        guard let qmm = MPPPrefillAffineQMM(context: context, bits: 4, groupSize: groupSize),
+    init?(context: MetalContext, bits: Int = 4, groupSize: Int, siluActivation: Bool) {
+        guard let qmm = MPPPrefillAffineQMM(context: context, bits: bits, groupSize: groupSize),
               let gather = try? context.pipeline("prefill_moe_gather_pair_rows"),
               let scatter = try? context.pipeline("prefill_moe_scatter_pair_rows"),
               let activation = try? context.pipeline(

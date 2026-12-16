@@ -23,6 +23,14 @@ static inline uint quant_group_size() {
                                                         : kQuantGroupSizeDefault;
 }
 
+static inline uint affine_code(device const uint8_t* row, uint index, uint bits) {
+    const uint bit = index * bits;
+    const uint shift = bit & 7u;
+    uint word = uint(row[bit >> 3]);
+    if (shift + bits > 8u) word |= uint(row[(bit >> 3) + 1u]) << 8;
+    return (word >> shift) & ((1u << bits) - 1u);
+}
+
 // Shift mapping a SIMD lane (8 values per lane, 256 per 32-lane simdgroup)
 // to its quantization group index within a 256-value block: G/8 lanes per
 // group, so 16->1, 32->2, 64->3, 128->4, 256->5.
