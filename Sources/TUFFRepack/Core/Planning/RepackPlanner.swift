@@ -626,6 +626,8 @@ enum RepackPlanner {
                 detail: "dense architecture contains routed-expert tensors")
         }
 
+        try validateRoutedBitWidths(layerPlans)
+
         let ngramTable = try planNgramTable(
             shardBases: ngramShardBases,
             registry: registry,
@@ -743,7 +745,7 @@ enum RepackPlanner {
                     throw RepackError.dtypeMismatch(name: name,
                         detail: "expected 4-bit codes to widen, got \(spec.bits)-bit")
                 }
-                let logical = logicalShape(forPackedSource: weight.shape, bits: 4)
+                let logical = try logicalShape(forPackedSource: weight.shape, bits: 4, name: name)
                 let wOff = fileCursor
                 let wSize = weight.sizeBytes * 2
                 let sOff = wOff + wSize
@@ -781,7 +783,7 @@ enum RepackPlanner {
                         detail: "expected BF16 scales/biases, got \(scales.dtype)/\(biases.dtype)")
                 }
                 let spec = IndexLoader.quantSpec(forTensor: sourceName, meta: meta)
-                let logical = logicalShape(forPackedSource: weight.shape, bits: spec.bits)
+                let logical = try logicalShape(forPackedSource: weight.shape, bits: spec.bits, name: name)
 
                 let wOff = fileCursor
                 let wSize = weight.sizeBytes
@@ -1201,7 +1203,8 @@ enum RepackPlanner {
 
             let spec = IndexLoader.quantSpec(forTensor: name, meta: meta)
             let perExpertSourceShape = Array(w.shape.dropFirst())
-            let logicalPerExpert = logicalShape(forPackedSource: perExpertSourceShape, bits: spec.bits)
+            let logicalPerExpert = try logicalShape(forPackedSource: perExpertSourceShape,
+                                                     bits: spec.bits, name: name)
             let scalesLogical = Array(s.shape.dropFirst())
             let biasesLogical = Array(b.shape.dropFirst())
 
@@ -1237,6 +1240,25 @@ enum RepackPlanner {
                              subTensors: subs)
     }
 
+    private static func validateRoutedBitWidths(_ layers: [LayerFilePlan]) throws {
+        var observed: [(layer: Int, role: String, bits: Int)] = []
+        for lp in layers {
+            for sub in lp.subTensors {
+                if let bits = sub.bitsForWeights {
+                    observed.append((lp.layerIndex, sub.role, bits))
+                }
+            }
+        }
+        guard let first = observed.first else { return }
+        let expected = first.bits
+        guard let mismatch = observed.first(where: { $0.bits != expected }) else { return }
+        throw RepackError.configurationInvalid(
+            detail: "routed expert weight bits differ across layers: "
+                + "layer \(first.layer) \(first.role)=\(first.bits) bits, "
+                + "layer \(mismatch.layer) \(mismatch.role)=\(mismatch.bits) bits; "
+                + "the manifest records one bit width for all routed experts")
+    }
+
     // MARK: - Helpers
 
     private static func ietnyDtype(_ d: SourceTensor.Dtype) -> UInt8 {
@@ -1265,11 +1287,26 @@ enum RepackPlanner {
     }
 
     /// Logical shape of a packed quantized tensor whose source is `[D0,..,Dn-1, Dn/factor]`.
-    private static func logicalShape(forPackedSource source: [UInt64], bits: Int) -> [UInt64] {
-        let factor = UInt64(32 / bits)
+    private static func logicalShape(forPackedSource source: [UInt64], bits: Int,
+                                     name: String) throws -> [UInt64] {
+        guard bits > 0 else {
+            throw RepackError.shapeMismatch(name: name,
+                detail: "invalid bit width \(bits) for packed tensor")
+        }
         guard !source.isEmpty else { return source }
+        let last = source[source.count - 1]
+        let (scaled, overflow) = last.multipliedReportingOverflow(by: 32)
+        guard !overflow else {
+            throw RepackError.shapeMismatch(name: name,
+                detail: "packed width \(last) at \(bits) bits overflows when scaled to logical width")
+        }
+        let (logical, remainder) = scaled.quotientAndRemainder(dividingBy: UInt64(bits))
+        guard remainder == 0 else {
+            throw RepackError.shapeMismatch(name: name,
+                detail: "packed width \(last) at \(bits) bits is not divisible into a whole logical width (remainder \(remainder))")
+        }
         var out = source
-        out[out.count - 1] = source[source.count - 1] * factor
+        out[out.count - 1] = logical
         return out
     }
 
