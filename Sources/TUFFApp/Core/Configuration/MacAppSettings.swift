@@ -3,6 +3,31 @@ import TUFFModelCatalog
 import TUFFInferenceTypes
 import TUFFRuntimeDescriptions
 
+public struct AppSamplingSettings: Codable, Equatable, Sendable {
+    public var temperature: Double
+    public var topKEnabled: Bool
+    public var topK: Int
+    public var topPEnabled: Bool
+    public var topP: Double
+    public var presencePenalty: Double
+
+    public init(temperature: Double, topKEnabled: Bool = true, topK: Int,
+                topPEnabled: Bool = true, topP: Double, presencePenalty: Double = 0) {
+        self.temperature = temperature
+        self.topKEnabled = topKEnabled
+        self.topK = max(1, topK)
+        self.topPEnabled = topPEnabled
+        self.topP = topP
+        self.presencePenalty = presencePenalty
+    }
+
+    var isValid: Bool {
+        temperature.isFinite && (0...2).contains(temperature) && (1...256).contains(topK)
+            && topP.isFinite && (0.01...1).contains(topP)
+            && presencePenalty.isFinite && (-2...2).contains(presencePenalty)
+    }
+}
+
 public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
     /// When enabled, TUFF resolves context/cache memory from this Mac's unified
     /// memory and the selected model's measured working-set profile.
@@ -17,6 +42,8 @@ public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
     public var topK: Int
     public var topPEnabled: Bool
     public var topP: Double
+    public var presencePenalty: Double = 0
+    public var thinkingOff: AppSamplingSettings?
     public var prefillEnabled: Bool
     /// Nil retains all projection layers; zero streams all; positive retains
     /// that many whole layers. Auto preserves this manual override.
@@ -48,6 +75,8 @@ public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
                 defaultReasoning: ChatReasoning = .off,
                 defaultReasoningEffort: GPTOSSReasoningEffort = .medium,
                 preserveThinking: Bool = false,
+                presencePenalty: Double = 0,
+                thinkingOff: AppSamplingSettings? = nil,
                 systemPrompt: String = "", denseResidentLayerCount: Int? = nil) {
         self.automaticMemory = automaticMemory
         self.automaticMemoryProfile = automaticMemoryProfile
@@ -58,6 +87,8 @@ public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
         self.topK = topK
         self.topPEnabled = topPEnabled
         self.topP = topP
+        self.presencePenalty = presencePenalty
+        self.thinkingOff = thinkingOff
         self.prefillEnabled = prefillEnabled
         self.visionResidencyPolicy = visionResidencyPolicy
         self.rdadvisePolicy = rdadvisePolicy
@@ -87,6 +118,29 @@ public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
             systemPrompt: descriptor.defaultSystemPrompt)
     }
 
+    public var thinkingOn: AppSamplingSettings {
+        get {
+            var set = AppSamplingSettings(
+                temperature: temperature, topKEnabled: topKEnabled, topK: topK,
+                topPEnabled: topPEnabled, topP: topP, presencePenalty: presencePenalty)
+            set.topKEnabled = topKEnabled
+            set.topPEnabled = topPEnabled
+            return set
+        }
+        set {
+            temperature = newValue.temperature
+            topKEnabled = newValue.topKEnabled
+            topK = newValue.topK
+            topPEnabled = newValue.topPEnabled
+            topP = newValue.topP
+            presencePenalty = newValue.presencePenalty
+        }
+    }
+
+    public func sampling(thinking: Bool) -> AppSamplingSettings {
+        thinking ? thinkingOn : (thinkingOff ?? thinkingOn)
+    }
+
     func isValid() -> Bool {
         AppContextLengthOption.allCases.contains { $0.tokens == contextTokens }
             && (denseResidentLayerCount.map { (0...1024).contains($0) } ?? true)
@@ -94,6 +148,8 @@ public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
             && temperature.isFinite && (0...2).contains(temperature)
             && (1...256).contains(topK)
             && topP.isFinite && (0.01...1).contains(topP)
+            && presencePenalty.isFinite && (-2...2).contains(presencePenalty)
+            && (thinkingOff?.isValid ?? true)
             && (!prefillEnabled || expertCacheSlots
                 >= RuntimeConfiguration.minimumExpertCacheSlotsForChunkedPrefill)
     }
@@ -108,6 +164,8 @@ public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
         case topK
         case topPEnabled
         case topP
+        case presencePenalty
+        case thinkingOff
         case prefillEnabled
         case visionResidencyPolicy
         case rdadvisePolicy
@@ -137,6 +195,8 @@ public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
         topK = try container.decode(Int.self, forKey: .topK)
         topPEnabled = try container.decode(Bool.self, forKey: .topPEnabled)
         topP = try container.decode(Double.self, forKey: .topP)
+        presencePenalty = try container.decodeIfPresent(Double.self, forKey: .presencePenalty) ?? 0
+        thinkingOff = try container.decodeIfPresent(AppSamplingSettings.self, forKey: .thinkingOff)
         prefillEnabled = try container.decode(Bool.self, forKey: .prefillEnabled)
         visionResidencyPolicy = try container.decodeIfPresent(
             VisionResidencyPolicy.self, forKey: .visionResidencyPolicy) ?? .onDemand

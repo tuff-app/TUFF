@@ -42,6 +42,7 @@ public enum DecodeGenerationTranslation {
             seed: request.seed,
             runtimeOptions: DecodeServiceInferenceClient.decodeRuntimeOptions(request.runtimeOptions),
             generationID: generationID)
+        command.presencePenalty = request.presencePenalty == 0 ? nil : request.presencePenalty
         command.tools = request.tools.isEmpty ? nil : request.tools
         command.currentRounds = request.currentRounds.isEmpty
             ? nil : request.currentRounds.map(DecodeServiceInferenceClient.decodeToolRound)

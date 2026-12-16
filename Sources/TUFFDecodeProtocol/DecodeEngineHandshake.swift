@@ -34,7 +34,7 @@ public struct DecodeEngineCapabilities: Codable, Sendable, Equatable {
     public init(protocolVersion: Int = DecodeEngineProtocol.currentVersion,
                 architectureIDs: [String], modelFormatVersions: [Int] = [1],
                 residencyModes: [String] = ["resident", "partial", "streamed"],
-                features: [String]? = ["bounded-retention", "preserve-history"]) {
+                features: [String]? = ["bounded-retention", "preserve-history", "presence-penalty"]) {
         self.protocolVersion = protocolVersion
         self.architectureIDs = architectureIDs
         self.modelFormatVersions = modelFormatVersions

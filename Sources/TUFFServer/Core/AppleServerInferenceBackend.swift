@@ -15,7 +15,9 @@ struct AppleServerInferenceBackend: ServerInferenceBackend {
               !request.preserveThinking, request.generationConfig.stopStrings.isEmpty,
               request.generationConfig.ignoreEOS != true,
               request.generationConfig.topK == nil, request.generationConfig.topP == nil,
-              request.generationConfig.seed == nil, request.generationConfig.repetitionPenalty == 1 else {
+              request.generationConfig.seed == nil, request.generationConfig.repetitionPenalty == 1,
+              request.generationConfig.presencePenalty == nil
+                || request.generationConfig.presencePenalty == 0 else {
             throw ServerRequestError.invalid(message: "Apple supports text chat, system instructions, temperature and output limits; images, tools, reasoning, stops, seeds and repetition penalties are unsupported.", param: "messages", code: "unsupported_value")
         }
         do {

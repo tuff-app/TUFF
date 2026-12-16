@@ -656,6 +656,8 @@ public final class AppModel {
         self.topK = modelSettings.topK
         self.topPEnabled = modelSettings.topPEnabled
         self.topP = modelSettings.topP
+        self.settingsStore.presencePenalty = modelSettings.presencePenalty
+        self.settingsStore.thinkingOff = modelSettings.thinkingOff
         self.reasoning = installer.descriptor.reasoningControl == .alwaysOn
             ? .on : modelSettings.defaultReasoning
         self.reasoningEffort = modelSettings.defaultReasoningEffort
@@ -3078,7 +3080,7 @@ public final class AppModel {
     }
 
     private var currentSettingsProfile: AppModelSettingsProfile {
-        AppModelSettingsProfile(
+        var profile = AppModelSettingsProfile(
             automaticMemory: automaticMemory,
             automaticMemoryProfile: automaticMemoryProfile,
             contextTokens: maxContextTokens,
@@ -3098,6 +3100,9 @@ public final class AppModel {
                 if case .bounded(let layers) = runtimeOptions.denseResidencyPolicy { return layers.count }
                 return nil
             }())
+        profile.presencePenalty = settingsStore.presencePenalty
+        profile.thinkingOff = settingsStore.thinkingOff
+        return profile
     }
 
     private func applySettingsProfile(_ profile: AppModelSettingsProfile) {
@@ -3149,6 +3154,8 @@ public final class AppModel {
         topK = profile.topK
         topPEnabled = profile.topPEnabled
         topP = profile.topP
+        settingsStore.presencePenalty = profile.presencePenalty
+        settingsStore.thinkingOff = profile.thinkingOff
         reasoning = selectedDescriptor.reasoningControl == .alwaysOn
             ? .on : profile.defaultReasoning
         reasoningEffort = profile.defaultReasoningEffort
@@ -3986,6 +3993,7 @@ public final class AppModel {
                 tools: AppToolCatalog.definitions(for: capabilities),
                 conversationKey: conversationStore.selectedConversationID?.uuidString)
         }
+        let sampling = requestSampling
         var request = AppGenerationRequest(
             modelDirectory: URL(fileURLWithPath: modelPathText),
             // Attached files become prompt text here, at the one point where
@@ -4006,9 +4014,9 @@ public final class AppModel {
                 ? reasoningEffort : nil,
             preserveThinking: selectedDescriptor.family == .qwen36
                 && preserveThinking,
-            temperature: Float(temperature),
-            topK: topKEnabled ? topK : nil,
-            topP: topKEnabled && topPEnabled ? Float(topP) : nil,
+            temperature: Float(sampling.temperature),
+            topK: sampling.topKEnabled ? sampling.topK : nil,
+            topP: sampling.topKEnabled && sampling.topPEnabled ? Float(sampling.topP) : nil,
             repetitionPenalty: 1.0,
             runtimeOptions: effective.options(
                 prefillEnabled: runtimeOptions.prefillEnabled,
@@ -4016,9 +4024,16 @@ public final class AppModel {
             tools: AppToolCatalog.definitions(for: capabilities),
             conversationKey: conversationStore.selectedConversationID?.uuidString,
             preservesFullHistory: automaticMemory)
+        request.presencePenalty = Float(sampling.presencePenalty)
         request.automaticSpeculation = fasterReplies
         try request.validate(requireModelDirectory: true)
         return request
+    }
+
+    private var requestSampling: AppSamplingSettings {
+        let thinking = selectedDescriptor.family == .gptOss
+            || selectedDescriptor.reasoningControl == .alwaysOn || reasoning == .on
+        return currentSettingsProfile.sampling(thinking: thinking)
     }
 
     /// Images a request to a remote model carries from earlier turns.

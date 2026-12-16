@@ -4,6 +4,7 @@ public struct GenerationConfig: Codable, Sendable, Equatable {
     public var topK: Int? = nil            // nil = no truncation
     public var topP: Float? = nil          // nil = no nucleus truncation
     public var repetitionPenalty: Float = 1.0
+    public var presencePenalty: Float? = nil
     public var seed: UInt64? = nil         // nil = nondeterministic
     public var stopStrings: [String] = []
     public var extraStopTokens: Set<Int32> = []
@@ -51,6 +52,11 @@ public struct GenerationConfig: Codable, Sendable, Equatable {
         guard repetitionPenalty.isFinite, repetitionPenalty > 0 else {
             throw GeneratorError.invalidGenerationConfig(
                 "repetitionPenalty must be finite and greater than zero")
+        }
+        if let presencePenalty,
+           !presencePenalty.isFinite || !(-2...2).contains(presencePenalty) {
+            throw GeneratorError.invalidGenerationConfig(
+                "presencePenalty must be finite and between -2 and 2")
         }
         if let topK, !(1...256).contains(topK) {
             throw GeneratorError.invalidGenerationConfig(

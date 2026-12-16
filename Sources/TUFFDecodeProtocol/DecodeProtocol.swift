@@ -172,6 +172,7 @@ public struct DecodeGenerationRequest: Codable, Sendable {
     public var topK: Int?
     public var topP: Float?
     public var repetitionPenalty: Float
+    public var presencePenalty: Float?
     public var seed: UInt64?
     public var runtimeOptions: DecodeRuntimeOptions
     public var generationID: UUID
@@ -210,6 +211,7 @@ public struct DecodeGenerationRequest: Codable, Sendable {
         topK = try container.decodeIfPresent(Int.self, forKey: .topK)
         topP = try container.decodeIfPresent(Float.self, forKey: .topP)
         repetitionPenalty = try container.decode(Float.self, forKey: .repetitionPenalty)
+        presencePenalty = try container.decodeIfPresent(Float.self, forKey: .presencePenalty)
         seed = try container.decodeIfPresent(UInt64.self, forKey: .seed)
         runtimeOptions = try container.decode(
             DecodeRuntimeOptions.self, forKey: .runtimeOptions)
@@ -234,6 +236,7 @@ public struct DecodeGenerationRequest: Codable, Sendable {
                 preserveThinking: Bool = false,
                 temperature: Float, topK: Int? = nil, topP: Float? = nil,
                 repetitionPenalty: Float = 1,
+                presencePenalty: Float? = nil,
                 seed: UInt64? = nil,
                 runtimeOptions: DecodeRuntimeOptions = DecodeRuntimeOptions(),
                 generationID: UUID = UUID(),
@@ -255,6 +258,7 @@ public struct DecodeGenerationRequest: Codable, Sendable {
         self.topK = topK
         self.topP = topP
         self.repetitionPenalty = repetitionPenalty
+        self.presencePenalty = presencePenalty
         self.seed = seed
         self.runtimeOptions = runtimeOptions
         self.generationID = generationID

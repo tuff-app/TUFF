@@ -70,12 +70,20 @@ final class Sampler {
                        outTokenOffset: Int = 0) -> SamplePath {
         let v = UInt32(vocab)
 
-        let appliedPenalty = config.repetitionPenalty != 1.0 && !history.isEmpty
+        var appliedPenalty = config.repetitionPenalty != 1.0 && !history.isEmpty
         if appliedPenalty {
             applyRepetitionPenaltyInPlace(logits: logits,
                                           logitsOffset: logitsOffset,
                                           history: history,
                                           penalty: config.repetitionPenalty)
+        }
+        if let presence = config.presencePenalty, presence != 0, position > 0, !history.isEmpty {
+            let generated = history.suffix(min(position, history.count))
+            applyPresencePenaltyInPlace(logits: logits,
+                                        logitsOffset: logitsOffset,
+                                        generated: generated,
+                                        penalty: presence)
+            appliedPenalty = true
         }
 
         softcap.encode(commandBuffer: commandBuffer,
@@ -154,6 +162,42 @@ final class Sampler {
                     penalized = z > 0 ? z / penalty : z * penalty
                 }
                 ptr[i] = Float16(penalized)
+            }
+        }
+    }
+
+    private func applyPresencePenaltyInPlace(logits: MTLBuffer,
+                                             logitsOffset: Int = 0,
+                                             generated: ArraySlice<Int32>,
+                                             penalty: Float) {
+        let ptr = (logits.contents() + logitsOffset).bindMemory(to: Float16.self, capacity: vocab)
+        Self.applyPresencePenaltyInPlace(logits: ptr, vocab: vocab, generated: generated,
+                                         penalty: penalty, logitSoftcap: logitSoftcap,
+                                         seen: &penaltySeenWords)
+    }
+
+    static func applyPresencePenaltyInPlace(logits: UnsafeMutablePointer<Float16>,
+                                            vocab: Int,
+                                            generated: ArraySlice<Int32>,
+                                            penalty: Float,
+                                            logitSoftcap: Float,
+                                            seen: inout [UInt64]) {
+        seen.withUnsafeMutableBufferPointer { seen in
+            seen.initialize(repeating: 0)
+            for id in generated {
+                guard id >= 0 && Int(id) < vocab else { continue }
+                let i = Int(id)
+                let mask = UInt64(1) << (i & 63)
+                guard seen[i >> 6] & mask == 0 else { continue }
+                seen[i >> 6] |= mask
+                let z = Float(logits[i])
+                if logitSoftcap > 0 {
+                    let limit = logitSoftcap * 0.9999
+                    let capped = max(min(logitSoftcap * tanhf(z / logitSoftcap) - penalty, limit), -limit)
+                    logits[i] = Float16(logitSoftcap * atanhf(capped / logitSoftcap))
+                } else {
+                    logits[i] = Float16(z - penalty)
+                }
             }
         }
     }
