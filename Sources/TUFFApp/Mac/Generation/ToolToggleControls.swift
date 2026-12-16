@@ -24,6 +24,16 @@ struct ToolToggleControls: View {
                                 ? "Paused while offline" : (webOn ? "On" : "Off"))
 
             Button {
+                model.subagentsEnabled.toggle()
+            } label: {
+                ComposerIcon(systemImage: "person.2", isOn: model.effectiveChatCapabilities.subagent)
+            }
+            .buttonStyle(.plain)
+            .help("Sub-agents (delegate_task)")
+            .accessibilityLabel("Sub-agents")
+            .accessibilityValue(model.effectiveChatCapabilities.subagent ? "On" : "Off")
+
+            Button {
                 showingFolders.toggle()
             } label: {
                 if filesOn, let workspaceName {

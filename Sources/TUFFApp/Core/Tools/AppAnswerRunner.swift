@@ -78,6 +78,9 @@ public struct AppAnswerRunner: Sendable {
                     firstSourceID: Int,
                     userText: String,
                     hasLocalContext: Bool = false,
+                    localTexts: [String] = [],
+                    readableURLs: Set<String> = [],
+                    takeUserQueryCandidate: (@Sendable (String) -> Bool)? = nil,
                     cancellation: AppAnswerCancellation,
                     sink: @escaping @Sendable (AppAnswerEvent) async -> Void) async {
         let session = AppToolAnswerSession(capabilities: capabilities, limits: limits,
@@ -85,18 +88,20 @@ public struct AppAnswerRunner: Sendable {
                                            userText: userText,
                                            hasLocalContext: hasLocalContext
                                             || !request.imageAttachments.isEmpty
-                                            || request.history.contains(where: Self.turnContainsLocalContext))
+                                            || request.history.contains(where: Self.turnContainsLocalContext),
+                                           localTexts: localTexts,
+                                           readableURLs: readableURLs,
+                                           takeUserQueryCandidate: takeUserQueryCandidate)
         var current = request
         var malformedRetries = 0
         var inFlightRetries = 0
         var generations = 0
-        var toolSeconds = 0.0
         let maximumGenerations = limits.maximumToolRounds + 2 + limits.maximumMalformedRetries
 
         func finalize(_ diagnostics: AppDiagnostics?) -> AppDiagnostics? {
             guard var diagnostics else { return nil }
             diagnostics.toolRounds = session.rounds.count
-            diagnostics.toolSeconds = session.rounds.isEmpty ? nil : toolSeconds
+            diagnostics.toolSeconds = session.rounds.isEmpty ? nil : session.elapsedSeconds
             return diagnostics
         }
 
@@ -148,7 +153,6 @@ public struct AppAnswerRunner: Sendable {
                     return
                 }
                 let budget = characterBudget(request: current, diagnostics: diagnostics)
-                let started = ContinuousClock.now
                 let session = session
                 let task = Task<AppToolRound, Never> {
                     await session.execute(
@@ -164,9 +168,6 @@ public struct AppAnswerRunner: Sendable {
                 }
                 let round = await task.value
                 cancellation.clear()
-                let elapsed = ContinuousClock.now - started
-                toolSeconds += Double(elapsed.components.seconds)
-                    + Double(elapsed.components.attoseconds) / 1e18
                 await sink(.toolRoundFinished(round, sources: session.sources))
                 if cancellation.isCancelled
                     || round.results.contains(where: { $0.status == .cancelled }) {
@@ -237,6 +238,9 @@ public struct AppAnswerRunner: Sendable {
             round.results.contains { result in
                 if result.name == AppToolName.searchFiles.rawValue {
                     return result.status == .succeeded
+                }
+                if result.name == AppToolCatalog.delegateTaskName {
+                    return result.status != .refused
                 }
                 guard result.status != .refused,
                       let name = AppToolName(rawValue: result.name) else { return false }

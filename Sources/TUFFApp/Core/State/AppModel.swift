@@ -674,6 +674,7 @@ public final class AppModel {
         self.settingsStore.zoomLevel = settings.zoomLevel
         self.settingsStore.bypassModelRestrictions = settings.bypassModelRestrictions
         self.settingsStore.webSearchEnabled = settings.webSearchEnabled
+        self.settingsStore.subagentsEnabled = settings.subagentsEnabled
         self.settingsStore.pauseWebSearchWhenOffline = settings.pauseWebSearchWhenOffline
         self.settingsStore.runWebInSandbox = settings.runWebInSandbox
         self.settingsStore.runFilesInSandbox = settings.runFilesInSandbox
@@ -3062,6 +3063,7 @@ public final class AppModel {
             settingsStore.zoomLevel = settings.zoomLevel
             settingsStore.bypassModelRestrictions = settings.bypassModelRestrictions
             settingsStore.webSearchEnabled = settings.webSearchEnabled
+            settingsStore.subagentsEnabled = settings.subagentsEnabled
             settingsStore.pauseWebSearchWhenOffline = settings.pauseWebSearchWhenOffline
             settingsStore.runWebInSandbox = settings.runWebInSandbox
             settingsStore.runFilesInSandbox = settings.runFilesInSandbox
@@ -3213,6 +3215,7 @@ public final class AppModel {
         settings.zoomLevel = zoomLevel
         settings.bypassModelRestrictions = bypassModelRestrictions
         settings.webSearchEnabled = settingsStore.webSearchEnabled
+        settings.subagentsEnabled = settingsStore.subagentsEnabled
         settings.pauseWebSearchWhenOffline = settingsStore.pauseWebSearchWhenOffline
         settings.runWebInSandbox = settingsStore.runWebInSandbox
         settings.runFilesInSandbox = settingsStore.runFilesInSandbox
@@ -3638,7 +3641,7 @@ public final class AppModel {
         let reviewEdits = codingEditMode == .review
         var toolLimits = AppToolLimits.standard
         if capabilities.fileWrite || capabilities.command { toolLimits.maximumToolRounds = 12 }
-        let runner = AppAnswerRunner(
+        let baseRunner = AppAnswerRunner(
             client: scopedClient,
             toolbox: toolStore.makeToolbox(provider: settingsStore.searchProvider, limits: toolLimits,
                                        webInSandbox: webInSandbox, workspace: workspace,
@@ -3671,6 +3674,9 @@ public final class AppModel {
                     }
                 }
             }), limits: toolLimits)
+        let runner = capabilities.subagent
+            ? AppSubagent.attach(to: baseRunner, request: request, capabilities: capabilities)
+            : baseRunner
         let activity = toolStore.inferenceActivity
         activity.set(true)
         answerRun.observationStart = .begin()
@@ -4239,7 +4245,8 @@ public final class AppModel {
             workspaceRead: workspace,
             fileWrite: workspace && codingEditMode != .readOnly,
             command: commands,
-            commandNetwork: commands && settingsStore.codingNetworkEnabled)
+            commandNetwork: commands && settingsStore.codingNetworkEnabled,
+            subagent: settingsStore.subagentsEnabled)
     }
 
     public var toolSupport: AppToolSupport {
@@ -4387,6 +4394,15 @@ public final class AppModel {
         toolStore.sandboxFiles = SandboxFilesService(controller: controller, access: access)
     }
     #endif
+
+    public var subagentsEnabled: Bool {
+        get { settingsStore.subagentsEnabled }
+        set {
+            guard settingsStore.subagentsEnabled != newValue else { return }
+            settingsStore.subagentsEnabled = newValue
+            persistSettings()
+        }
+    }
 
     public var webSearchEnabled: Bool {
         get { settingsStore.webSearchEnabled }

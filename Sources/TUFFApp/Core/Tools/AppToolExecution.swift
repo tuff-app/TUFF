@@ -2,11 +2,23 @@ import Foundation
 
 /// The operations tools run. Production wires the search provider, the page
 /// reader and the local index; tests pass fixtures.
+public struct AppSubagentContext: Sendable {
+    public var hasLocalContext: Bool
+    public var userText: String
+    public var localTexts: [String]
+    public var readableURLs: Set<String>
+    public var takeUserQueryCandidate: @Sendable (String) -> Bool
+    public var recordToolSeconds: @Sendable (Double) -> Void
+}
+
 public struct AppToolbox: Sendable {
     public var webSearch: @Sendable (_ query: String, _ count: Int) async throws -> AppWebSearchResponse
     public var readWebpage: @Sendable (_ url: URL) async throws -> AppWebPage
     public var searchFiles: @Sendable (_ query: String, _ count: Int) async throws -> [AppFilePassage]
     public var coding: @Sendable (AppValidatedToolCall) async throws -> String
+    public var subagent: @Sendable (_ task: String, _ context: AppSubagentContext) async throws -> String = { _, _ in
+        throw AppToolValidationError("Sub-agents are unavailable.")
+    }
 
     public init(webSearch: @escaping @Sendable (String, Int) async throws -> AppWebSearchResponse,
                 readWebpage: @escaping @Sendable (URL) async throws -> AppWebPage,
@@ -54,6 +66,11 @@ public final class AppToolAnswerSession: @unchecked Sendable {
     private let toolbox: AppToolbox
     private var completedToolSeconds = 0.0
     private var activeToolStart: ContinuousClock.Instant?
+    private var subagentWallSeconds = 0.0
+    private var activeSubagentStart: ContinuousClock.Instant?
+    private var subagentToolSeconds = 0.0
+    private var delegateTasks = 0
+    private static let maximumDelegateTasks = 3
     private let clock = ContinuousClock()
 
     public private(set) var rounds: [AppToolRound] = []
@@ -76,19 +93,26 @@ public final class AppToolAnswerSession: @unchecked Sendable {
     /// Search texts the user wrote as the whole message, a whole line or a
     /// quoted phrase. Each may be sent once after local context exists.
     private var userQueryCandidates: Set<String>
+    private let takeUserQueryCandidate: (@Sendable (String) -> Bool)?
     private static let minimumUserQueryCharacters = 4
 
     public init(capabilities: AppChatCapabilities, limits: AppToolLimits = .standard,
                 toolbox: AppToolbox, firstSourceID: Int = 1, userText: String,
-                hasLocalContext: Bool = false) {
+                hasLocalContext: Bool = false, localTexts: [String] = [],
+                readableURLs: Set<String> = [],
+                takeUserQueryCandidate: (@Sendable (String) -> Bool)? = nil) {
         self.capabilities = capabilities
         self.limits = limits
         self.toolbox = toolbox
         self.hasLocalContext = hasLocalContext
         self.userText = userText
-        self.userQueryCandidates = Self.userQueryCandidates(in: userText)
+        self.userQueryCandidates = takeUserQueryCandidate == nil
+            ? Self.userQueryCandidates(in: userText) : []
+        self.takeUserQueryCandidate = takeUserQueryCandidate
+        self.localTexts = localTexts
         self.nextSourceID = max(1, firstSourceID)
-        readableURLs = Set(Self.urls(in: userText).map(Self.normalized))
+        self.readableURLs = Set(Self.urls(in: userText).map(Self.normalized))
+            .union(readableURLs)
     }
 
     /// The model has used its rounds, or keeps making calls that are refused:
@@ -99,10 +123,18 @@ public final class AppToolAnswerSession: @unchecked Sendable {
     }
 
     public var elapsedSeconds: Double {
-        guard let activeToolStart else { return completedToolSeconds }
-        let elapsed = clock.now - activeToolStart
-        return completedToolSeconds + Double(elapsed.components.seconds)
-            + Double(elapsed.components.attoseconds) / 1e18
+        var elapsed = completedToolSeconds
+        if let activeToolStart {
+            let active = clock.now - activeToolStart
+            elapsed += Double(active.components.seconds)
+                + Double(active.components.attoseconds) / 1e18
+        }
+        if let activeSubagentStart {
+            let active = clock.now - activeSubagentStart
+            elapsed -= Double(active.components.seconds)
+                + Double(active.components.attoseconds) / 1e18
+        }
+        return max(0, elapsed - subagentWallSeconds + subagentToolSeconds)
     }
 
     /// Runs one round's calls in order. Calls beyond the per-round limit, or
@@ -175,7 +207,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
         }
         let isCoding: Bool
         switch validated {
-        case .listFiles, .readFile, .writeFile, .editFile, .runCommand: isCoding = true
+        case .listFiles, .readFile, .writeFile, .editFile, .runCommand, .delegateTask: isCoding = true
         default: isCoding = false
         }
         if isCoding, failedCodingCalls.contains(where: {
@@ -196,7 +228,9 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                 // line or a quoted phrase of this turn's user message, at
                 // least a few characters long and once each.
                 if hasLocalContext {
-                    guard userQueryCandidates.remove(query) != nil else {
+                    let allowed = takeUserQueryCandidate?(query)
+                        ?? (userQueryCandidates.remove(query) != nil)
+                    guard allowed else {
                         return refused(call, "This chat contains local files or images. To search the web, write the exact search terms as your whole message, on a line of their own, or in double quotes. Each phrase can be used once. TUFF does not send model-derived queries from local material.")
                     }
                 }
@@ -226,12 +260,49 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                 if !passages.isEmpty { hasLocalContext = true }
                 return fileResult(call, query: query, passages: passages,
                                   characterLimit: characterLimit)
-            case .listFiles, .readFile, .writeFile, .editFile, .runCommand:
-                let text = try await toolbox.coding(validated)
+            case .listFiles, .readFile, .writeFile, .editFile, .runCommand, .delegateTask:
+                let text: String
+                if case .delegateTask(let task) = validated {
+                    guard delegateTasks < Self.maximumDelegateTasks else {
+                        return refused(call, "At most 3 sub-agent tasks can run in one answer.")
+                    }
+                    delegateTasks += 1
+                    activeSubagentStart = clock.now
+                    let context = AppSubagentContext(
+                        hasLocalContext: hasLocalContext,
+                        userText: userText,
+                        localTexts: localTexts,
+                        readableURLs: readableURLs,
+                        takeUserQueryCandidate: { [self] query in
+                            self.userQueryCandidates.remove(query) != nil
+                        },
+                        recordToolSeconds: { [self] seconds in
+                            self.subagentToolSeconds += seconds
+                        })
+                    do {
+                        text = try await toolbox.subagent(task, context)
+                    } catch {
+                        if let start = activeSubagentStart {
+                            let wall = clock.now - start
+                            subagentWallSeconds += Double(wall.components.seconds)
+                                + Double(wall.components.attoseconds) / 1e18
+                            activeSubagentStart = nil
+                        }
+                        throw error
+                    }
+                    if let start = activeSubagentStart {
+                        let wall = clock.now - start
+                        subagentWallSeconds += Double(wall.components.seconds)
+                            + Double(wall.components.attoseconds) / 1e18
+                        activeSubagentStart = nil
+                    }
+                } else {
+                    text = try await toolbox.coding(validated)
+                }
                 // A successful write/edit/command may have changed the
                 // workspace, so previously failing calls can be useful again.
                 switch validated {
-                case .writeFile, .editFile, .runCommand: failedCodingCalls.removeAll()
+                case .writeFile, .editFile, .runCommand, .delegateTask: failedCodingCalls.removeAll()
                 default: break
                 }
                 hasLocalContext = true
@@ -263,7 +334,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
         } catch {
             // The error may quote a file name or path from the workspace.
             switch validated {
-            case .listFiles, .readFile, .writeFile, .editFile, .runCommand:
+            case .listFiles, .readFile, .writeFile, .editFile, .runCommand, .delegateTask:
                 failedCodingCalls.append(call)
                 hasLocalContext = true
             case .webSearch, .readWebpage, .searchFiles: break
