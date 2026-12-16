@@ -3,6 +3,7 @@ import TUFFModelCatalog
 import TUFFRuntimeDescriptions
 import TUFFRepackCore
 import TUFFRuntimeManagement
+import TUFFInferenceTypes
 
 public enum AppReasoningControl: Equatable, Sendable {
     case toggle
@@ -224,6 +225,14 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
     public var family: ModelFamily {
         catalogDescriptor.flatMap { ModelFamily(rawValue: $0.family.rawValue) }
             ?? (self == .qwen36 ? .qwen36 : .gemma4)
+    }
+
+    public var hasEffortLevels: Bool {
+        family == .qwen4Exp || family == .inkling2 || catalogDescriptor?.id == .bonsai25_27B
+    }
+
+    public var defaultEffortLevel: GPTOSSReasoningEffort {
+        family == .qwen4Exp ? .medium : .high
     }
 
     public var chatDialect: ChatDialect {

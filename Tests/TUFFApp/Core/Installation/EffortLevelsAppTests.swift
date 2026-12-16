@@ -1,0 +1,97 @@
+import Foundation
+import Testing
+import TUFFInferenceTypes
+import TUFFModelCatalog
+@testable import TUFFAppCore
+
+@Suite struct EffortLevelsAppTests {
+    @Test func onlyLevelAwareModelsExposeTheFourChoices() {
+        let descriptors = AppModelInstallDescriptor.catalog
+        func descriptor(_ id: TUFFModelID) -> AppModelInstallDescriptor? {
+            descriptors.first { $0.catalogID == id }
+        }
+        #expect(descriptor(.qwen4_35B_A3B)?.hasEffortLevels == true)
+        #expect(descriptor(.inkling2Mini)?.hasEffortLevels == true)
+        #expect(descriptor(.bonsai25_27B)?.hasEffortLevels == true)
+        #expect(descriptor(.bonsai2_27B)?.hasEffortLevels == false)
+        #expect(descriptor(.qwen36_35B_A3B)?.hasEffortLevels == false)
+        #expect(descriptor(.gemma4_E4B)?.hasEffortLevels == false)
+    }
+
+    @Test func validationAcceptsLevelsOnlyForSupportingTemplates() throws {
+        try AppGenerationRequest.validateReasoning(
+            family: .qwen4Exp, reasoning: .on, reasoningEffort: .low)
+        try AppGenerationRequest.validateReasoning(
+            family: .inkling2, reasoning: .on, reasoningEffort: .medium)
+        try AppGenerationRequest.validateReasoning(
+            family: .qwen36, reasoning: .on, reasoningEffort: .high,
+            manifestModelID: AppGenerationRequest.bonsai25ModelID)
+        #expect(throws: AppInferenceError.self) {
+            try AppGenerationRequest.validateReasoning(
+                family: .qwen36, reasoning: .on, reasoningEffort: .low,
+                manifestModelID: "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit")
+        }
+        #expect(throws: AppInferenceError.self) {
+            try AppGenerationRequest.validateReasoning(
+                family: .qwen36, reasoning: .on, reasoningEffort: .low)
+        }
+        #expect(throws: AppInferenceError.self) {
+            try AppGenerationRequest.validateReasoning(
+                family: .gemma4, reasoning: .on, reasoningEffort: .low)
+        }
+        #expect(throws: AppInferenceError.self) {
+            try AppGenerationRequest.validateReasoning(
+                family: .gptOss, reasoning: .on, reasoningEffort: .medium)
+        }
+    }
+
+    @Test func oldSettingsProfileKeepsItsDefaults() throws {
+        let json = """
+        {"contextTokens":8192,"expertCacheSlots":16,"temperature":0.2,
+         "topKEnabled":true,"topK":64,"topPEnabled":true,"topP":0.95,
+         "prefillEnabled":true,"defaultReasoning":"on","defaultReasoningEffort":"medium"}
+        """
+        let profile = try JSONDecoder().decode(
+            AppModelSettingsProfile.self, from: Data(json.utf8))
+        #expect(profile.defaultReasoning == .on)
+        #expect(profile.defaultReasoningEffort == .medium)
+        #expect(profile.defaultReasoningLevel == nil)
+        #expect(profile.preserveThinking == false)
+        #expect(profile.systemPrompt == "")
+    }
+
+    @MainActor
+    @Test func levelModelsSendNoEffortUntilTheUserPicksOne() throws {
+        try AppGenerationRequest.validateReasoning(
+            family: .qwen4Exp, reasoning: .on, reasoningEffort: nil)
+        try AppGenerationRequest.validateReasoning(
+            family: .inkling2, reasoning: .on, reasoningEffort: nil)
+        try AppGenerationRequest.validateReasoning(
+            family: .qwen36, reasoning: .on, reasoningEffort: nil,
+            manifestModelID: AppGenerationRequest.bonsai25ModelID)
+
+        let bonsai25 = try #require(AppModelInstallDescriptor.catalog
+            .first { $0.catalogID == .bonsai25_27B })
+        let directory = try makeCompleteModelInstall("effort-bonsai", stampedAs: bonsai25)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manifestURL = directory.appendingPathComponent("manifest.json")
+        var manifest = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: manifestURL)) as! [String: Any]
+        manifest["modelID"] = AppGenerationRequest.bonsai25ModelID
+        try JSONSerialization.data(withJSONObject: manifest).write(to: manifestURL)
+
+        let model = makeAppModel(
+            modelDirectory: directory,
+            installer: MockModelInstallerClient(descriptor: bonsai25))
+        model.promptText = "hello"
+        model.reasoning = .on
+        #expect(model.selectedDescriptor.defaultEffortLevel == .high)
+        #expect(try model.makeRequest().reasoningEffort == nil)
+        #expect(model.effectiveReasoningLevel == .high)
+        model.reasoningLevel = .low
+        #expect(try model.makeRequest().reasoningEffort == .low)
+        #expect(model.effectiveReasoningLevel == .low)
+        #expect(AppModelInstallDescriptor.qwen4_35B_A3B.defaultEffortLevel == .medium)
+        #expect(AppModelInstallDescriptor.qwen4_35B_A3B.hasEffortLevels)
+    }
+}

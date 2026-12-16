@@ -117,7 +117,8 @@ public struct AppGenerationRequest: Equatable, Sendable {
         try Self.validateReasoning(
             family: family,
             reasoning: reasoning,
-            reasoningEffort: reasoningEffort)
+            reasoningEffort: reasoningEffort,
+            manifestModelID: Self.manifestModelID(directory: modelDirectory))
         try Self.validateImageCapacity(
             imageCount: imageAttachments.count,
             maxContextTokens: maxContextTokens,
@@ -182,19 +183,37 @@ public struct AppGenerationRequest: Equatable, Sendable {
         }
     }
 
+    static let bonsai25ModelID = "prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit"
+
+    static func supportsEffortLevels(family: ModelFamily, manifestModelID: String?) -> Bool {
+        if family == .qwen4Exp || family == .inkling2 { return true }
+        return family == .qwen36 && manifestModelID == bonsai25ModelID
+    }
+
+    private static func manifestModelID(directory: URL) -> String? {
+        let url = directory.appendingPathComponent("manifest.json")
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return root["modelID"] as? String
+    }
+
     static func validateReasoning(
         family: ModelFamily,
         reasoning: ChatReasoning,
-        reasoningEffort: ModelReasoningEffort?
+        reasoningEffort: ModelReasoningEffort?,
+        manifestModelID: String? = nil
     ) throws {
         if family == .gptOss {
             guard reasoning == .off else {
                 throw AppInferenceError.invalidRequest(
                     "GPT-OSS uses graded reasoning effort, not an on/off switch.")
             }
-        } else if family != .inkling2 && reasoningEffort != nil {
+        } else if reasoningEffort != nil,
+                  !supportsEffortLevels(family: family, manifestModelID: manifestModelID) {
             throw AppInferenceError.invalidRequest(
-                "Graded reasoning effort is supported by GPT-OSS and Inkling 2.")
+                "Graded reasoning effort is supported by GPT-OSS, Inkling 2, Qwen 4 and Bonsai 2.5.")
         }
     }
 

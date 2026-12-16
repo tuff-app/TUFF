@@ -25,7 +25,11 @@ enum Qwen4Prompt {
 
     static func effort(_ reasoning: ChatReasoning, level: ModelReasoningEffort?) -> String {
         guard reasoning == .on else { return "off" }
-        return level == .low ? "low" : "high"
+        switch level {
+        case .low: return "low"
+        case .high: return "xhigh"
+        case .medium, nil: return "high"
+        }
     }
 
     static func generationPrompt(_ reasoning: ChatReasoning) -> String {

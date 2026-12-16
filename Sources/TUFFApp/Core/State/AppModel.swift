@@ -220,6 +220,13 @@ public final class AppModel {
         get { settingsStore.reasoningEffort }
         set { settingsStore.reasoningEffort = newValue }
     }
+    public var reasoningLevel: GPTOSSReasoningEffort? {
+        get { settingsStore.reasoningLevel }
+        set { settingsStore.reasoningLevel = newValue }
+    }
+    public var effectiveReasoningLevel: GPTOSSReasoningEffort {
+        reasoningLevel ?? selectedDescriptor.defaultEffortLevel
+    }
     public var preserveThinking: Bool {
         get { settingsStore.preserveThinking }
         set { settingsStore.preserveThinking = newValue }
@@ -659,6 +666,7 @@ public final class AppModel {
         self.reasoning = installer.descriptor.reasoningControl == .alwaysOn
             ? .on : modelSettings.defaultReasoning
         self.reasoningEffort = modelSettings.defaultReasoningEffort
+        self.settingsStore.reasoningLevel = modelSettings.defaultReasoningLevel
         self.preserveThinking = modelSettings.preserveThinking
         self.settingsStore.systemPrompt = modelSettings.systemPrompt
         self.settingsStore.newlineShortcut = settings.newlineShortcut
@@ -3093,6 +3101,7 @@ public final class AppModel {
             rdadvisePolicy: runtimeOptions.rdadvisePolicy,
             defaultReasoning: reasoning,
             defaultReasoningEffort: reasoningEffort,
+            defaultReasoningLevel: settingsStore.reasoningLevel,
             preserveThinking: preserveThinking,
             systemPrompt: modelSystemPrompt, denseResidentLayerCount: {
                 if case .bounded(let layers) = runtimeOptions.denseResidencyPolicy { return layers.count }
@@ -3152,6 +3161,7 @@ public final class AppModel {
         reasoning = selectedDescriptor.reasoningControl == .alwaysOn
             ? .on : profile.defaultReasoning
         reasoningEffort = profile.defaultReasoningEffort
+        settingsStore.reasoningLevel = profile.defaultReasoningLevel
         preserveThinking = profile.preserveThinking
         settingsStore.systemPrompt = profile.systemPrompt
     }
@@ -4003,7 +4013,7 @@ public final class AppModel {
                 ? .off
                 : (selectedDescriptor.reasoningControl == .alwaysOn ? .on : reasoning),
             reasoningEffort: selectedDescriptor.family == .gptOss
-                ? reasoningEffort : nil,
+                ? reasoningEffort : (selectedDescriptor.hasEffortLevels ? reasoningLevel : nil),
             preserveThinking: selectedDescriptor.family == .qwen36
                 && preserveThinking,
             temperature: Float(temperature),

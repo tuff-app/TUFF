@@ -77,9 +77,26 @@ struct ChatControlsView: View {
                        isOpen: $showsReasoningChoices)
     }
 
+    private var thinkingLevel: Binding<GPTOSSReasoningEffort?> {
+        Binding {
+            model.reasoning == .on ? model.effectiveReasoningLevel : nil
+        } set: { value in
+            if let value { model.reasoningLevel = value }
+            model.reasoning = value == nil ? .off : .on
+        }
+    }
+
     @ViewBuilder
     private var reasoningControl: some View {
         switch model.selectedDescriptor.reasoningControl {
+        case .toggle where model.selectedDescriptor.hasEffortLevels,
+             .toggleWithPreservation where model.selectedDescriptor.hasEffortLevels:
+            ReasoningMorph(isOn: model.reasoning == .on,
+                           help: "Thinking: \(model.reasoning == .on ? model.effectiveReasoningLevel.rawValue : "off")",
+                           options: [("Off", GPTOSSReasoningEffort?.none), ("Low", .low),
+                                     ("Medium", .medium), ("High", .high)],
+                           selection: thinkingLevel,
+                           isOpen: $showsReasoningChoices)
         case .toggle, .toggleWithPreservation:
             ReasoningMorph(isOn: model.reasoning == .on,
                            help: "Thinking: \(model.reasoning == .on ? "on" : "off")",
