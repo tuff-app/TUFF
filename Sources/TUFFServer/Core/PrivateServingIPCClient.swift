@@ -53,14 +53,15 @@ public final class PrivateServingIPCClient: @unchecked Sendable {
                 continuation.finish(throwing: PrivateServingIPCClientError.closed)
                 return
             }
-            let registered = state.withLock { current -> Bool in
-                guard !current.closed, current.continuations[key] == nil else { return false }
+            let refusal = state.withLock { current -> PrivateServingIPCClientError? in
+                guard !current.closed else { return .closed }
+                guard current.continuations[key] == nil else { return .requestAlreadyActive }
                 current.continuations[key] = Registration(
                     continuation: continuation, cancel: Self.cancellation(for: command))
-                return true
+                return nil
             }
-            guard registered else {
-                continuation.finish(throwing: PrivateServingIPCClientError.requestAlreadyActive)
+            if let refusal {
+                continuation.finish(throwing: refusal)
                 return
             }
             continuation.onTermination = { [weak self] termination in
@@ -112,6 +113,12 @@ public final class PrivateServingIPCClient: @unchecked Sendable {
             while !state.withLock({ $0.closed }) {
                 route(try connection.receive())
             }
+        } catch DecodeFrameError.unexpectedEOF {
+            // The host went away. Callers reconnect on the typed error.
+            failAll(PrivateServingIPCClientError.closed)
+        } catch is CocoaError {
+            // The socket read itself failed, such as on a connection reset.
+            failAll(PrivateServingIPCClientError.closed)
         } catch {
             failAll(error)
         }
