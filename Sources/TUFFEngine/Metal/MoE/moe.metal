@@ -1132,6 +1132,7 @@ kernel void moe_phase2_down_reduce_k8(
     constant uint& D [[buffer(6)]],
     constant uint& F [[buffer(7)]],
     constant ExpertBitWidths& widths [[buffer(8)]],
+    constant uint* slot_order [[buffer(9)]],
     uint d [[threadgroup_position_in_grid]],
     uint sg_idx [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -1141,12 +1142,12 @@ kernel void moe_phase2_down_reduce_k8(
     const uint FF = moe_fc_f(F);
     if (d >= DD) return;
 
-    device const uint8_t* base = routed.blob[sg_idx];
+    device const uint8_t* base = routed.blob[slot_order[sg_idx]];
     const ExpertOffsets re = routed_offsets;
     device const uint8_t* dW = base + re.down_W_off;
     device const bfloat* dS = (device const bfloat*)(base + re.down_s_off);
     device const bfloat* dB = (device const bfloat*)(base + re.down_b_off);
-    device const half* act_slot = acts + sg_idx * FF;
+    device const half* act_slot = acts + slot_order[sg_idx] * FF;
 
     const float value = widths.down == 4u
         ? moe_int4_gemv_row_simd_dev_vec(dW, dS, dB, act_slot, d, FF, lane)
@@ -1187,6 +1188,7 @@ kernel void moe_phase2_down_reduce_nobarrier_r2(
     constant uint& D [[buffer(6)]],
     constant uint& F [[buffer(7)]],
     constant ExpertBitWidths& widths [[buffer(8)]],
+    constant uint* slot_order [[buffer(9)]],
     uint tg_idx [[threadgroup_position_in_grid]],
     uint sg_idx [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -1212,14 +1214,14 @@ kernel void moe_phase2_down_reduce_nobarrier_r2(
         const uint full_blocks = n_groups / groups_per_block;
 
         for (uint e = 0; e < experts; ++e) {
-            device const uint8_t* base = routed.blob[e];
+            device const uint8_t* base = routed.blob[slot_order[e]];
             device const uint8_t* dW0 = base + re.down_W_off + d0 * row_bytes;
             device const uint8_t* dW1 = base + re.down_W_off + d1 * row_bytes;
             device const bfloat* dS0 = (device const bfloat*)(base + re.down_s_off) + d0 * n_groups;
             device const bfloat* dS1 = (device const bfloat*)(base + re.down_s_off) + d1 * n_groups;
             device const bfloat* dB0 = (device const bfloat*)(base + re.down_b_off) + d0 * n_groups;
             device const bfloat* dB1 = (device const bfloat*)(base + re.down_b_off) + d1 * n_groups;
-            device const half* act_slot = acts + e * FF;
+            device const half* act_slot = acts + slot_order[e] * FF;
 
             float a0 = 0.0f;
             float a1 = 0.0f;
@@ -1278,11 +1280,11 @@ kernel void moe_phase2_down_reduce_nobarrier_r2(
         }
     } else {
         for (uint e = 0; e < experts; ++e) {
-            device const uint8_t* base = routed.blob[e];
+            device const uint8_t* base = routed.blob[slot_order[e]];
             device const uint8_t* dW = base + re.down_W_off;
             device const bfloat* dS = (device const bfloat*)(base + re.down_s_off);
             device const bfloat* dB = (device const bfloat*)(base + re.down_b_off);
-            device const half* act_slot = acts + e * FF;
+            device const half* act_slot = acts + slot_order[e] * FF;
             const float v0 = moe_affine_row(dW, dS, dB, act_slot, d0, FF, lane, widths.down);
             const float v1 = moe_affine_row(dW, dS, dB, act_slot, d1, FF, lane, widths.down);
             if (lane == 0) {
