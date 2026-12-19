@@ -128,6 +128,11 @@ public struct GFTokenizer: @unchecked Sendable {
     /// Qwen 4 is ChatML with its own system turn and thinking markers; see
     /// `Qwen4Prompt`. Detected from the installed chat template.
     public let rendersQwen4Prompt: Bool
+
+    private static let xhighEffortMarker = "reasoning_effort|default('xhigh')"
+    private static let xhighEffortInstruction = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+    private let statesXhighEffort: Bool
+
     private let encodingCache = TokenizerEncodingCache()
 
     var encodingCacheStatistics: TokenizerEncodingCache.Statistics { encodingCache.statistics }
@@ -351,7 +356,8 @@ public struct GFTokenizer: @unchecked Sendable {
         self.tokenizer = tokenizer
         gemmaSchemaTemplate = chatTemplate.flatMap(GemmaSchemaTemplate.extending)
         memoizesToolTemplate = TokenizerEncodingCache.permitsTemplateMemoization(chatTemplate)
-        rendersQwen4Prompt = chatTemplate?.contains(Qwen4Prompt.templateMarker) ?? false
+        rendersQwen4Prompt = chatTemplate?.contains(Qwen4Prompt.detectionMarker) ?? false
+        statesXhighEffort = chatTemplate?.contains(Self.xhighEffortMarker) ?? false
         self.decoding = try Self.verifyDecoderConfiguration(tokenizerData)
 
         // The same `added_tokens[special == true]` ID set the library's
@@ -756,7 +762,7 @@ public struct GFTokenizer: @unchecked Sendable {
                                           reasoningEffort: reasoningEffort)
         case .chatml:
             return try chatMLChatTemplate(
-                messages,
+                statesXhighEffort && reasoning == .on ? Self.addingXhighEffort(to: messages) : messages,
                 reasoning: reasoning,
                 preserveThinking: preserveThinking)
         case .harmony:
@@ -881,6 +887,15 @@ public struct GFTokenizer: @unchecked Sendable {
         case .gemma4_E2B, .gemma4_E4B: return ""
         default: return "<|channel>thought\n<channel|>"
         }
+    }
+
+    private static func addingXhighEffort(to messages: [Message]) -> [Message] {
+        guard let first = messages.first, first.role == .system else {
+            return [Message(role: .system, content: xhighEffortInstruction)] + messages
+        }
+        let system = first.content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let content = system.isEmpty ? xhighEffortInstruction : xhighEffortInstruction + "\n\n" + system
+        return [Message(role: .system, content: content)] + messages.dropFirst()
     }
 
     private func chatMLChatTemplate(
