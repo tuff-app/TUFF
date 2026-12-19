@@ -1,4 +1,5 @@
 import Foundation
+import TUFFInferenceTypes
 import Observation
 import Synchronization
 import TUFFModelCatalog
@@ -401,7 +402,10 @@ public final class AppToolStore {
                             workspaceWrite: Bool = false, commandNetwork: Bool = false,
                             wholeMacSearch: Bool = false,
                             reviewCoding: @escaping @Sendable (AppValidatedToolCall) async throws -> String? = { _ in nil },
-                            codingAllowed: @escaping @Sendable (AppValidatedToolCall) async -> Bool = { _ in true }) -> AppToolbox {
+                            codingAllowed: @escaping @Sendable (AppValidatedToolCall) async -> Bool = { _ in true },
+                            mcpCall: @escaping @Sendable (String, JSONValue, Bool) async throws -> String = { _, _, _ in
+                                throw AppToolValidationError("MCP tools are unavailable.")
+                            }) -> AppToolbox {
         let timeout = limits.requestTimeoutSeconds
         let transport: any AppHTTPTransport
         let readPage: @Sendable (URL) async throws -> AppWebPage
@@ -476,6 +480,8 @@ public final class AppToolStore {
                 #else
                 throw AppToolValidationError("Workspace tools require macOS.")
                 #endif
+            }, mcp: { name, arguments, hasWebContent in
+                try await mcpCall(name, arguments, hasWebContent)
             })
     }
 

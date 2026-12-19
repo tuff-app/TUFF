@@ -118,6 +118,7 @@ These aren't app settings; they exist so changes can be compared.
 | --- | --- |
 | `TUFF_PHASES=1` | Print expert-cache and timing counters. |
 | `TUFF_EXPERT_LOOKAHEAD=off` | Turn off lookahead. |
+| `TUFF_MCP_CALL_TIMEOUT=N` | Seconds before an MCP tool call times out and its server restarts (default 30). |
 | `TUFF_SPECULATIVE=off` | Never turn speculation on automatically (Faster replies and guesses from the chat). An explicit `--speculative` still applies. |
 | `TUFF_EXPERT_LOOKAHEAD=staged` | Experimental: read only the best predicted expert into a spare buffer, used only if the next layer misses it, so the expert cache behaves as with lookahead off. |
 | `TUFF_SHARED_EXPERT_OVERLAP=on` | Overlap the shared expert with routed reads (Gemma 26B and Flash Next). |

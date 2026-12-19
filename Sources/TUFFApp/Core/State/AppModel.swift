@@ -577,7 +577,8 @@ public final class AppModel {
                 providerStore: AppRemoteProviderStore? = nil,
                 networkStatus: AppNetworkStatus? = nil,
                 deletionCleanup: AppModelDeletionCleanup? = nil,
-                mtpInstaller: (any AppMTPHeadInstallerClient)? = nil) {
+                mtpInstaller: (any AppMTPHeadInstallerClient)? = nil,
+                mcpServers: AppMCPServers? = nil) {
         let directory = (modelDirectory ?? AppModelLocation.defaultURL()).standardizedFileURL
         let installETAClock = SuspendingClock()
         let settingsProfileKey = installer.descriptor.settingsProfileKey
@@ -622,6 +623,16 @@ public final class AppModel {
         // pass an installer of their own.
         self.mtpInstaller = mtpInstaller ?? (settingsPersistenceEnabled ? RepackMTPHeadInstallerClient() : nil)
         self.deletionCleanup = deletionCleanup ?? (settingsPersistenceEnabled ? .standard : .none)
+        let resolvedMCP: AppMCPServers
+        if let mcpServers {
+            resolvedMCP = mcpServers
+        } else if settingsPersistenceEnabled {
+            resolvedMCP = AppMCPServers(configURL: AppMCPServers.defaultConfigURL())
+        } else {
+            resolvedMCP = AppMCPServers(configURL: nil)
+        }
+        self.mcpServers = resolvedMCP
+        self.mcpSnapshot = resolvedMCP.snapshot
         self.memorySampler = memorySampler
         self.attachmentStore = attachmentStore
         self.isVisionRuntimeSupported = visionRuntimeSupported
@@ -674,6 +685,7 @@ public final class AppModel {
         self.settingsStore.zoomLevel = settings.zoomLevel
         self.settingsStore.bypassModelRestrictions = settings.bypassModelRestrictions
         self.settingsStore.webSearchEnabled = settings.webSearchEnabled
+        self.settingsStore.mcpEnabled = settings.mcpEnabled
         self.settingsStore.pauseWebSearchWhenOffline = settings.pauseWebSearchWhenOffline
         self.settingsStore.runWebInSandbox = settings.runWebInSandbox
         self.settingsStore.runFilesInSandbox = settings.runFilesInSandbox
@@ -767,6 +779,10 @@ public final class AppModel {
             source.resume()
         }
         #endif
+        resolvedMCP.setApprovalHandler { [weak self] request in
+            guard let self else { return .deny }
+            return await self.requestMCPApproval(request)
+        }
     }
 
     public static let appleModelID = "apple.on-device"
@@ -3062,6 +3078,7 @@ public final class AppModel {
             settingsStore.zoomLevel = settings.zoomLevel
             settingsStore.bypassModelRestrictions = settings.bypassModelRestrictions
             settingsStore.webSearchEnabled = settings.webSearchEnabled
+            settingsStore.mcpEnabled = settings.mcpEnabled
             settingsStore.pauseWebSearchWhenOffline = settings.pauseWebSearchWhenOffline
             settingsStore.runWebInSandbox = settings.runWebInSandbox
             settingsStore.runFilesInSandbox = settings.runFilesInSandbox
@@ -3213,6 +3230,7 @@ public final class AppModel {
         settings.zoomLevel = zoomLevel
         settings.bypassModelRestrictions = bypassModelRestrictions
         settings.webSearchEnabled = settingsStore.webSearchEnabled
+        settings.mcpEnabled = settingsStore.mcpEnabled
         settings.pauseWebSearchWhenOffline = settingsStore.pauseWebSearchWhenOffline
         settings.runWebInSandbox = settingsStore.runWebInSandbox
         settings.runFilesInSandbox = settingsStore.runFilesInSandbox
@@ -3504,6 +3522,7 @@ public final class AppModel {
         }
         var request: AppGenerationRequest
         let capabilities = effectiveChatCapabilities
+        mcpSnapshot = mcpServers.snapshot
         do {
             request = try makeRequest(capabilities: capabilities)
         } catch let appError as AppInferenceError {
@@ -3637,7 +3656,7 @@ public final class AppModel {
         let workspace = codingWorkspacePath
         let reviewEdits = codingEditMode == .review
         var toolLimits = AppToolLimits.standard
-        if capabilities.fileWrite || capabilities.command { toolLimits.maximumToolRounds = 12 }
+        if capabilities.fileWrite || capabilities.command || capabilities.mcp { toolLimits.maximumToolRounds = 12 }
         let runner = AppAnswerRunner(
             client: scopedClient,
             toolbox: toolStore.makeToolbox(provider: settingsStore.searchProvider, limits: toolLimits,
@@ -3667,20 +3686,28 @@ public final class AppModel {
                             || current.fileWrite && self.codingEditMode == (reviewEdits ? .review : .immediate))
                             && (!capabilities.commandNetwork || current.commandNetwork)
                     case .searchFiles: return current.files
+                    case .mcp: return current.mcp
                     default: return false
                     }
                 }
-            }), limits: toolLimits)
+            },
+                                       mcpCall: { [weak self] name, arguments, hasWebContent in
+                    guard let self else { throw AppMCPError.unknownTool(name) }
+                    return try await self.mcpServers.call(name, arguments: arguments,
+                                                          webContentPresent: hasWebContent)
+                }), limits: toolLimits)
         let activity = toolStore.inferenceActivity
         activity.set(true)
         answerRun.observationStart = .begin()
         let answerRequest = request
         let cancellation = answerRun.cancellation
-        answerRun.task = Task.detached { [weak self, runner, answerRequest] in
+        let mcpTools = mcpServers.snapshot.enabledTools
+        answerRun.task = Task.detached { [weak self, runner, answerRequest, mcpTools] in
             let model = self
             await runner.run(answerRequest, capabilities: capabilities,
                              firstSourceID: firstSourceID, userText: userText,
-                             hasLocalContext: hasLocalContext, cancellation: cancellation) { [weak model] event in
+                             hasLocalContext: hasLocalContext, mcpTools: mcpTools,
+                             cancellation: cancellation) { [weak model] event in
                 await model?.apply(answer: event, for: conversationID)
             }
             // The terminal event clears activity on the main actor. Clearing
@@ -3983,7 +4010,8 @@ public final class AppModel {
                 maxNewTokens: AnthropicWire.defaultMaxTokens,
                 maxContextTokens: Self.remoteContextTokens,
                 temperature: 1, topK: nil, topP: nil,
-                tools: AppToolCatalog.definitions(for: capabilities),
+                tools: AppToolCatalog.definitions(for: capabilities,
+                                                  mcpTools: mcpServers.snapshot.enabledTools),
                 conversationKey: conversationStore.selectedConversationID?.uuidString)
         }
         var request = AppGenerationRequest(
@@ -4013,7 +4041,8 @@ public final class AppModel {
             runtimeOptions: effective.options(
                 prefillEnabled: runtimeOptions.prefillEnabled,
                 prefillChunkTokens: runtimeOptions.prefillChunkTokens),
-            tools: AppToolCatalog.definitions(for: capabilities),
+            tools: AppToolCatalog.definitions(for: capabilities,
+                                              mcpTools: mcpServers.snapshot.enabledTools),
             conversationKey: conversationStore.selectedConversationID?.uuidString,
             preservesFullHistory: automaticMemory)
         request.automaticSpeculation = fasterReplies
@@ -4239,7 +4268,8 @@ public final class AppModel {
             workspaceRead: workspace,
             fileWrite: workspace && codingEditMode != .readOnly,
             command: commands,
-            commandNetwork: commands && settingsStore.codingNetworkEnabled)
+            commandNetwork: commands && settingsStore.codingNetworkEnabled,
+            mcp: settingsStore.mcpEnabled && !mcpServers.definitions.isEmpty)
     }
 
     public var toolSupport: AppToolSupport {
@@ -4397,6 +4427,15 @@ public final class AppModel {
         }
     }
 
+    public var mcpEnabled: Bool {
+        get { settingsStore.mcpEnabled }
+        set {
+            guard settingsStore.mcpEnabled != newValue else { return }
+            settingsStore.mcpEnabled = newValue
+            persistSettings()
+        }
+    }
+
     public var fileSearchEnabled: Bool {
         get { settingsStore.fileSearchEnabled }
         set {
@@ -4521,6 +4560,63 @@ public final class AppModel {
             settingsStore.searchProvider = newValue
             persistSettings()
         }
+    }
+
+    public private(set) var mcpSnapshot = AppMCPConfigurationSnapshot.empty
+    public var mcpApprovalRequest: AppMCPApprovalRequest?
+    private var mcpApprovalContinuation: CheckedContinuation<AppMCPApprovalDecision, Never>?
+    public let mcpServers: AppMCPServers
+
+    public func refreshMCPServers() async {
+        await mcpServers.refresh()
+        mcpSnapshot = mcpServers.snapshot
+    }
+
+    public func setMCPServerEnabled(_ name: String, enabled: Bool) async {
+        await mcpServers.setServerEnabled(name, enabled: enabled)
+        mcpSnapshot = mcpServers.snapshot
+    }
+
+    public func setMCPToolEnabled(_ exposedName: String, enabled: Bool) {
+        mcpServers.setToolEnabled(exposedName, enabled: enabled)
+        mcpSnapshot = mcpServers.snapshot
+    }
+
+    public func revokeMCPPermissions() {
+        mcpServers.revokeAllPermissions()
+        mcpSnapshot = mcpServers.snapshot
+    }
+
+    public func answerMCPApproval(_ decision: AppMCPApprovalDecision) {
+        guard let continuation = mcpApprovalContinuation else { return }
+        mcpApprovalContinuation = nil
+        mcpApprovalRequest = nil
+        continuation.resume(returning: decision)
+    }
+
+    public func requestMCPApproval(_ request: AppMCPApprovalRequest) async -> AppMCPApprovalDecision {
+        mcpApprovalContinuation?.resume(returning: .deny)
+        mcpApprovalContinuation = nil
+        mcpApprovalRequest = nil
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: .deny)
+                    return
+                }
+                mcpApprovalContinuation = continuation
+                mcpApprovalRequest = request
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.mcpApprovalRequest == request else { return }
+                self.answerMCPApproval(.deny)
+            }
+        }
+    }
+
+    public func shutdownMCPServers() {
+        mcpServers.shutdown()
     }
 
     public var outputToolActivities: [AppToolActivity] { conversationStore.outputToolActivities }

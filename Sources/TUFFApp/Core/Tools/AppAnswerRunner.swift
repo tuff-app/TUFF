@@ -78,6 +78,7 @@ public struct AppAnswerRunner: Sendable {
                     firstSourceID: Int,
                     userText: String,
                     hasLocalContext: Bool = false,
+                    mcpTools: [AppMCPTool] = [],
                     cancellation: AppAnswerCancellation,
                     sink: @escaping @Sendable (AppAnswerEvent) async -> Void) async {
         let session = AppToolAnswerSession(capabilities: capabilities, limits: limits,
@@ -85,7 +86,8 @@ public struct AppAnswerRunner: Sendable {
                                            userText: userText,
                                            hasLocalContext: hasLocalContext
                                             || !request.imageAttachments.isEmpty
-                                            || request.history.contains(where: Self.turnContainsLocalContext))
+                                            || request.history.contains(where: Self.turnContainsLocalContext),
+                                           mcpTools: mcpTools)
         var current = request
         var malformedRetries = 0
         var inFlightRetries = 0
@@ -233,10 +235,13 @@ public struct AppAnswerRunner: Sendable {
             || turn.sources.contains(where: { $0.kind == .file }) {
             return true
         }
-        return turn.toolRounds.contains { round in
-            round.results.contains { result in
+        return turn.toolRounds.contains { (round: AppToolRound) in
+            round.results.contains { (result: AppToolResult) in
                 if result.name == AppToolName.searchFiles.rawValue {
                     return result.status == .succeeded
+                }
+                if AppMCPConfigurationSnapshot.isMCPToolName(result.name) {
+                    return result.status != .refused
                 }
                 guard result.status != .refused,
                       let name = AppToolName(rawValue: result.name) else { return false }

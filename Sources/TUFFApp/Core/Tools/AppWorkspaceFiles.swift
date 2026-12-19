@@ -1,6 +1,7 @@
 #if os(macOS)
 import Darwin
 import Foundation
+import TUFFModelCatalog
 
 /// File operations relative to a selected directory. Every component is opened
 /// without following symlinks; an open directory descriptor anchors the walk.
@@ -10,6 +11,18 @@ struct AppWorkspaceFiles: Sendable {
 
     func relativePath(_ path: String) -> String {
         root == "/" && path.hasPrefix("/") ? String(path.dropFirst()) : path
+    }
+
+    /// Whether `path` is `folder` or something in it, the way a
+    /// case-insensitive Mac volume sees it: letter case and composed or
+    /// decomposed accents don't matter. Uppercasing first also folds letters
+    /// such as "ſ", which the volume treats as "s". Compared as bytes so a
+    /// combining mark after a slash can't hide the slash.
+    static func isInside(_ path: String, folder: String) -> Bool {
+        func folded(_ text: String) -> String.UTF8View {
+            (text.uppercased().lowercased().decomposedStringWithCanonicalMapping + "/").utf8
+        }
+        return folded(path).starts(with: folded(folder))
     }
 
     private func openParent(_ requestedPath: String, writing: Bool = false) throws -> (Int32, String) {
@@ -22,6 +35,18 @@ struct AppWorkspaceFiles: Sendable {
         }
         if writing, components.contains(where: { $0.lowercased() == ".git" }) {
             throw Failure("Writing inside .git is not allowed.")
+        }
+        if writing {
+            // Whole Mac and home-folder workspaces include TUFF's own
+            // Application Support folder. Its config and MCP approvals decide
+            // what the model may do, so write tools must not reach it.
+            let resolved = (root as NSString).appendingPathComponent(path)
+            let target = (resolved as NSString).standardizingPath
+            let support = TUFFApplicationDirectories.applicationSupportURL()
+                .standardizedFileURL.path
+            if Self.isInside(target, folder: support) {
+                throw Failure("TUFF's own files cannot be changed from a chat.")
+            }
         }
         var parent = Darwin.open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard parent >= 0 else { throw Failure("The selected folder is unavailable.") }

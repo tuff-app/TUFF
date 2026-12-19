@@ -1,4 +1,5 @@
 import Foundation
+import TUFFInferenceTypes
 
 /// The operations tools run. Production wires the search provider, the page
 /// reader and the local index; tests pass fixtures.
@@ -7,15 +8,21 @@ public struct AppToolbox: Sendable {
     public var readWebpage: @Sendable (_ url: URL) async throws -> AppWebPage
     public var searchFiles: @Sendable (_ query: String, _ count: Int) async throws -> [AppFilePassage]
     public var coding: @Sendable (AppValidatedToolCall) async throws -> String
+    /// The last argument is whether web content is already in this answer.
+    /// An always-allowed MCP tool must ask again when a page could have
+    /// driven it.
+    public var mcp: @Sendable (String, JSONValue, Bool) async throws -> String
 
     public init(webSearch: @escaping @Sendable (String, Int) async throws -> AppWebSearchResponse,
                 readWebpage: @escaping @Sendable (URL) async throws -> AppWebPage,
                 searchFiles: @escaping @Sendable (String, Int) async throws -> [AppFilePassage],
-                coding: @escaping @Sendable (AppValidatedToolCall) async throws -> String = { _ in throw AppToolValidationError("Workspace tools are unavailable.") }) {
+                coding: @escaping @Sendable (AppValidatedToolCall) async throws -> String = { _ in throw AppToolValidationError("Workspace tools are unavailable.") },
+                mcp: @escaping @Sendable (String, JSONValue, Bool) async throws -> String = { _, _, _ in throw AppToolValidationError("MCP tools are unavailable.") }) {
         self.webSearch = webSearch
         self.readWebpage = readWebpage
         self.searchFiles = searchFiles
         self.coding = coding
+        self.mcp = mcp
     }
 }
 
@@ -76,14 +83,16 @@ public final class AppToolAnswerSession: @unchecked Sendable {
     /// Search texts the user wrote as the whole message, a whole line or a
     /// quoted phrase. Each may be sent once after local context exists.
     private var userQueryCandidates: Set<String>
+    private let mcpTools: [AppMCPTool]
     private static let minimumUserQueryCharacters = 4
 
     public init(capabilities: AppChatCapabilities, limits: AppToolLimits = .standard,
                 toolbox: AppToolbox, firstSourceID: Int = 1, userText: String,
-                hasLocalContext: Bool = false) {
+                hasLocalContext: Bool = false, mcpTools: [AppMCPTool] = []) {
         self.capabilities = capabilities
         self.limits = limits
         self.toolbox = toolbox
+        self.mcpTools = mcpTools
         self.hasLocalContext = hasLocalContext
         self.userText = userText
         self.userQueryCandidates = Self.userQueryCandidates(in: userText)
@@ -166,7 +175,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
     private func run(_ call: AppToolCall, characterLimit: Int) async -> AppToolResult {
         let validated: AppValidatedToolCall
         do {
-            validated = try AppToolCatalog.validate(call, capabilities: capabilities)
+            validated = try AppToolCatalog.validate(call, capabilities: capabilities, mcpTools: mcpTools)
         } catch {
             return refused(call, "\(error)")
         }
@@ -175,7 +184,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
         }
         let isCoding: Bool
         switch validated {
-        case .listFiles, .readFile, .writeFile, .editFile, .runCommand: isCoding = true
+        case .listFiles, .readFile, .writeFile, .editFile, .runCommand, .mcp: isCoding = true
         default: isCoding = false
         }
         if isCoding, failedCodingCalls.contains(where: {
@@ -226,12 +235,18 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                 if !passages.isEmpty { hasLocalContext = true }
                 return fileResult(call, query: query, passages: passages,
                                   characterLimit: characterLimit)
-            case .listFiles, .readFile, .writeFile, .editFile, .runCommand:
-                let text = try await toolbox.coding(validated)
+            case .listFiles, .readFile, .writeFile, .editFile, .runCommand, .mcp:
+                let text: String
+                if case .mcp(let name, let arguments) = validated {
+                    text = try await toolbox.mcp(name, arguments,
+                                                 sources.contains { $0.kind == .web })
+                } else {
+                    text = try await toolbox.coding(validated)
+                }
                 // A successful write/edit/command may have changed the
                 // workspace, so previously failing calls can be useful again.
                 switch validated {
-                case .writeFile, .editFile, .runCommand: failedCodingCalls.removeAll()
+                case .writeFile, .editFile, .runCommand, .mcp: failedCodingCalls.removeAll()
                 default: break
                 }
                 hasLocalContext = true
@@ -248,6 +263,15 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                 AppWebPageError.transport(.cancelled) {
             return .init(callID: call.id, name: call.name, status: .cancelled,
                          modelText: "Stopped by the user.", summary: "Stopped")
+        } catch let failure as AppMCPError {
+            failedCodingCalls.append(call)
+            hasLocalContext = true
+            let text = "\(failure)"
+            localTexts.append(text)
+            let limited = String(text.prefix(characterLimit))
+            return .init(callID: call.id, name: call.name, status: .failed,
+                         modelText: limited + (text.count > characterLimit ? "\n[Output truncated.]" : ""),
+                         summary: String(failure.description.prefix(200)))
         } catch let failure as AppCommandFailure {
             failedCodingCalls.append(call)
             // A non-zero command can still print private workspace contents.
@@ -263,7 +287,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
         } catch {
             // The error may quote a file name or path from the workspace.
             switch validated {
-            case .listFiles, .readFile, .writeFile, .editFile, .runCommand:
+            case .listFiles, .readFile, .writeFile, .editFile, .runCommand, .mcp:
                 failedCodingCalls.append(call)
                 hasLocalContext = true
             case .webSearch, .readWebpage, .searchFiles: break

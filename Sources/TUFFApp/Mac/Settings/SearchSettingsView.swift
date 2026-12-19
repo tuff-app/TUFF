@@ -46,6 +46,9 @@ struct SearchSettingsView: View {
                     .disabled(model.isRunning)
                 }
             }
+            Section("MCP servers") {
+                mcpRows
+            }
             Section("Limits") {
                 let limits = AppToolLimits.standard
                 LabeledContent("Per answer") {
@@ -64,6 +67,7 @@ struct SearchSettingsView: View {
         // key saved: the page eases to its new layout.
         .animation(TUFFMotion.standard, value: rowsKey)
         .onAppear { model.toolStore.refreshKeyPresence() }
+        .task { await model.refreshMCPServers() }
         .tuffConfirm("Remove every folder and delete the search index?",
                      isPresented: $confirmingRemoval,
                      message: "Your files are not touched. TUFF stops reading the folders "
@@ -74,9 +78,85 @@ struct SearchSettingsView: View {
         }
     }
 
+    @ViewBuilder
+    private var mcpRows: some View {
+        let snapshot = model.mcpSnapshot
+        if let error = snapshot.configError {
+            Label(error, systemImage: "exclamationmark.triangle.fill")
+                .settingsNote(tone: .warning)
+        }
+        if !snapshot.configPath.isEmpty {
+            HStack {
+                Text("mcp.json")
+                Spacer()
+                Button("Show in Finder") {
+                    let url = URL(fileURLWithPath: snapshot.configPath)
+                    let manager = FileManager.default
+                    // The file is optional and often does not exist yet. Reveal
+                    // its folder then, instead of silently selecting nothing.
+                    if !manager.fileExists(atPath: url.path) {
+                        try? manager.createDirectory(at: url.deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
+                    }
+                    let target = manager.fileExists(atPath: url.path)
+                        ? url : url.deletingLastPathComponent()
+                    NSWorkspace.shared.activateFileViewerSelecting([target])
+                }
+            }
+        }
+        if snapshot.servers.isEmpty {
+            Text(snapshot.configError == nil ? "No MCP servers configured in mcp.json." : "")
+                .settingsNote()
+        }
+        ForEach(snapshot.servers) { server in
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(server.name, isOn: Binding(
+                    get: { server.isEnabled },
+                    set: { value in Task { await model.setMCPServerEnabled(server.name, enabled: value) } }))
+                .disabled(model.isRunning)
+                Text(server.command)
+                    .appFont(.caption)
+                    .foregroundStyle(TUFFDesign.secondaryTextColor)
+                switch server.status {
+                case .disabled:
+                    Text("Off. Its program is not started until you turn it on.")
+                        .settingsNote()
+                case .ready:
+                    Text("\(server.tools.filter(\.isEnabled).count) of \(server.tools.count) tools enabled")
+                        .settingsNote()
+                case .failed(let message):
+                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                        .settingsNote(tone: .warning)
+                }
+                if server.isEnabled {
+                    ForEach(server.tools) { entry in
+                        Toggle(entry.tool.originalName, isOn: Binding(
+                            get: { entry.isEnabled },
+                            set: { value in model.setMCPToolEnabled(entry.tool.exposedName, enabled: value) }))
+                        .disabled(model.isRunning)
+                        if entry.isAlwaysAllowed {
+                            Text("Always allowed · tool \(entry.tool.exposedName)")
+                                .settingsNote()
+                        }
+                    }
+                }
+            }
+        }
+        if !snapshot.servers.isEmpty {
+            Label("\(snapshot.enabledToolCount) MCP tools will be offered to the model.",
+                  systemImage: "hammer")
+                .settingsNote()
+            Text("MCP servers run as separate local programs with your user privileges, outside the command sandbox. Their tool results are treated as local content, and each call asks for your approval unless you choose Always allow.")
+                .settingsNote()
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Revoke all MCP approvals") { model.revokeMCPPermissions() }
+                .disabled(snapshot.servers.allSatisfy { $0.allowedTools.isEmpty })
+        }
+    }
+
     /// The settings whose value decides which rows the page has.
     private var rowsKey: String {
-        "\(model.runWebInSandbox)\(sandboxFailed)\(model.runFilesInSandbox)\(filesSandboxFailed)"
+        "\(model.mcpSnapshot)\(model.runWebInSandbox)\(sandboxFailed)\(model.runFilesInSandbox)\(filesSandboxFailed)"
             + "\(model.searchProvider)\(model.toolStore.folders.map(\.id))"
             + "\(model.toolStore.keyPresence[model.searchProvider] == true)\(model.toolStore.isIndexing)"
     }
