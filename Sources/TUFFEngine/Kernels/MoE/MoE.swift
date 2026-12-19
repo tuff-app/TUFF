@@ -680,6 +680,14 @@ final class MoE {
         return reusableRoutedArgBuffer
     }
 
+    private lazy var guessArgBuffer: MTLBuffer = reusableRoutedArgBuffer.device.makeBuffer(
+        length: reusableRoutedArgBuffer.length, options: reusableRoutedArgBuffer.resourceOptions)!
+    func makeGuessArgumentBuffer(routedBlobs: [MTLBuffer], topK: UInt32) -> MTLBuffer {
+        validate(routedBlobs: routedBlobs, topK: topK)
+        encodeRoutedArgumentBuffer(guessArgBuffer, routedBlobs: routedBlobs)
+        return guessArgBuffer
+    }
+
     func encodeRoutedPersistentPhase1U16Load(
         commandBuffer: MTLCommandBuffer,
         routedArgBuffer: MTLBuffer,
@@ -779,6 +787,7 @@ final class MoE {
         routedBlobs: [MTLBuffer],
         routedOffsets: MoEExpertOffsets,
         acts: MTLBuffer,
+        slotOrder: [UInt32] = Array(0..<16),
         routingWeights: MTLBuffer,
         routingWeightsOffset: Int = 0,
         residual: MTLBuffer,
@@ -813,6 +822,7 @@ final class MoE {
         encoder.setBytes(&intermediate, length: MemoryLayout<UInt32>.stride, index: 7)
         var widths = bitWidths
         encoder.setBytes(&widths, length: MemoryLayout<MoEExpertBitWidths>.stride, index: 8)
+        encoder.setBytes(slotOrder, length: slotOrder.count * MemoryLayout<UInt32>.stride, index: 9)
         // One SIMD group per routed expert: the kernel indexes `partial` and
         // the blob array by `sg_idx`, so the threadgroup has to be exactly as
         // wide as the selection. This was 256 — eight SIMD groups — for as

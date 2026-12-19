@@ -138,6 +138,59 @@ import TUFFValidationSupport
         #expect(prefetchedModel.expertReadMetrics.usefulPrefetchReads == beforeRepeat.usefulPrefetchReads)
     }
 
+    /// The early-prefetch path must be output-exact, including when its
+    /// prediction is wrong and when some predicted experts are not resident.
+    /// The forced prediction [0,1,2,3,8,...13] hits both cases in the same
+    /// run: four ready experts are computed early, six count as still on
+    /// disk, and the real router decides independently.
+    @Test func earlyExpertPrefetchIsOutputExactWithWrongAndUnreadyGuesses() async throws {
+        let config = ArchConfig.qwen4ExpToy()
+        let dir = try Qwen4ExpToySynthetic.write()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let ctx = try MetalContext()
+
+        let predicted = [0, 1, 2, 3, 8, 9, 10, 11, 12, 13]
+        func runner(_ enabled: Bool) async throws -> RealForwardRunner {
+            // The speculative path needs the mapped-expert streamer; a slot
+            // cache has no per-expert residency to guess about.
+            let model = try Model.load(directoryURL: dir, device: ctx.device,
+                                       expecting: config)
+            for layer in 0..<config.numLayers {
+                let plan = try #require(try model.planRoutedExperts(
+                    layer: layer, experts: Array(0..<8), purpose: .prefetch))
+                let operation = try model.expertPrefetchOperation(plan: plan)
+                try await Task.detached { try operation() }.value
+            }
+            let r = try RealForwardRunner(model: model, context: ctx, maxContext: 64)
+            r.earlyExpertPrefetch = enabled
+            r.debugPredictedExpertsOverride = predicted
+            r.debugUnreadExperts = Set(8...13)
+            return r
+        }
+
+        let ordinary = try await runner(false)
+        let early = try await runner(true)
+        let ordinaryLogits = try makeLogits(ctx, vocab: config.vocabSize)
+        let earlyLogits = try makeLogits(ctx, vocab: config.vocabSize)
+
+        // Layer 0 is never predicted, so only later layers can be wrong.
+        var wrongGuesses = 0
+        early.debugRouterSink = { layer, experts in
+            if layer > 0, !Set(predicted.prefix(4)).isSubset(of: experts) { wrongGuesses += 1 }
+        }
+
+        for (position, token) in [Int32(7), 3, 11, 5].enumerated() {
+            try await ordinary.produce(token: token, position: position, into: ordinaryLogits)
+            try await early.produce(token: token, position: position, into: earlyLogits)
+            #expect(Fp16Buffer.read(earlyLogits, count: config.vocabSize)
+                    == Fp16Buffer.read(ordinaryLogits, count: config.vocabSize),
+                    "decode at position \(position) differs between the two paths")
+        }
+        #expect(early.debugEarlyGuessUses > 0)
+        #expect(wrongGuesses > 0)
+        #expect(ordinary.debugEarlyGuessUses == 0)
+    }
+
     /// The per-layer sink is how a forward pass gets bisected against a
     /// reference trace — it found a GDN decoding INT4 at the wrong group size
     /// and a full-attention layer reading stream 0 instead of the stream
