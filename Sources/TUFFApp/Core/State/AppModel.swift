@@ -220,6 +220,13 @@ public final class AppModel {
         get { settingsStore.reasoningEffort }
         set { settingsStore.reasoningEffort = newValue }
     }
+    public var reasoningLevel: GPTOSSReasoningEffort? {
+        get { settingsStore.reasoningLevel }
+        set { settingsStore.reasoningLevel = newValue }
+    }
+    public var effectiveReasoningLevel: GPTOSSReasoningEffort {
+        reasoningLevel ?? selectedDescriptor.defaultEffortLevel
+    }
     public var preserveThinking: Bool {
         get { settingsStore.preserveThinking }
         set { settingsStore.preserveThinking = newValue }
@@ -659,6 +666,7 @@ public final class AppModel {
         self.reasoning = installer.descriptor.reasoningControl == .alwaysOn
             ? .on : modelSettings.defaultReasoning
         self.reasoningEffort = modelSettings.defaultReasoningEffort
+        self.settingsStore.reasoningLevel = modelSettings.defaultReasoningLevel
         self.preserveThinking = modelSettings.preserveThinking
         self.settingsStore.systemPrompt = modelSettings.systemPrompt
         self.settingsStore.newlineShortcut = settings.newlineShortcut
@@ -3093,6 +3101,7 @@ public final class AppModel {
             rdadvisePolicy: runtimeOptions.rdadvisePolicy,
             defaultReasoning: reasoning,
             defaultReasoningEffort: reasoningEffort,
+            defaultReasoningLevel: settingsStore.reasoningLevel,
             preserveThinking: preserveThinking,
             systemPrompt: modelSystemPrompt, denseResidentLayerCount: {
                 if case .bounded(let layers) = runtimeOptions.denseResidencyPolicy { return layers.count }
@@ -3152,6 +3161,7 @@ public final class AppModel {
         reasoning = selectedDescriptor.reasoningControl == .alwaysOn
             ? .on : profile.defaultReasoning
         reasoningEffort = profile.defaultReasoningEffort
+        settingsStore.reasoningLevel = profile.defaultReasoningLevel
         preserveThinking = profile.preserveThinking
         settingsStore.systemPrompt = profile.systemPrompt
     }
@@ -3986,6 +3996,14 @@ public final class AppModel {
                 tools: AppToolCatalog.definitions(for: capabilities),
                 conversationKey: conversationStore.selectedConversationID?.uuidString)
         }
+        // A level belongs to a thinking turn. Sending it with thinking off
+        // makes RealInferenceSession.allowsTextBridge refuse the text bridge,
+        // so the next message re-reads the chat even though nothing about the
+        // rendered prompt changed. GPT-OSS is the exception: its effort is the
+        // whole reasoning mechanism and `reasoning` stays off by design.
+        let requestReasoning: ChatReasoning = selectedDescriptor.family == .gptOss
+            ? .off
+            : (selectedDescriptor.reasoningControl == .alwaysOn ? .on : reasoning)
         var request = AppGenerationRequest(
             modelDirectory: URL(fileURLWithPath: modelPathText),
             // Attached files become prompt text here, at the one point where
@@ -3999,11 +4017,11 @@ public final class AppModel {
             imageAttachments: imageAttachments,
             maxNewTokens: maxNewTokensOverride ?? effective.maxContextTokens,
             maxContextTokens: effective.maxContextTokens,
-            reasoning: selectedDescriptor.family == .gptOss
-                ? .off
-                : (selectedDescriptor.reasoningControl == .alwaysOn ? .on : reasoning),
+            reasoning: requestReasoning,
             reasoningEffort: selectedDescriptor.family == .gptOss
-                ? reasoningEffort : nil,
+                ? reasoningEffort
+                : (requestReasoning == .on && selectedDescriptor.hasEffortLevels
+                   ? reasoningLevel : nil),
             preserveThinking: selectedDescriptor.family == .qwen36
                 && preserveThinking,
             temperature: Float(temperature),

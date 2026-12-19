@@ -3,6 +3,7 @@ import TUFFModelCatalog
 import TUFFRuntimeDescriptions
 import TUFFRepackCore
 import TUFFRuntimeManagement
+import TUFFInferenceTypes
 
 public enum AppReasoningControl: Equatable, Sendable {
     case toggle
@@ -224,6 +225,20 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
     public var family: ModelFamily {
         catalogDescriptor.flatMap { ModelFamily(rawValue: $0.family.rawValue) }
             ?? (self == .qwen36 ? .qwen36 : .gemma4)
+    }
+
+    public var hasEffortLevels: Bool {
+        // For a custom checkpoint this is the template it was imported with,
+        // so one based on Qwen 4, Inkling 2 or Bonsai 2.5 has levels too.
+        if let id = catalogDescriptor?.id {
+            return EffortLevelSupport.supports(modelID: id)
+        }
+        // Neither a catalog model nor a custom checkpoint with a known template.
+        return false
+    }
+
+    public var defaultEffortLevel: GPTOSSReasoningEffort {
+        family == .qwen4Exp ? .medium : .high
     }
 
     public var chatDialect: ChatDialect {

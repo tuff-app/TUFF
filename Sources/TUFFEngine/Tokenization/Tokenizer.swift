@@ -1,4 +1,5 @@
 import TUFFInferenceTypes
+import TUFFRuntimeDescriptions
 import Foundation
 import Hub
 import Tokenizers
@@ -128,10 +129,24 @@ public struct GFTokenizer: @unchecked Sendable {
     /// Qwen 4 is ChatML with its own system turn and thinking markers; see
     /// `Qwen4Prompt`. Detected from the installed chat template.
     public let rendersQwen4Prompt: Bool
+    let rendersXhighEffort: Bool
+    static let xhighEffortMarker = EffortLevelSupport.xhighEffortMarker
 
-    private static let xhighEffortMarker = "reasoning_effort|default('xhigh')"
-    private static let xhighEffortInstruction = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
-    private let statesXhighEffort: Bool
+    static func xhighEffort(_ level: ModelReasoningEffort?) -> String {
+        switch level {
+        case .low: return "low"
+        case .medium: return "medium"
+        case .high, nil: return "xhigh"
+        }
+    }
+
+    static func xhighEffortInstruction(_ level: ModelReasoningEffort?) -> String? {
+        switch xhighEffort(level) {
+        case "xhigh": return "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+        case "low": return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+        default: return nil
+        }
+    }
 
     private let encodingCache = TokenizerEncodingCache()
 
@@ -357,7 +372,7 @@ public struct GFTokenizer: @unchecked Sendable {
         gemmaSchemaTemplate = chatTemplate.flatMap(GemmaSchemaTemplate.extending)
         memoizesToolTemplate = TokenizerEncodingCache.permitsTemplateMemoization(chatTemplate)
         rendersQwen4Prompt = chatTemplate?.contains(Qwen4Prompt.detectionMarker) ?? false
-        statesXhighEffort = chatTemplate?.contains(Self.xhighEffortMarker) ?? false
+        rendersXhighEffort = EffortLevelSupport.supportsTemplate(chatTemplate)
         self.decoding = try Self.verifyDecoderConfiguration(tokenizerData)
 
         // The same `added_tokens[special == true]` ID set the library's
@@ -761,8 +776,23 @@ public struct GFTokenizer: @unchecked Sendable {
                                           preserveThinking: preserveThinking,
                                           reasoningEffort: reasoningEffort)
         case .chatml:
+            var messages = messages
+            if rendersXhighEffort, reasoning == .on,
+               let instruction = Self.xhighEffortInstruction(reasoningEffort) {
+                if let first = messages.first, first.role == .system,
+                   let content = first.content?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !content.isEmpty {
+                    messages[0] = Message(role: .system, content: instruction + "\n\n" + content)
+                } else {
+                    if messages.first?.role == .system { messages.removeFirst() }
+                    messages.insert(Message(role: .system, content: instruction), at: 0)
+                }
+            } else if reasoningEffort != nil, !rendersXhighEffort {
+                throw GFTokenizerError.unsupportedForDialect(
+                    "graded reasoning effort for this chat template")
+            }
             return try chatMLChatTemplate(
-                statesXhighEffort && reasoning == .on ? Self.addingXhighEffort(to: messages) : messages,
+                messages,
                 reasoning: reasoning,
                 preserveThinking: preserveThinking)
         case .harmony:
@@ -887,15 +917,6 @@ public struct GFTokenizer: @unchecked Sendable {
         case .gemma4_E2B, .gemma4_E4B: return ""
         default: return "<|channel>thought\n<channel|>"
         }
-    }
-
-    private static func addingXhighEffort(to messages: [Message]) -> [Message] {
-        guard let first = messages.first, first.role == .system else {
-            return [Message(role: .system, content: xhighEffortInstruction)] + messages
-        }
-        let system = first.content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let content = system.isEmpty ? xhighEffortInstruction : xhighEffortInstruction + "\n\n" + system
-        return [Message(role: .system, content: content)] + messages.dropFirst()
     }
 
     private func chatMLChatTemplate(
@@ -1048,10 +1069,22 @@ public struct GFTokenizer: @unchecked Sendable {
                 ] as [String: any Sendable],
             ]
         }
-        let identity = ToolChatEncodingIdentity(
+        var identity = ToolChatEncodingIdentity(
             messages: messages, tools: tools, reasoning: reasoning,
             preserveThinking: preserveThinking, addGenerationPrompt: addGenerationPrompt,
             extendsSchema: extendsSchema)
+        var context: [String: any Sendable] = [
+            "enable_thinking": reasoning == .on,
+            "preserve_thinking": preserveThinking,
+        ]
+        if reasoningEffort != nil, dialect == .chatml, !rendersQwen4Prompt, !rendersXhighEffort {
+            throw GFTokenizerError.unsupportedForDialect(
+                "graded reasoning effort for this chat template")
+        }
+        if rendersXhighEffort, reasoning == .on {
+            context["reasoning_effort"] = Self.xhighEffort(reasoningEffort)
+            identity.effort = Self.xhighEffort(reasoningEffort)
+        }
         return try encodingCache.value(for: memoizesToolTemplate ? identity.key : nil) {
             try tokenizer.applyChatTemplate(
             messages: upstreamMessages,
@@ -1060,10 +1093,7 @@ public struct GFTokenizer: @unchecked Sendable {
             truncation: false,
             maxLength: nil,
             tools: upstreamTools,
-            additionalContext: [
-                "enable_thinking": reasoning == .on,
-                "preserve_thinking": preserveThinking,
-            ]
+            additionalContext: context
             ).map(Int32.init)
         }
     }

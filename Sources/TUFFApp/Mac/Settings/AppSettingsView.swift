@@ -348,9 +348,15 @@ struct AppSettingsView: View {
             Section("Reasoning default") {
                 switch control {
                 case .toggle, .toggleWithPreservation:
-                    GlassChoiceRow(title: "Thinking", selection: profileBinding(\.defaultReasoning),
-                                   options: [ChatReasoning.off, .on],
-                                   label: { $0 == .on ? "On" : "Off" })
+                    if selectedProfileInstall.descriptor.hasEffortLevels {
+                        GlassChoiceRow(title: "Thinking", selection: defaultThinkingLevelBinding,
+                                       options: [GPTOSSReasoningEffort?.none, .low, .medium, .high],
+                                       label: { $0?.rawValue.capitalized ?? "Off" })
+                    } else {
+                        GlassChoiceRow(title: "Thinking", selection: profileBinding(\.defaultReasoning),
+                                       options: [ChatReasoning.off, .on],
+                                       label: { $0 == .on ? "On" : "Off" })
+                    }
                 case .graded:
                     GlassChoiceRow(title: "Effort", selection: profileBinding(\.defaultReasoningEffort),
                                    options: GPTOSSReasoningEffort.allCases,
@@ -364,6 +370,20 @@ struct AppSettingsView: View {
                         .settingsNote()
                 }
             }
+        }
+    }
+
+    private var defaultThinkingLevelBinding: Binding<GPTOSSReasoningEffort?> {
+        Binding {
+            selectedProfile.defaultReasoning == .on
+                ? (selectedProfile.defaultReasoningLevel
+                    ?? selectedProfileInstall.descriptor.defaultEffortLevel)
+                : nil
+        } set: { value in
+            var profile = selectedProfile
+            profile.defaultReasoning = value == nil ? .off : .on
+            if let value { profile.defaultReasoningLevel = value }
+            model.updateSettingsProfile(profile, for: selectedProfileInstall)
         }
     }
 

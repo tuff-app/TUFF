@@ -25,6 +25,7 @@ public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
     public var rdadvisePolicy: AppRDAdvicePolicy
     public var defaultReasoning: ChatReasoning
     public var defaultReasoningEffort: GPTOSSReasoningEffort
+    public var defaultReasoningLevel: GPTOSSReasoningEffort?
     public var preserveThinking: Bool
     /// The system prompt sent ahead of every chat with this model. Catalog
     /// profiles start with TUFF's model-aware default; empty explicitly means
@@ -47,6 +48,7 @@ public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
                 rdadvisePolicy: AppRDAdvicePolicy = .off,
                 defaultReasoning: ChatReasoning = .off,
                 defaultReasoningEffort: GPTOSSReasoningEffort = .medium,
+                defaultReasoningLevel: GPTOSSReasoningEffort? = nil,
                 preserveThinking: Bool = false,
                 systemPrompt: String = "", denseResidentLayerCount: Int? = nil) {
         self.automaticMemory = automaticMemory
@@ -63,6 +65,7 @@ public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
         self.rdadvisePolicy = rdadvisePolicy
         self.defaultReasoning = defaultReasoning
         self.defaultReasoningEffort = defaultReasoningEffort
+        self.defaultReasoningLevel = defaultReasoningLevel
         self.preserveThinking = preserveThinking
         self.systemPrompt = systemPrompt
         self.denseResidentLayerCount = denseResidentLayerCount
@@ -113,6 +116,7 @@ public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
         case rdadvisePolicy
         case defaultReasoning
         case defaultReasoningEffort
+        case defaultReasoningLevel
         case preserveThinking
         case systemPrompt
         case denseResidentLayerCount
@@ -146,6 +150,8 @@ public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
             ChatReasoning.self, forKey: .defaultReasoning) ?? .off
         defaultReasoningEffort = try container.decodeIfPresent(
             GPTOSSReasoningEffort.self, forKey: .defaultReasoningEffort) ?? .medium
+        defaultReasoningLevel = try container.decodeIfPresent(
+            GPTOSSReasoningEffort.self, forKey: .defaultReasoningLevel)
         preserveThinking = try container.decodeIfPresent(
             Bool.self, forKey: .preserveThinking) ?? false
         systemPrompt = try container.decodeIfPresent(

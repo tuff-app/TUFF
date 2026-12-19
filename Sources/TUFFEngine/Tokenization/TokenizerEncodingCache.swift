@@ -99,6 +99,7 @@ struct ToolChatEncodingIdentity: Encodable {
     let addGenerationPrompt: Bool
     let extendsSchema: Bool
     let jsonTypes: [UInt8]
+    var effort: String?
 
     init(messages: [GFTokenizer.Message], tools: [GFTokenizer.FunctionDefinition],
          reasoning: ChatReasoning, preserveThinking: Bool,

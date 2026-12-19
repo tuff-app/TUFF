@@ -117,7 +117,9 @@ public struct AppGenerationRequest: Equatable, Sendable {
         try Self.validateReasoning(
             family: family,
             reasoning: reasoning,
-            reasoningEffort: reasoningEffort)
+            reasoningEffort: reasoningEffort,
+            manifestModelID: Self.manifestModelID(directory: modelDirectory),
+            chatTemplate: Self.chatTemplate(directory: modelDirectory))
         try Self.validateImageCapacity(
             imageCount: imageAttachments.count,
             maxContextTokens: maxContextTokens,
@@ -182,19 +184,46 @@ public struct AppGenerationRequest: Equatable, Sendable {
         }
     }
 
+    static let bonsai25ModelID = EffortLevelSupport.bonsai25ManifestModelID
+
+    static func supportsEffortLevels(family: ModelFamily, manifestModelID: String?) -> Bool {
+        EffortLevelSupport.supports(family: family, manifestModelID: manifestModelID)
+    }
+
+    private static func manifestModelID(directory: URL) -> String? {
+        let url = directory.appendingPathComponent("manifest.json")
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return root["modelID"] as? String
+    }
+
+    private static func chatTemplate(directory: URL) -> String? {
+        try? String(contentsOf: directory.appendingPathComponent("tokenizer/chat_template.jinja"),
+                    encoding: .utf8)
+    }
+
+    /// A custom checkpoint has its own manifest id, so a Qwen 3.6 family one is
+    /// also accepted by its chat template, which is what the engine goes by.
+    /// The template is only read when the id didn't settle it.
     static func validateReasoning(
         family: ModelFamily,
         reasoning: ChatReasoning,
-        reasoningEffort: ModelReasoningEffort?
+        reasoningEffort: ModelReasoningEffort?,
+        manifestModelID: String? = nil,
+        chatTemplate: @autoclosure () -> String? = nil
     ) throws {
         if family == .gptOss {
             guard reasoning == .off else {
                 throw AppInferenceError.invalidRequest(
                     "GPT-OSS uses graded reasoning effort, not an on/off switch.")
             }
-        } else if family != .inkling2 && reasoningEffort != nil {
+        } else if reasoningEffort != nil,
+                  !supportsEffortLevels(family: family, manifestModelID: manifestModelID),
+                  !(family == .qwen36 && EffortLevelSupport.supportsTemplate(chatTemplate())) {
             throw AppInferenceError.invalidRequest(
-                "Graded reasoning effort is supported by GPT-OSS and Inkling 2.")
+                "Graded reasoning effort is supported by GPT-OSS, Inkling 2, Qwen 4 and Bonsai 2.5.")
         }
     }
 
