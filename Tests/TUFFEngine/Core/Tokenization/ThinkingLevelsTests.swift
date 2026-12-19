@@ -151,9 +151,20 @@ import TUFFTestSupport
         }
     }
 
-    @Test(.enabled(if: laneProvides("TUFF_BONSAI_27B_PACK")))
+    /// Bonsai 2.5 27B and Qwen 3.8 27B ship the same template. These use the
+    /// folders the models lane provides, as ChatMLEffortTests does.
+    @Test(.enabled(if: laneProvides("TUFF_PRISM_27B_OUTPUT")))
     func installedBonsaiPackMatchesItsTemplateAtEveryLevel() async throws {
-        let pack = try #require(ProcessInfo.processInfo.environment["TUFF_BONSAI_27B_PACK"])
+        try await installedPackMatchesItsTemplateAtEveryLevel("TUFF_PRISM_27B_OUTPUT")
+    }
+
+    @Test(.enabled(if: laneProvides("TUFF_QWEN_DENSE_OUTPUT")))
+    func installedQwen38PackMatchesItsTemplateAtEveryLevel() async throws {
+        try await installedPackMatchesItsTemplateAtEveryLevel("TUFF_QWEN_DENSE_OUTPUT")
+    }
+
+    private func installedPackMatchesItsTemplateAtEveryLevel(_ variable: String) async throws {
+        let pack = try #require(ProcessInfo.processInfo.environment[variable])
         let tok = try await GFTokenizer.load(forModelDirectory: URL(fileURLWithPath: pack))
         #expect(!tok.rendersQwen4Prompt)
         #expect(tok.rendersXhighEffort)
