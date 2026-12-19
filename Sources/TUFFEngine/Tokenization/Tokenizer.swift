@@ -1,4 +1,5 @@
 import TUFFInferenceTypes
+import TUFFRuntimeDescriptions
 import Foundation
 import Hub
 import Tokenizers
@@ -129,7 +130,7 @@ public struct GFTokenizer: @unchecked Sendable {
     /// `Qwen4Prompt`. Detected from the installed chat template.
     public let rendersQwen4Prompt: Bool
     let rendersXhighEffort: Bool
-    static let xhighEffortMarker = "reasoning_effort|default('xhigh')"
+    static let xhighEffortMarker = EffortLevelSupport.xhighEffortMarker
 
     static func xhighEffort(_ level: ModelReasoningEffort?) -> String {
         switch level {
@@ -371,7 +372,7 @@ public struct GFTokenizer: @unchecked Sendable {
         gemmaSchemaTemplate = chatTemplate.flatMap(GemmaSchemaTemplate.extending)
         memoizesToolTemplate = TokenizerEncodingCache.permitsTemplateMemoization(chatTemplate)
         rendersQwen4Prompt = chatTemplate?.contains(Qwen4Prompt.detectionMarker) ?? false
-        rendersXhighEffort = chatTemplate?.contains(Self.xhighEffortMarker) ?? false
+        rendersXhighEffort = EffortLevelSupport.supportsTemplate(chatTemplate)
         self.decoding = try Self.verifyDecoderConfiguration(tokenizerData)
 
         // The same `added_tokens[special == true]` ID set the library's

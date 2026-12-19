@@ -3996,6 +3996,14 @@ public final class AppModel {
                 tools: AppToolCatalog.definitions(for: capabilities),
                 conversationKey: conversationStore.selectedConversationID?.uuidString)
         }
+        // A level belongs to a thinking turn. Sending it with thinking off
+        // makes RealInferenceSession.allowsTextBridge refuse the text bridge,
+        // so the next message re-reads the chat even though nothing about the
+        // rendered prompt changed. GPT-OSS is the exception: its effort is the
+        // whole reasoning mechanism and `reasoning` stays off by design.
+        let requestReasoning: ChatReasoning = selectedDescriptor.family == .gptOss
+            ? .off
+            : (selectedDescriptor.reasoningControl == .alwaysOn ? .on : reasoning)
         var request = AppGenerationRequest(
             modelDirectory: URL(fileURLWithPath: modelPathText),
             // Attached files become prompt text here, at the one point where
@@ -4009,11 +4017,11 @@ public final class AppModel {
             imageAttachments: imageAttachments,
             maxNewTokens: maxNewTokensOverride ?? effective.maxContextTokens,
             maxContextTokens: effective.maxContextTokens,
-            reasoning: selectedDescriptor.family == .gptOss
-                ? .off
-                : (selectedDescriptor.reasoningControl == .alwaysOn ? .on : reasoning),
+            reasoning: requestReasoning,
             reasoningEffort: selectedDescriptor.family == .gptOss
-                ? reasoningEffort : (selectedDescriptor.hasEffortLevels ? reasoningLevel : nil),
+                ? reasoningEffort
+                : (requestReasoning == .on && selectedDescriptor.hasEffortLevels
+                   ? reasoningLevel : nil),
             preserveThinking: selectedDescriptor.family == .qwen36
                 && preserveThinking,
             temperature: Float(temperature),

@@ -2,6 +2,8 @@ import Foundation
 import Testing
 import TUFFInferenceTypes
 import TUFFModelCatalog
+import TUFFRuntimeDescriptions
+@testable import TUFFEngineAdapter
 @testable import TUFFAppCore
 
 @Suite struct EffortLevelsAppTests {
@@ -13,6 +15,7 @@ import TUFFModelCatalog
         #expect(descriptor(.qwen4_35B_A3B)?.hasEffortLevels == true)
         #expect(descriptor(.inkling2Mini)?.hasEffortLevels == true)
         #expect(descriptor(.bonsai25_27B)?.hasEffortLevels == true)
+        #expect(descriptor(.qwen38_27B)?.hasEffortLevels == true)
         #expect(descriptor(.bonsai2_27B)?.hasEffortLevels == false)
         #expect(descriptor(.qwen36_35B_A3B)?.hasEffortLevels == false)
         #expect(descriptor(.gemma4_E4B)?.hasEffortLevels == false)
@@ -26,6 +29,9 @@ import TUFFModelCatalog
         try AppGenerationRequest.validateReasoning(
             family: .qwen36, reasoning: .on, reasoningEffort: .high,
             manifestModelID: AppGenerationRequest.bonsai25ModelID)
+        try AppGenerationRequest.validateReasoning(
+            family: .qwen36, reasoning: .on, reasoningEffort: .medium,
+            manifestModelID: EffortLevelSupport.qwen38_27BManifestModelID)
         #expect(throws: AppInferenceError.self) {
             try AppGenerationRequest.validateReasoning(
                 family: .qwen36, reasoning: .on, reasoningEffort: .low,
@@ -38,6 +44,12 @@ import TUFFModelCatalog
         #expect(throws: AppInferenceError.self) {
             try AppGenerationRequest.validateReasoning(
                 family: .gemma4, reasoning: .on, reasoningEffort: .low)
+        }
+        // The manifest id alone is not enough; the family has to match too.
+        #expect(throws: AppInferenceError.self) {
+            try AppGenerationRequest.validateReasoning(
+                family: .gemma4, reasoning: .on, reasoningEffort: .low,
+                manifestModelID: EffortLevelSupport.qwen38_27BManifestModelID)
         }
         #expect(throws: AppInferenceError.self) {
             try AppGenerationRequest.validateReasoning(
@@ -93,5 +105,38 @@ import TUFFModelCatalog
         #expect(model.effectiveReasoningLevel == .low)
         #expect(AppModelInstallDescriptor.qwen4_35B_A3B.defaultEffortLevel == .medium)
         #expect(AppModelInstallDescriptor.qwen4_35B_A3B.hasEffortLevels)
+    }
+
+    /// Picking a level must not cost the text bridge on a later thinking-off
+    /// chat. `allowsTextBridge` requires a nil effort, so a stored level sent
+    /// with thinking off made every follow-up re-read part of the conversation.
+    @MainActor
+    @Test func levelModelsSendNoEffortWhenThinkingIsOff() throws {
+        let bonsai25 = try #require(AppModelInstallDescriptor.catalog
+            .first { $0.catalogID == .bonsai25_27B })
+        let directory = try makeCompleteModelInstall("effort-off-bonsai", stampedAs: bonsai25)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manifestURL = directory.appendingPathComponent("manifest.json")
+        var manifest = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: manifestURL)) as! [String: Any]
+        manifest["modelID"] = AppGenerationRequest.bonsai25ModelID
+        try JSONSerialization.data(withJSONObject: manifest).write(to: manifestURL)
+
+        let model = makeAppModel(
+            modelDirectory: directory,
+            installer: MockModelInstallerClient(descriptor: bonsai25))
+        model.promptText = "hello"
+        model.reasoning = .on
+        model.reasoningLevel = .low
+
+        let on = try model.makeRequest()
+        #expect(on.reasoning == .on)
+        #expect(on.reasoningEffort == .low)
+
+        model.reasoning = .off
+        let off = try model.makeRequest()
+        #expect(off.reasoning == .off)
+        #expect(off.reasoningEffort == nil)
+        #expect(RealInferenceSession.allowsTextBridge(off))
     }
 }

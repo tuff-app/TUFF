@@ -228,7 +228,12 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
     }
 
     public var hasEffortLevels: Bool {
-        family == .qwen4Exp || family == .inkling2 || catalogDescriptor?.id == .bonsai25_27B
+        if let id = catalogDescriptor?.id {
+            return EffortLevelSupport.supports(modelID: id)
+        }
+        // A custom checkpoint with no catalog entry has no level support;
+        // this matches the previous behavior.
+        return false
     }
 
     public var defaultEffortLevel: GPTOSSReasoningEffort {

@@ -183,11 +183,10 @@ public struct AppGenerationRequest: Equatable, Sendable {
         }
     }
 
-    static let bonsai25ModelID = "prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit"
+    static let bonsai25ModelID = EffortLevelSupport.bonsai25ManifestModelID
 
     static func supportsEffortLevels(family: ModelFamily, manifestModelID: String?) -> Bool {
-        if family == .qwen4Exp || family == .inkling2 { return true }
-        return family == .qwen36 && manifestModelID == bonsai25ModelID
+        EffortLevelSupport.supports(family: family, manifestModelID: manifestModelID)
     }
 
     private static func manifestModelID(directory: URL) -> String? {
