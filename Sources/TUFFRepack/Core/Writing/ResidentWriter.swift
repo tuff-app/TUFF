@@ -24,9 +24,9 @@ enum ResidentWriter {
         // shards in tile-bounded pwrites.
         for e in plan.entries {
             try Task.checkCancellation()
-            guard !e.widensQ4ToQ8 else {
+            guard !e.widensQ4ToQ8, e.widensThreeBit == nil else {
                 throw RepackError.configurationInvalid(
-                    detail: "\(e.name) widens 4-bit codes, which only the range-copy installer writes")
+                    detail: "\(e.name) widens codes, which only the range-copy installer writes")
             }
             try copyOne(srcTensor: e.sourceWeight, dstFd: fd, dstPath: plan.path,
                         dstOffset: e.fileOffset, sizeBytes: e.sourceWeight.sizeBytes,
@@ -182,7 +182,8 @@ enum ResidentWriter {
             while remaining > 0 {
                 try Task.checkCancellation()
                 let alignment = Int(transform.sourceAlignment)
-                let count = min(Int(remaining), scratch.count) / alignment * alignment
+                let capacity = transform.maximumSourceBytes(fitting: scratch.count)
+                let count = min(Int(remaining), capacity) / alignment * alignment
                 guard count > 0 else { throw RepackError.configurationInvalid(detail: "unaligned source conversion") }
                 memcpy(scratch.baseAddress!, shard.base.advanced(by: Int(source)), count)
                 let written = try WriterCore.convertInPlace(scratch.baseAddress!, byteCount: count, transform: transform)

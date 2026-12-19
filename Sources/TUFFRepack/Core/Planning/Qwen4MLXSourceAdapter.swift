@@ -121,6 +121,11 @@ enum Qwen4MLXSourceAdapter {
         return Adapted(registry: registry, treatments: treatments)
     }
 
+    static func adaptedName(_ name: String) -> String? {
+        guard let canonical = try? canonicalName(name) else { return nil }
+        return ngramShardName(canonical)
+    }
+
     private static func canonicalName(_ name: String) throws -> String {
         if name.hasPrefix("model.vision_tower.") {
             return String(name.dropFirst("model.".count))
@@ -135,7 +140,9 @@ enum Qwen4MLXSourceAdapter {
     private static func ngramShardName(_ name: String) -> String {
         guard let range = name.range(of: ".ngram_embedding.") else { return name }
         let tail = name[range.upperBound...]
-        guard let dot = tail.firstIndex(of: "."), Int(tail[..<dot]) != nil else { return name }
+        guard !tail.hasPrefix("shards.") else { return name }
+        let head = tail.prefix { $0 != "." }
+        guard Int(head) != nil else { return name }
         return String(name[..<range.upperBound]) + "shards." + tail
     }
 }

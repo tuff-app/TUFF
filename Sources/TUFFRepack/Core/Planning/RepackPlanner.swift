@@ -44,6 +44,7 @@ struct ResidentEntry: Sendable {
     /// under the same scales and biases. The range-copy planner writes it
     /// word by word.
     let widensQ4ToQ8: Bool
+    let widensThreeBit: RangeCopyTransform?
 
     init(name: String,
          dtype: UInt8,
@@ -61,7 +62,8 @@ struct ResidentEntry: Sendable {
          companionTransform: RangeCopyTransform = .identity,
          weightTransform: RangeCopyTransform = .identity,
          scaleTransform: RangeCopyTransform? = nil, biasTransform: RangeCopyTransform? = nil,
-         widensQ4ToQ8: Bool = false) {
+         widensQ4ToQ8: Bool = false,
+         widensThreeBit: RangeCopyTransform? = nil) {
         self.name = name
         self.dtype = dtype
         self.logicalShape4 = logicalShape4
@@ -80,6 +82,7 @@ struct ResidentEntry: Sendable {
         self.scaleTransform = scaleTransform ?? companionTransform
         self.biasTransform = biasTransform ?? companionTransform
         self.widensQ4ToQ8 = widensQ4ToQ8
+        self.widensThreeBit = widensThreeBit
     }
 }
 
@@ -145,6 +148,7 @@ struct NgramShardPlan: Sendable {
     let sourceWeight: SourceTensor
     let sourceScales: SourceTensor
     let sourceBiases: SourceTensor
+    let weightTransform: RangeCopyTransform
 }
 
 /// The n-gram per-layer-embedding table, held in one file outside the resident
@@ -244,7 +248,7 @@ enum RepackPlanner {
         // A BF16 release or the compressed 397B checkpoint qualifies too: the
         // tower is copied, never dequantized, and every tensor is checked to
         // be BF16 below.
-        let affine = meta.baseBits == 4
+        let affine = (meta.baseBits == 4 || meta.baseBits == 3)
             && (meta.baseGroupSize == 64 || meta.baseGroupSize == 32)
             && meta.baseMode.lowercased() == "affine"
         guard affine || meta.baseMode == "bf16" || meta.baseMode == "compressed-affine" else {
@@ -530,10 +534,21 @@ enum RepackPlanner {
             for t in h.tensors { registry[t.name] = t }
         }
         var treatments: [String: Qwen4MLXSourceAdapter.ResidentTreatment] = [:]
+        var meta = meta
         if Qwen4MLXSourceAdapter.applies(to: registry, arch: arch) {
             let adapted = try Qwen4MLXSourceAdapter.adapt(registry: registry, arch: arch)
             registry = adapted.registry
             treatments = adapted.treatments
+            var overrides: [String: QuantSpec] = [:]
+            for (name, spec) in meta.bitsOverrides {
+                overrides[Qwen4MLXSourceAdapter.adaptedName(name) ?? name] = spec
+            }
+            meta = IndexLoader.SourceMetadata(
+                indexPath: meta.indexPath, configPath: meta.configPath,
+                indexSha256Hex: meta.indexSha256Hex, weightMap: meta.weightMap,
+                baseBits: meta.baseBits, baseGroupSize: meta.baseGroupSize,
+                baseMode: meta.baseMode, bitsOverrides: overrides,
+                shardFilenames: meta.shardFilenames)
         }
 
         // Source allowlisting owns exact fingerprint validation. Preserve the
@@ -631,6 +646,7 @@ enum RepackPlanner {
         let ngramTable = try planNgramTable(
             shardBases: ngramShardBases,
             registry: registry,
+            meta: meta,
             arch: arch,
             outputDir: outputDir)
 
@@ -733,7 +749,8 @@ enum RepackPlanner {
                 continue
             }
 
-            if treatment == .widenQ4ToQ8 {
+            if treatment == .widenQ4ToQ8,
+               IndexLoader.quantSpec(forTensor: sourceName, meta: meta).bits == 4 {
                 let base = String(sourceName.dropLast(".weight".count))
                 guard let scales = registry[base + ".scales"],
                       let biases = registry[base + ".biases"],
@@ -760,6 +777,44 @@ enum RepackPlanner {
                     quantSpec: QuantSpec(bits: 8, groupSize: spec.groupSize),
                     sourceWeight: weight, sourceScales: scales, sourceBiases: biases,
                     widensQ4ToQ8: true))
+                continue
+            }
+
+            if isQuantizedPacked,
+               let destinationBits = threeBitWideningDestinationBits(family: family, name: sourceName),
+               IndexLoader.quantSpec(forTensor: sourceName, meta: meta).bits == 3 {
+                let spec = IndexLoader.quantSpec(forTensor: sourceName, meta: meta)
+                let base = String(sourceName.dropLast(".weight".count))
+                guard let scales = registry[base + ".scales"] else {
+                    throw RepackError.missingScalesCompanion(name: name)
+                }
+                guard let biases = registry[base + ".biases"] else {
+                    throw RepackError.missingBiasesCompanion(name: name)
+                }
+                guard scales.dtype == .bf16, biases.dtype == .bf16 else {
+                    throw RepackError.dtypeMismatch(name: name,
+                        detail: "expected BF16 scales/biases, got \(scales.dtype)/\(biases.dtype)")
+                }
+                if destinationBits == 8 && spec.groupSize != 64 {
+                    throw RepackError.configurationInvalid(detail:
+                        "\(name) widens 3-bit codes to 8-bit with group size \(spec.groupSize); 8-bit kernels require group size 64")
+                }
+                let transform: RangeCopyTransform = destinationBits == 8 ? .q3ToQ8 : .q3ToQ4
+                let logical = try logicalShape(forPackedSource: weight.shape, bits: 3, name: name)
+                let wOff = fileCursor
+                let wSize = try transform.destinationSize(sourceBytes: weight.sizeBytes, name: name)
+                let sOff = wOff + wSize
+                let bOff = sOff + scales.sizeBytes
+                fileCursor = bOff + biases.sizeBytes
+                entries.append(ResidentEntry(
+                    name: name, dtype: GTurboFormatV1.DType.u32.rawValue,
+                    logicalShape4: try padTo4(logical, name: name),
+                    fileOffset: wOff, sizeBytes: wSize,
+                    scaleOffset: sOff, scaleSize: scales.sizeBytes,
+                    biasOffset: bOff, biasSize: biases.sizeBytes,
+                    quantSpec: QuantSpec(bits: destinationBits, groupSize: spec.groupSize),
+                    sourceWeight: weight, sourceScales: scales, sourceBiases: biases,
+                    widensThreeBit: transform))
                 continue
             }
 
@@ -842,6 +897,7 @@ enum RepackPlanner {
     private static func planNgramTable(
         shardBases: [Int: (Int, String)],
         registry: [String: SourceTensor],
+        meta: IndexLoader.SourceMetadata,
         arch: ArchInfo,
         outputDir: String
     ) throws -> NgramTablePlan? {
@@ -918,8 +974,16 @@ enum RepackPlanner {
                     "n-gram shard row counts disagree: \(weight.shape[0])/"
                         + "\(scales.shape[0])/\(biases.shape[0])")
             }
-            // Eight 4-bit values per packed U32 word.
-            let width = Int(weight.shape[1]) * 8
+            let bits = IndexLoader.quantSpec(forTensor: base, meta: meta).bits
+            guard bits == 4 || bits == 3 else {
+                throw RepackError.configurationInvalid(detail:
+                    "unsupported n-gram weight bit width \(bits) for \(base)")
+            }
+            let width64 = try logicalShape(forPackedSource: [weight.shape[1]], bits: bits, name: base)[0]
+            guard let width = Int(exactly: width64) else {
+                throw RepackError.shapeMismatch(name: base, detail:
+                    "n-gram row width overflows Int")
+            }
             if rowWidth == 0 { rowWidth = width }
             guard width == rowWidth else {
                 throw RepackError.shapeMismatch(name: base, detail:
@@ -950,8 +1014,11 @@ enum RepackPlanner {
                     "n-gram head \(index) has \(rows) rows, the hash expects \(headRows[index])")
             }
 
+            let weightTransform: RangeCopyTransform = bits == 3 ? .q3ToQ4 : .identity
+            let destinationWeightBytes = try weightTransform.destinationSize(
+                sourceBytes: weight.sizeBytes, name: base)
             let weightOffset = cursor
-            let scaleOffset = weightOffset + weight.sizeBytes
+            let scaleOffset = weightOffset + destinationWeightBytes
             let biasOffset = scaleOffset + scales.sizeBytes
             cursor = biasOffset + biases.sizeBytes
             shards.append(NgramShardPlan(
@@ -963,7 +1030,8 @@ enum RepackPlanner {
                 biasOffset: biasOffset,
                 sourceWeight: weight,
                 sourceScales: scales,
-                sourceBiases: biases))
+                sourceBiases: biases,
+                weightTransform: weightTransform))
             rowStart += rows
         }
 
@@ -1238,6 +1306,23 @@ enum RepackPlanner {
                              expertsPerLayer: expertCount,
                              expertStride: expertStride,
                              subTensors: subs)
+    }
+
+    private static func threeBitWideningDestinationBits(
+        family: RepackModelFamily, name: String
+    ) -> Int? {
+        switch family {
+        case .gemma4, .qwen36, .qwen4Exp:
+            break
+        case .gptOss, .minimaxM2, .flint, .inkling2:
+            return nil
+        }
+        if name.hasSuffix(".mlp.gate.weight")
+            || name.hasSuffix(".router.proj.weight")
+            || name.hasSuffix(".mlp.shared_expert_gate.weight") {
+            return 8
+        }
+        return 4
     }
 
     private static func validateRoutedBitWidths(_ layers: [LayerFilePlan]) throws {

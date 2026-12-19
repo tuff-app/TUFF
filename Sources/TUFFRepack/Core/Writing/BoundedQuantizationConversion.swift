@@ -31,6 +31,31 @@ extension WriterCore {
             }
             return byteCount
         }
+        if transform == .q3ToQ4 || transform == .q3ToQ8 {
+            let raw = buffer.assumingMemoryBound(to: UInt8.self)
+            let groups = byteCount / 3
+            let outStride = transform == .q3ToQ4 ? 4 : 8
+            for group in stride(from: groups - 1, through: 0, by: -1) {
+                let base = group * 3
+                let bits = UInt32(raw[base])
+                    | (UInt32(raw[base + 1]) << 8)
+                    | (UInt32(raw[base + 2]) << 16)
+                func code(_ index: Int) -> UInt8 {
+                    UInt8((bits >> UInt32(3 * index)) & 7)
+                }
+                let out = group * outStride
+                if outStride == 4 {
+                    for j in 0..<4 {
+                        raw[out + j] = code(2 * j) | (code(2 * j + 1) << 4)
+                    }
+                } else {
+                    for i in 0..<8 {
+                        raw[out + i] = code(i)
+                    }
+                }
+            }
+            return groups * outStride
+        }
         if [.fp16ToBF16, .fp16SymmetricBias, .bf16NormPlusOne, .bf16NormMinusOne].contains(transform) {
             for index in 0..<(byteCount / 2) {
                 let bits = UInt16(littleEndian: input[index])
