@@ -10,9 +10,13 @@ struct BugReportSheet: View {
     @State private var includeDiagnostics = false
 
     private var report: AppBugReport {
-        AppBugReport(system: .current(), model: TUFFModelCatalog.all.first { $0.apiModelID == model.selectedDescriptor.apiModelID },
-            contextTokens: model.effectiveMaxContextTokens, temperature: model.temperature,
-            topK: model.topKEnabled ? model.topK : 0, topP: model.topPEnabled ? model.topP : 1,
+        // Report the set a chat with this reasoning state actually uses, not
+        // always the thinking-on values.
+        let sampling = model.requestSampling
+        return AppBugReport(system: .current(), model: TUFFModelCatalog.all.first { $0.apiModelID == model.selectedDescriptor.apiModelID },
+            contextTokens: model.effectiveMaxContextTokens, temperature: sampling.temperature,
+            topK: sampling.topKEnabled ? sampling.topK : 0,
+            topP: sampling.topPEnabled ? sampling.topP : 1,
             runtime: model.runtimeOptions, diagnostics: model.diagnostics)
     }
 

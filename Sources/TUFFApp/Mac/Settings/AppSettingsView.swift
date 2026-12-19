@@ -371,8 +371,23 @@ struct AppSettingsView: View {
     private var samplingSettings: some View {
         switch selectedProfileInstall.descriptor.reasoningControl {
         case .toggle, .toggleWithPreservation:
-            Section("Sampling – thinking on") { samplingRows(profileBinding(\.thinkingOn)) }
-            Section("Sampling – thinking off") { samplingRows(thinkingOffBinding) }
+            Section("Sampling with thinking on") { samplingRows(profileBinding(\.thinkingOn)) }
+            Section("Sampling with thinking off") {
+                samplingRows(thinkingOffBinding)
+                HStack {
+                    Text("Until you change these, thinking-off chats use the values above.")
+                        .settingsNote()
+                    Spacer()
+                    Button("Same as thinking on") {
+                        var profile = selectedProfile
+                        profile.thinkingOff = nil
+                        model.updateSettingsProfile(profile, for: selectedProfileInstall)
+                    }
+                    .disabled(selectedProfile.thinkingOff == nil)
+                    .controlSize(.small)
+                    .help("Use the thinking-on values for thinking-off chats again")
+                }
+            }
         default:
             Section("Sampling") { samplingRows(profileBinding(\.thinkingOn)) }
         }

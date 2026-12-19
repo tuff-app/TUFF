@@ -4030,7 +4030,7 @@ public final class AppModel {
         return request
     }
 
-    private var requestSampling: AppSamplingSettings {
+    public var requestSampling: AppSamplingSettings {
         let thinking = selectedDescriptor.family == .gptOss
             || selectedDescriptor.reasoningControl == .alwaysOn || reasoning == .on
         return currentSettingsProfile.sampling(thinking: thinking)

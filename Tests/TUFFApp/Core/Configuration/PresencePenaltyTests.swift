@@ -94,6 +94,28 @@ import TUFFModelCatalog
         #expect(off.presencePenalty == 1.5)
     }
 
+    @MainActor
+    @Test func requestSamplingFollowsThinkingStateAndReset() throws {
+        let model = makeAppModel()
+        model.temperature = 1.0
+        model.settingsStore.thinkingOff = AppSamplingSettings(
+            temperature: 0.7, topKEnabled: true, topK: 20,
+            topPEnabled: true, topP: 0.8, presencePenalty: 1.5)
+
+        model.reasoning = .on
+        #expect(model.requestSampling.temperature == 1.0)
+        #expect(model.requestSampling.presencePenalty == 0)
+
+        model.reasoning = .off
+        #expect(model.requestSampling.temperature == 0.7)
+        #expect(model.requestSampling.presencePenalty == 1.5)
+
+        // The settings reset puts the override back to nil ("same as on").
+        model.settingsStore.thinkingOff = nil
+        #expect(model.requestSampling.temperature == 1.0)
+        #expect(model.requestSampling.presencePenalty == 0)
+    }
+
     @Test func requestReachesWireAndEngineConfigAndOldEngineIsRefused() throws {
         var request = AppGenerationRequest(
             modelDirectory: FileManager.default.temporaryDirectory,
