@@ -130,7 +130,14 @@ import Testing
 
         #expect(kill(holder.processIdentifier, SIGKILL) == 0)
         holder.waitUntilExit()
-        _ = try InstallLock.acquire(outputDirectory: output)
+        // lockf's child holds a copy of the lock until it execs, and the kill
+        // can land before that. Give it a moment.
+        var released: InstallLock?
+        for _ in 0..<200 where released == nil {
+            released = try? InstallLock.acquire(outputDirectory: output)
+            if released == nil { Thread.sleep(forTimeInterval: 0.01) }
+        }
+        #expect(released != nil)
     }
 
     @Test func openedLockDescriptorDetectsPathReplacement() throws {

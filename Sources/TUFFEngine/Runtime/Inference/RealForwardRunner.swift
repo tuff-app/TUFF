@@ -49,6 +49,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     /// checked against the ordinary path.
     var debugPredictedExpertsOverride: [Int]?
     private(set) var debugEarlyGuessUses = 0
+    /// Predicted experts a test wants treated as still on disk. A small test
+    /// model sits in the file cache whole, so none of its experts ever are.
+    var debugUnreadExperts: Set<Int> = []
     struct RoutedGuess {
         let layer: Int
         let experts: [Int]
@@ -5570,7 +5573,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         let missing = Set(plan.misses)
                         routedGuess = RoutedGuess(
                             layer: target, experts: predicted,
-                            ready: predicted.indices.filter { !missing.contains($0) }.map { UInt32($0) },
+                            ready: predicted.indices.filter {
+                                !missing.contains($0) && !debugUnreadExperts.contains(predicted[$0])
+                            }.map { UInt32($0) },
                             buffers: try model.routedExpertBuffers(for: plan).map { $0.buffer })
                     }
                     guard !plan.misses.isEmpty else { return nil }

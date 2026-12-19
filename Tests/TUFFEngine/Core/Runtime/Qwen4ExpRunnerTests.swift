@@ -140,15 +140,16 @@ import TUFFValidationSupport
 
     /// The early-prefetch path must be output-exact, including when its
     /// prediction is wrong and when some predicted experts are not resident.
-    /// Preloading 0..<8 makes the forced prediction [0,1,2,3,8,...13] hit
-    /// both cases in the same run: four ready experts are computed early,
-    /// six are still on disk, and the real router decides independently.
+    /// The forced prediction [0,1,2,3,8,...13] hits both cases in the same
+    /// run: four ready experts are computed early, six count as still on
+    /// disk, and the real router decides independently.
     @Test func earlyExpertPrefetchIsOutputExactWithWrongAndUnreadyGuesses() async throws {
         let config = ArchConfig.qwen4ExpToy()
         let dir = try Qwen4ExpToySynthetic.write()
         defer { try? FileManager.default.removeItem(at: dir) }
         let ctx = try MetalContext()
 
+        let predicted = [0, 1, 2, 3, 8, 9, 10, 11, 12, 13]
         func runner(_ enabled: Bool) async throws -> RealForwardRunner {
             // The speculative path needs the mapped-expert streamer; a slot
             // cache has no per-expert residency to guess about.
@@ -162,7 +163,8 @@ import TUFFValidationSupport
             }
             let r = try RealForwardRunner(model: model, context: ctx, maxContext: 64)
             r.earlyExpertPrefetch = enabled
-            r.debugPredictedExpertsOverride = [0, 1, 2, 3, 8, 9, 10, 11, 12, 13]
+            r.debugPredictedExpertsOverride = predicted
+            r.debugUnreadExperts = Set(8...13)
             return r
         }
 
@@ -170,6 +172,12 @@ import TUFFValidationSupport
         let early = try await runner(true)
         let ordinaryLogits = try makeLogits(ctx, vocab: config.vocabSize)
         let earlyLogits = try makeLogits(ctx, vocab: config.vocabSize)
+
+        // Layer 0 is never predicted, so only later layers can be wrong.
+        var wrongGuesses = 0
+        early.debugRouterSink = { layer, experts in
+            if layer > 0, !Set(predicted.prefix(4)).isSubset(of: experts) { wrongGuesses += 1 }
+        }
 
         for (position, token) in [Int32(7), 3, 11, 5].enumerated() {
             try await ordinary.produce(token: token, position: position, into: ordinaryLogits)
@@ -179,6 +187,7 @@ import TUFFValidationSupport
                     "decode at position \(position) differs between the two paths")
         }
         #expect(early.debugEarlyGuessUses > 0)
+        #expect(wrongGuesses > 0)
         #expect(ordinary.debugEarlyGuessUses == 0)
     }
 
