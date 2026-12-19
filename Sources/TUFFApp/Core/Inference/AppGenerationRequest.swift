@@ -9,6 +9,10 @@ public struct AppGenerationRequest: Equatable, Sendable {
     /// The system prompt, rendered as a system message ahead of the whole
     /// conversation. Empty means none.
     public var systemPrompt: String
+    /// The user's own system prompt and workspace notes, before the tool
+    /// catalog instructions were appended. A sub-agent rebuilds its prompt
+    /// from this and its own capabilities.
+    public var baseSystemPrompt: String = ""
     /// Text the model should treat as the beginning of its own reply, appended
     /// after the generation prompt so decoding carries it on. Empty means a
     /// fresh answer. Used by Continue.

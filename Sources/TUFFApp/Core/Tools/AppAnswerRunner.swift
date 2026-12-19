@@ -102,6 +102,9 @@ public struct AppAnswerRunner: Sendable {
             guard var diagnostics else { return nil }
             diagnostics.toolRounds = session.rounds.count
             diagnostics.toolSeconds = session.rounds.isEmpty ? nil : session.elapsedSeconds
+            if session.subagentGenerationSeconds > 0 {
+                diagnostics.subagentSeconds = session.subagentGenerationSeconds
+            }
             return diagnostics
         }
 

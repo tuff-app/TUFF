@@ -427,11 +427,14 @@ import Synchronization
         #expect(searches.queries == ["What are Swift actors?"])
     }
 
-    @Test func childSystemPromptOmitsDelegateTaskInstruction() async throws {
+    @MainActor
+    @Test func childSystemPromptIsBuiltFromItsOwnCapabilities() async throws {
         let capabilities = AppChatCapabilities(web: true, subagent: true)
         var request = ToolLoopFixtures.request
         request.tools = AppToolCatalog.definitions(for: capabilities)
-        request.systemPrompt = AppToolCatalog.systemInstructions(for: capabilities, currentDate: "October 5, 2026")
+        request.baseSystemPrompt = "Be brief."
+        request.systemPrompt = "Be brief.\n\n"
+            + AppToolCatalog.systemInstructions(for: capabilities, currentDate: AppModel.toolDate())
         let client = ScriptedInferenceClient([
             ToolLoopFixtures.callRound([delegateCall]),
             ToolLoopFixtures.answer("Report"),
@@ -442,8 +445,46 @@ import Synchronization
         _ = await eventsOf(runner, capabilities: capabilities, request: request)
         let requests = client.requests
         #expect(requests[0].systemPrompt.contains("delegate_task"))
-        #expect(requests[1].systemPrompt.contains("Today is October 5, 2026."))
+        #expect(requests[1].systemPrompt.hasPrefix("Be brief.\n\n"))
+        #expect(requests[1].systemPrompt.contains("Today is \(AppModel.toolDate())."))
         #expect(!requests[1].systemPrompt.contains("delegate_task"))
+    }
+
+    @Test func childWebSourcesReturnToParentAndActivityShowsWhileRunning() async throws {
+        let capabilities = AppChatCapabilities(web: true, subagent: true)
+        var request = ToolLoopFixtures.request
+        request.tools = AppToolCatalog.definitions(for: capabilities)
+        let childSearch = ToolLoopFixtures.search("Find Swift actors.", id: "s1")
+        let client = ScriptedInferenceClient([
+            ToolLoopFixtures.callRound([delegateCall]),
+            ToolLoopFixtures.callRound([childSearch], text: "Searching."),
+            ToolLoopFixtures.answer("Actors isolate state [1]."),
+            ToolLoopFixtures.answer("Done [1]."),
+        ])
+        let base = AppAnswerRunner(client: client, toolbox: ToolLoopFixtures.toolbox())
+        let runner = AppSubagent.attach(to: base, request: request, capabilities: capabilities)
+        let events = await eventsOf(runner, capabilities: capabilities, request: request)
+
+        let sourceLists = events.compactMap { event -> [AppSource]? in
+            if case .toolRoundFinished(_, let sources) = event { return sources }
+            return nil
+        }
+        #expect(sourceLists.last?.contains {
+            $0.url == "https://docs.example.org/actors"
+        } == true)
+
+        let activities = events.compactMap { event -> AppToolActivity? in
+            if case .toolActivity(let activity) = event { return activity }
+            return nil
+        }
+        #expect(activities.contains { $0.title == "Sub-agent thinking" })
+        #expect(activities.contains { $0.title.hasPrefix("Sub-agent: ") })
+
+        let diagnostics = events.last.flatMap { event -> AppDiagnostics? in
+            if case .finished(let diagnostics) = event { return diagnostics }
+            return nil
+        }
+        #expect((diagnostics?.subagentSeconds ?? 0) > 0)
     }
 
     @Test func cancellationDuringSubagentGenerationStopsTheAnswer() async throws {

@@ -21,18 +21,37 @@ public enum AppSubagent {
         let lock = NSLock()
         var text = ""
         var terminal: AppAnswerEvent?
+        var round = 0
+        var sources: [AppSource] = []
+
+        func beginRound(_ round: Int) -> Int {
+            lock.withLock { self.round = round; self.text = ""; return round }
+        }
+
+        func addSources(_ added: [AppSource]) {
+            lock.withLock {
+                for source in added where !sources.contains(where: { $0.id == source.id }) {
+                    sources.append(source)
+                }
+            }
+        }
+
+        func finish(_ event: AppAnswerEvent) -> Int {
+            lock.withLock { terminal = event; return round }
+        }
     }
 
     static func run(_ task: String, runner: AppAnswerRunner, parent: AppGenerationRequest,
                     capabilities: AppChatCapabilities, context: AppSubagentContext) async throws -> String {
         var request = parent
         request.prompt = task
-        let parentSystemPrompt = parent.systemPrompt
-            .replacingOccurrences(
-                of: " delegate_task runs a sub-agent with the same open tools and a fresh context; only its final report comes back.",
-                with: "")
-        request.systemPrompt = [parentSystemPrompt, instructions].filter { !$0.isEmpty }
-            .joined(separator: "\n\n")
+        // Build the child's prompt from its own capabilities instead of
+        // editing the parent's instruction text, so the two cannot drift.
+        let base = parent.baseSystemPrompt.isEmpty ? parent.systemPrompt : parent.baseSystemPrompt
+        let childInstructions = AppToolCatalog.systemInstructions(
+            for: capabilities, currentDate: toolDate())
+        request.systemPrompt = [base, childInstructions, instructions]
+            .filter { !$0.isEmpty }.joined(separator: "\n\n")
         request.assistantPrefix = ""
         request.history = []
         request.imageAttachments = []
@@ -42,6 +61,16 @@ public enum AppSubagent {
         request.preservesFullHistory = false
         let cancellation = AppAnswerCancellation()
         let collector = Collector()
+        let prefix = context.activityPrefix
+
+        let thinkingActivity: @Sendable (Int, AppToolActivity.State, String) -> AppToolActivity = {
+            round, state, summary in
+            AppToolActivity(id: "\(prefix)-thinking-\(round)",
+                            name: "subagent", title: "Sub-agent thinking",
+                            detail: "Working on the delegated task.",
+                            state: state, summary: summary)
+        }
+
         await withTaskCancellationHandler {
             await runner.run(request, capabilities: capabilities, firstSourceID: 1,
                              userText: context.userText,
@@ -50,30 +79,89 @@ public enum AppSubagent {
                              readableURLs: context.readableURLs,
                              takeUserQueryCandidate: context.takeUserQueryCandidate,
                              cancellation: cancellation) { event in
-                collector.lock.withLock {
-                    switch event {
-                    case .generationStarted: collector.text = ""
-                    case .inference(.token(let token)): collector.text += token.textDelta
-                    case .finished(let diagnostics):
-                        collector.terminal = event
-                        context.recordToolSeconds(diagnostics.toolSeconds ?? 0)
-                    case .failed, .cancelled: collector.terminal = event
-                    default: break
-                    }
+                switch event {
+                case .generationStarted(let round):
+                    let current = collector.beginRound(round)
+                    await context.onActivity(thinkingActivity(current, .running, ""))
+                case .toolActivity(let activity):
+                    await context.onActivity(AppToolActivity(
+                        id: "\(prefix)-\(activity.id)", name: activity.name,
+                        title: "Sub-agent: \(activity.title)", detail: activity.detail,
+                        state: activity.state, summary: activity.summary,
+                        resultText: activity.resultText))
+                case .toolRoundFinished(_, let sources):
+                    collector.addSources(sources)
+                case .inference(.token(let token)):
+                    collector.lock.withLock { collector.text += token.textDelta }
+                case .finished(let diagnostics):
+                    context.recordToolSeconds(diagnostics.toolSeconds ?? 0)
+                    context.recordGenerationSeconds(
+                        (diagnostics.prefillSeconds ?? 0)
+                            + (diagnostics.timeToFirstTokenSeconds ?? 0)
+                            + diagnostics.decodeSeconds)
+                    let current = collector.finish(event)
+                    await context.onActivity(thinkingActivity(current, .succeeded, "Finished"))
+                case .failed:
+                    let current = collector.finish(event)
+                    await context.onActivity(thinkingActivity(current, .failed, "Failed"))
+                case .cancelled:
+                    let current = collector.finish(event)
+                    await context.onActivity(thinkingActivity(current, .cancelled, "Stopped"))
+                default:
+                    break
                 }
             }
         } onCancel: {
             cancellation.cancel()
         }
-        let (text, terminal) = collector.lock.withLock { (collector.text, collector.terminal) }
+        let (text, terminal, childSources) = collector.lock.withLock {
+            (collector.text, collector.terminal, collector.sources)
+        }
         switch terminal {
         case .finished?:
-            let report = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return report.isEmpty ? "The sub-agent finished without a report." : report
+            var report = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if report.isEmpty { report = "The sub-agent finished without a report." }
+            let mapping = context.absorbSources(childSources)
+            return rewriteCitations(in: report, mapping: mapping)
         case .failed(let error, _)?:
             throw AppToolValidationError("The sub-agent failed: \(error)")
         default:
             throw CancellationError()
         }
+    }
+
+    /// The same day string the parent's tool instructions carry.
+    static func toolDate(_ date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MMMM d, yyyy"
+        return formatter.string(from: date)
+    }
+
+    /// Rewrites `[n]` markers in a child report to the parent's source ids.
+    static func rewriteCitations(in text: String, mapping: [Int: Int]) -> String {
+        guard !mapping.isEmpty else { return text }
+        var result = ""
+        result.reserveCapacity(text.count)
+        var index = text.startIndex
+        while index < text.endIndex {
+            if text[index] == "[" {
+                var cursor = text.index(after: index)
+                var digits = ""
+                while cursor < text.endIndex, text[cursor].isASCII, text[cursor].isNumber {
+                    digits.append(text[cursor])
+                    cursor = text.index(after: cursor)
+                }
+                if !digits.isEmpty, cursor < text.endIndex, text[cursor] == "]",
+                   let id = Int(digits), let mapped = mapping[id], mapped != id {
+                    result += "[\(mapped)]"
+                    index = text.index(after: cursor)
+                    continue
+                }
+            }
+            result.append(text[index])
+            index = text.index(after: index)
+        }
+        return result
     }
 }

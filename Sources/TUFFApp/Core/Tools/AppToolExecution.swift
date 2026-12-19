@@ -9,6 +9,15 @@ public struct AppSubagentContext: Sendable {
     public var readableURLs: Set<String>
     public var takeUserQueryCandidate: @Sendable (String) -> Bool
     public var recordToolSeconds: @Sendable (Double) -> Void
+    /// Child generation time, so it shows in the answer's stats.
+    public var recordGenerationSeconds: @Sendable (Double) -> Void = { _ in }
+    /// Child tool activity forwarded to the chat while the sub-agent runs.
+    public var onActivity: @Sendable (AppToolActivity) async -> Void = { _ in }
+    /// Adds the child's web sources to the parent's list and returns the
+    /// child-id to parent-id mapping used to rewrite citations.
+    public var absorbSources: @Sendable ([AppSource]) -> [Int: Int] = { _ in [:] }
+    /// Prefix for forwarded activity IDs so child and parent calls stay apart.
+    public var activityPrefix: String = "subagent"
 }
 
 public struct AppToolbox: Sendable {
@@ -69,6 +78,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
     private var subagentWallSeconds = 0.0
     private var activeSubagentStart: ContinuousClock.Instant?
     private var subagentToolSeconds = 0.0
+    public private(set) var subagentGenerationSeconds = 0.0
     private var delegateTasks = 0
     private static let maximumDelegateTasks = 3
     private let clock = ContinuousClock()
@@ -142,7 +152,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
     /// `characterBudget` is the total result text the context can still take.
     public func execute(calls: [AppToolCall], thinking: String?, content: String,
                         characterBudget: Int,
-                        onActivity: @Sendable (AppToolActivity) async -> Void) async -> AppToolRound {
+                        onActivity: @escaping @Sendable (AppToolActivity) async -> Void) async -> AppToolRound {
         activeToolStart = clock.now
         defer {
             completedToolSeconds = elapsedSeconds
@@ -170,7 +180,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                 result = refused(call, "Only \(limits.maximumCallsPerRound) tool calls run per step. Make this call again later if you still need it.")
             } else {
                 await onActivity(activity)
-                result = await run(call, characterLimit: perCall)
+                result = await run(call, characterLimit: perCall, onActivity: onActivity)
             }
             activity.state = switch result.status {
             case .succeeded: .succeeded
@@ -195,7 +205,8 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                       modelText: "Not run: \(reason)", summary: reason)
     }
 
-    private func run(_ call: AppToolCall, characterLimit: Int) async -> AppToolResult {
+    private func run(_ call: AppToolCall, characterLimit: Int,
+                     onActivity: @escaping @Sendable (AppToolActivity) async -> Void) async -> AppToolResult {
         let validated: AppValidatedToolCall
         do {
             validated = try AppToolCatalog.validate(call, capabilities: capabilities)
@@ -268,6 +279,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                     }
                     delegateTasks += 1
                     activeSubagentStart = clock.now
+                    let prefix = "\(call.id)-sub"
                     let context = AppSubagentContext(
                         hasLocalContext: hasLocalContext,
                         userText: userText,
@@ -278,7 +290,17 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                         },
                         recordToolSeconds: { [self] seconds in
                             self.subagentToolSeconds += seconds
-                        })
+                        },
+                        recordGenerationSeconds: { [self] seconds in
+                            self.subagentGenerationSeconds += seconds
+                        },
+                        onActivity: { forwarded in
+                            await onActivity(forwarded)
+                        },
+                        absorbSources: { [self] childSources in
+                            self.absorbSources(childSources)
+                        },
+                        activityPrefix: prefix)
                     do {
                         text = try await toolbox.subagent(task, context)
                     } catch {
@@ -353,6 +375,31 @@ public final class AppToolAnswerSession: @unchecked Sendable {
         nextSourceID += 1
         sources.append(source)
         return source
+    }
+
+    /// Brings a sub-agent's sources into this answer's list. Web sources that
+    /// are already present are reused; anything else gets the next free id.
+    func absorbSources(_ childSources: [AppSource]) -> [Int: Int] {
+        var map: [Int: Int] = [:]
+        for source in childSources {
+            if source.kind == .web, let url = source.url,
+               let key = URL(string: url).map(Self.normalized),
+               let existing = sources.first(where: {
+                   $0.kind == .web
+                       && $0.url.flatMap(URL.init(string:)).map(Self.normalized) == key
+               }) {
+                map[source.id] = existing.id
+                continue
+            }
+            let added = addSource { id in
+                AppSource(id: id, kind: source.kind, title: source.title, url: source.url,
+                          filePath: source.filePath, page: source.page,
+                          location: source.location, excerpt: source.excerpt,
+                          origin: source.origin)
+            }
+            map[source.id] = added.id
+        }
+        return map
     }
 
     private func searchResult(_ call: AppToolCall, query: String, response: AppWebSearchResponse,

@@ -27,6 +27,9 @@ struct RunnerDiagnosticsSection: View {
                     DiagnosticRow("Tool rounds",
                                   "\(diagnostics.toolRounds), \(MetricFormat.seconds(diagnostics.toolSeconds))")
                 }
+                if let subagent = diagnostics.subagentSeconds, subagent > 0 {
+                    DiagnosticRow("Sub-agent generation", MetricFormat.seconds(subagent))
+                }
                 DiagnosticRow("Output tokens", "\(diagnostics.generatedTokens)")
                 if let drafted = diagnostics.draftedTokens, let accepted = diagnostics.acceptedDraftTokens {
                     DiagnosticRow(

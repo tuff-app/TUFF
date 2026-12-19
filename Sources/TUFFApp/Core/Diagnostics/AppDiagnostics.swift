@@ -97,6 +97,8 @@ public struct AppDiagnostics: Equatable, Sendable {
     /// Tool rounds and tool time for the answer this diagnostic finished.
     public var toolRounds: Int = 0
     public var toolSeconds: Double?
+    /// Time sub-agents spent generating, when the answer used any.
+    public var subagentSeconds: Double?
 
     public var requestStartTimeToFirstTokenSeconds: Double? {
         guard let prefillSeconds, let timeToFirstTokenSeconds else { return nil }

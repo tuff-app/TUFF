@@ -3968,7 +3968,9 @@ public final class AppModel {
                 workspaceInstructions.append("write_file and edit_file propose changes for user review. read_file can read those proposals. Report them as proposed, since only the user can apply them. Shell commands, if available, see the current disk contents and have read-only access.")
             }
         }
-        let systemPrompt = ([effectiveSystemPrompt ?? "", instructions] + workspaceInstructions)
+        let baseSystemPrompt = ([effectiveSystemPrompt ?? ""] + workspaceInstructions)
+            .filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let systemPrompt = [baseSystemPrompt, instructions]
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
         if isRemoteSelected {
             guard selectedRemoteProvider != nil else {
@@ -3980,7 +3982,7 @@ public final class AppModel {
                 throw AppInferenceError.invalidRequest("Prompt or image cannot be empty.")
             }
             // The provider's own limits apply; these only size tool results.
-            return AppGenerationRequest(
+            var remote = AppGenerationRequest(
                 modelDirectory: URL(fileURLWithPath: "/"),
                 prompt: composedPromptText,
                 systemPrompt: systemPrompt,
@@ -3991,6 +3993,8 @@ public final class AppModel {
                 temperature: 1, topK: nil, topP: nil,
                 tools: AppToolCatalog.definitions(for: capabilities),
                 conversationKey: conversationStore.selectedConversationID?.uuidString)
+            remote.baseSystemPrompt = baseSystemPrompt
+            return remote
         }
         var request = AppGenerationRequest(
             modelDirectory: URL(fileURLWithPath: modelPathText),
@@ -4022,6 +4026,7 @@ public final class AppModel {
             tools: AppToolCatalog.definitions(for: capabilities),
             conversationKey: conversationStore.selectedConversationID?.uuidString,
             preservesFullHistory: automaticMemory)
+        request.baseSystemPrompt = baseSystemPrompt
         request.automaticSpeculation = fasterReplies
         try request.validate(requireModelDirectory: true)
         return request
@@ -4239,14 +4244,20 @@ public final class AppModel {
         let path = codingWorkspacePath
         let workspace = fileAccess && path != nil
         let commands = workspace && path != "/" && settingsStore.codingCommandEnabled
+        let web = settingsStore.webSearchEnabled && !isWebSearchPaused
+        let files = fileAccess && (path == "/" || !toolStore.folders.isEmpty)
+        let fileWrite = workspace && codingEditMode != .readOnly
+        // A child with no tools has nothing to do, so sub-agents need at
+        // least one other tool open in the chat.
+        let hasOtherTool = web || files || workspace || fileWrite || commands
         return AppChatCapabilities(
-            web: settingsStore.webSearchEnabled && !isWebSearchPaused,
-            files: fileAccess && (path == "/" || !toolStore.folders.isEmpty),
+            web: web,
+            files: files,
             workspaceRead: workspace,
-            fileWrite: workspace && codingEditMode != .readOnly,
+            fileWrite: fileWrite,
             command: commands,
             commandNetwork: commands && settingsStore.codingNetworkEnabled,
-            subagent: settingsStore.subagentsEnabled)
+            subagent: settingsStore.subagentsEnabled && hasOtherTool)
     }
 
     public var toolSupport: AppToolSupport {
