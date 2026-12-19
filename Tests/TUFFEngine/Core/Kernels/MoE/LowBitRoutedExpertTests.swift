@@ -179,4 +179,86 @@ import TUFFValidationSupport
                 scratch: try PrefillBatchedRoutedExperts.makeScratch(device: device, d: d, f: f), d: d, f: f, topK: topK)
         }
     }
+
+    @Test(arguments: [
+        (2, 64, 1), (2, 64, 2), (2, 64, 4), (2, 64, 8),
+        (3, 64, 1), (3, 64, 2), (3, 64, 4), (3, 64, 8),
+        (5, 64, 1), (5, 64, 2), (5, 64, 4), (5, 64, 8),
+        (6, 64, 1), (6, 64, 2), (6, 64, 4), (6, 64, 8),
+        (3, 32, 1), (3, 32, 2), (3, 32, 4), (3, 32, 8),
+        (5, 32, 1), (5, 32, 2), (5, 32, 4), (5, 32, 8),
+    ])
+    func verifyRowsMatchDecodeBitForBit(_ c: (Int, Int, Int)) throws {
+        let (bits, group, rows) = c
+        let d = 64, f = 128, top = 4, experts = 4
+        var rng = SplitMix64(seed: UInt64(bits * 10000 + group * 100 + rows))
+        let pool = (0..<experts).map { _ in
+            Expert(d: d, f: f, bits: (bits, bits, bits), group: group, rng: &rng)
+        }
+        let hidden = (0..<(rows * d)).map { _ in Float16(rng.uniform(-1, 1)) }
+        let routing = (0..<(rows * top)).map { _ in Float16(rng.uniform(0.25, 0.75)) }
+        let pairs = (0..<rows).flatMap { t in (0..<top).map { r in
+            PrefillTokenExpertPair(token: UInt32(t), expert: UInt32(r), rank: UInt32(r),
+                                    weight: routing[t * top + r])
+        } }
+        let routes = try PrefillMoEGrouping.groupTokenExpertPairs(
+            pairs, queryCount: rows, topK: top, numExperts: experts, tileExpertCount: experts)
+        let groups = Array(routes.groups)
+        let context = try MetalContext(), device = context.device
+        let blobs = try pool.map { e in try #require(device.makeBuffer(bytes: e.bytes, length: e.bytes.count)) }
+        let offsets = pool[0].offsets
+        let widths = MoEExpertBitWidths(gate: UInt32(bits), up: UInt32(bits), down: UInt32(bits))
+        let input = try #require(Fp16Buffer.make(device, halves: hidden))
+        let routeBuffer = try #require(Fp16Buffer.make(device, halves: routing))
+        let zero = try #require(Fp16Buffer.make(device, values: [Float](repeating: 0, count: d)))
+
+        let decode = try MoE(context: context, siluActivation: true, specializedD: UInt32(d),
+                             specializedF: UInt32(f), topKExperts: top, groupSize: group)
+        let arg = try #require(decode.makeRoutedArgumentBuffer(routedBlobs: blobs, topK: UInt32(top)))
+        let decodeOut = try #require(Fp16Buffer.make(device, count: rows * d))
+        let decodeCB = try #require(context.queue.makeCommandBuffer())
+        for row in 0..<rows {
+            let acts = try #require(Fp16Buffer.make(device, count: top * f))
+            decode.encodeRoutedPersistentPhase1U16Load(commandBuffer: decodeCB, routedArgBuffer: arg,
+                routedBlobs: blobs, routedOffsets: offsets, x: input, xOffset: row * d * 2, acts: acts,
+                d: UInt32(d), f: UInt32(f), topK: UInt32(top), bitWidths: widths)
+            decode.encodeRoutedPersistentPhase2Reduce(commandBuffer: decodeCB, routedArgBuffer: arg,
+                routedBlobs: blobs, routedOffsets: offsets, acts: acts, routingWeights: routeBuffer,
+                routingWeightsOffset: row * top * 2, residual: zero, residualOffset: 0,
+                y: decodeOut, yOffset: row * d * 2, d: UInt32(d), f: UInt32(f),
+                topK: UInt32(top), bitWidths: widths)
+        }
+        decodeCB.commit(); decodeCB.waitUntilCompleted(); try checkCommandBufferError(decodeCB)
+
+        let verify = try MoEVerifyRows(context: context, siluActivation: true, d: UInt32(d), f: UInt32(f),
+                                       topKExperts: top, groupSize: group)
+        let views = groups.map { g in
+            TensorView(buffer: blobs[Int(g.expert)], offset: 0, length: UInt64(pool[Int(g.expert)].bytes.count),
+                       scaleOffset: 0, scaleLength: 0, biasOffset: 0, biasLength: 0,
+                       shape: (0, g.expert, 0, 0), dtype: 0)
+        }
+        let pairBuffer = try #require(device.makeBuffer(
+            bytes: routes.sortedPairs,
+            length: routes.sortedPairs.count * MemoryLayout<PrefillTokenExpertPair>.stride))
+        let verifyActs = try #require(Fp16Buffer.make(device, count: routes.sortedPairs.count * f))
+        let partials = try #require(device.makeBuffer(length: rows * top * d * MemoryLayout<Float>.stride,
+                                                      options: .storageModeShared))
+        let verifyOut = try #require(Fp16Buffer.make(device, count: rows * d))
+        let verifyCB = try #require(context.queue.makeCommandBuffer())
+        try verify.encodeTileExperts(commandBuffer: verifyCB, hidden: input, hiddenStride: d,
+            sortedPairs: pairBuffer, groups: groups[...], views: views, offsets: offsets, bitWidths: widths,
+            routeWeights: routeBuffer, acts: verifyActs, partials: partials, d: d, f: f, topK: top)
+        verify.encodeReduce(commandBuffer: verifyCB, partials: partials, residual: zero, residualStride: 0,
+            y: verifyOut, d: d, topK: top, rows: rows)
+        verifyCB.commit(); verifyCB.waitUntilCompleted(); try checkCommandBufferError(verifyCB)
+
+        let decoded = Fp16Buffer.readHalf(decodeOut, count: rows * d)
+        let expected = decoded.map(\.bitPattern)
+        let actual = Fp16Buffer.readHalf(verifyOut, count: rows * d).map(\.bitPattern)
+        #expect(actual == expected, "bits=\(bits) group=\(group) rows=\(rows)")
+        #expect(decoded.contains(where: { $0 != 0 }),
+                "decode output is all zeros, bits=\(bits) group=\(group) rows=\(rows)")
+        #expect(decoded.allSatisfy { $0.isFinite },
+                "decode output has a non-finite value, bits=\(bits) group=\(group) rows=\(rows)")
+    }
 }
