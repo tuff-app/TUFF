@@ -19,7 +19,7 @@ TUFF can use local [Model Context Protocol](https://modelcontextprotocol.io/) se
 
    `command`, `args` (strings) and `env` (string values) are supported. Each server starts **disabled**. A bare `npx` or `uvx` often is not found from a GUI app: the app's search path does not include a login shell's `PATH`, so use the full path shown by `which npx` / `which uvx`.
 
-2. Open **Settings → Search → MCP servers** and turn the server on. TUFF lists its tools; each tool is on by default, and can be turned off there.
+2. Open **Settings → Tools → MCP servers** and turn the server on. TUFF lists its tools; each tool is on by default, and can be turned off there.
 
 3. Turn on the **MCP** switch in the composer (next to Web and Files). Tools from enabled servers are then offered for that chat. The switch is off by default, so an enabled server does not add its schemas to every chat.
 
