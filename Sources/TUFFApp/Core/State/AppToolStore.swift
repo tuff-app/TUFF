@@ -403,7 +403,7 @@ public final class AppToolStore {
                             wholeMacSearch: Bool = false,
                             reviewCoding: @escaping @Sendable (AppValidatedToolCall) async throws -> String? = { _ in nil },
                             codingAllowed: @escaping @Sendable (AppValidatedToolCall) async -> Bool = { _ in true },
-                            mcpCall: @escaping @Sendable (String, JSONValue) async throws -> String = { _, _ in
+                            mcpCall: @escaping @Sendable (String, JSONValue, Bool) async throws -> String = { _, _, _ in
                                 throw AppToolValidationError("MCP tools are unavailable.")
                             }) -> AppToolbox {
         let timeout = limits.requestTimeoutSeconds
@@ -480,7 +480,9 @@ public final class AppToolStore {
                 #else
                 throw AppToolValidationError("Workspace tools require macOS.")
                 #endif
-            }, mcp: mcpCall)
+            }, mcp: { name, arguments, hasWebContent in
+                try await mcpCall(name, arguments, hasWebContent)
+            })
     }
 
     nonisolated private static let sandboxUnavailable = AppHTTPError.sandbox("The web sandbox is not available.")

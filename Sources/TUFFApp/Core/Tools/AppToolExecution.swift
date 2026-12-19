@@ -8,13 +8,16 @@ public struct AppToolbox: Sendable {
     public var readWebpage: @Sendable (_ url: URL) async throws -> AppWebPage
     public var searchFiles: @Sendable (_ query: String, _ count: Int) async throws -> [AppFilePassage]
     public var coding: @Sendable (AppValidatedToolCall) async throws -> String
-    public var mcp: @Sendable (String, JSONValue) async throws -> String
+    /// The last argument is whether web content is already in this answer.
+    /// An always-allowed MCP tool must ask again when a page could have
+    /// driven it.
+    public var mcp: @Sendable (String, JSONValue, Bool) async throws -> String
 
     public init(webSearch: @escaping @Sendable (String, Int) async throws -> AppWebSearchResponse,
                 readWebpage: @escaping @Sendable (URL) async throws -> AppWebPage,
                 searchFiles: @escaping @Sendable (String, Int) async throws -> [AppFilePassage],
                 coding: @escaping @Sendable (AppValidatedToolCall) async throws -> String = { _ in throw AppToolValidationError("Workspace tools are unavailable.") },
-                mcp: @escaping @Sendable (String, JSONValue) async throws -> String = { _, _ in throw AppToolValidationError("MCP tools are unavailable.") }) {
+                mcp: @escaping @Sendable (String, JSONValue, Bool) async throws -> String = { _, _, _ in throw AppToolValidationError("MCP tools are unavailable.") }) {
         self.webSearch = webSearch
         self.readWebpage = readWebpage
         self.searchFiles = searchFiles
@@ -235,7 +238,8 @@ public final class AppToolAnswerSession: @unchecked Sendable {
             case .listFiles, .readFile, .writeFile, .editFile, .runCommand, .mcp:
                 let text: String
                 if case .mcp(let name, let arguments) = validated {
-                    text = try await toolbox.mcp(name, arguments)
+                    text = try await toolbox.mcp(name, arguments,
+                                                 sources.contains { $0.kind == .web })
                 } else {
                     text = try await toolbox.coding(validated)
                 }

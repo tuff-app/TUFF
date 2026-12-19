@@ -442,8 +442,9 @@ for line in sys.stdin:
                 webSearch: { _, _ in throw AppToolValidationError("unused") },
                 readWebpage: { _ in throw AppToolValidationError("unused") },
                 searchFiles: { _, _ in [] },
-                mcp: { name, arguments in
-                    try await servers.call(name, arguments: arguments)
+                mcp: { name, arguments, hasWebContent in
+                    try await servers.call(name, arguments: arguments,
+                                           webContentPresent: hasWebContent)
                 }),
             userText: "hi", mcpTools: servers.snapshot.enabledTools)
         let round = await session.execute(
@@ -575,8 +576,9 @@ for line in sys.stdin:
                 webSearch: { _, _ in throw AppToolValidationError("unused") },
                 readWebpage: { _ in throw AppToolValidationError("unused") },
                 searchFiles: { _, _ in [] },
-                mcp: { name, arguments in
-                    try await servers.call(name, arguments: arguments)
+                mcp: { name, arguments, hasWebContent in
+                    try await servers.call(name, arguments: arguments,
+                                           webContentPresent: hasWebContent)
                 }),
             userText: "hi", mcpTools: servers.snapshot.enabledTools)
         let round = await session.execute(
@@ -618,14 +620,49 @@ for line in sys.stdin:
         servers.shutdown()
     }
 
-    @Test func approvalRequestDisplayIsBoundedAndShowsTotalLength() {
+    @MainActor
+    @Test func composerToggleGatesMCPToolsOffByDefault() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let servers = try makeServers(folder, ["alpha": pythonServer(folder)])
+        await servers.setServerEnabled("alpha", enabled: true)
+
+        let model = makeAppModel(mcpServers: servers)
+        #expect(!model.mcpEnabled)
+        #expect(!model.effectiveChatCapabilities.mcp)
+        model.mcpEnabled = true
+        #expect(model.effectiveChatCapabilities.mcp)
+        servers.shutdown()
+    }
+
+    @Test func alwaysAllowedToolAsksAgainWhenWebContentIsPresent() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let servers = try makeServers(folder, ["alpha": pythonServer(folder)])
+        await servers.setServerEnabled("alpha", enabled: true)
+        let asked = Recorder()
+        servers.setApprovalHandler { request in
+            asked.append(request)
+            return .alwaysAllow
+        }
+
+        _ = try await servers.call("mcp_alpha_echo", arguments: .object([:]))
+        #expect(asked.count == 1)
+
+        // A page in the same answer could have driven this call, so the
+        // stored approval does not cover it.
+        _ = try await servers.call("mcp_alpha_echo", arguments: .object([:]),
+                                   webContentPresent: true)
+        #expect(asked.count == 2)
+        servers.shutdown()
+    }
+
+    @Test func approvalRequestShowsEveryArgument() {
         let big = String(repeating: "a", count: 5_000)
         let request = AppMCPApprovalRequest(server: "alpha", tool: "mcp_alpha_echo",
                                             originalName: "echo", arguments: .object(["text": .string(big)]))
         #expect(request.argumentsText.count > 5_000)
-        #expect(request.displayArgumentsText.count < request.argumentsText.count)
-        #expect(request.displayArgumentsText.contains("truncated"))
-        #expect(request.displayArgumentsText.contains("\(request.argumentsText.count) characters total"))
+        #expect(request.displayArgumentsText == request.argumentsText)
     }
 
     @Test func restartWaitingCallCancelledReturnsCancellationAndSendsNoCall() async throws {

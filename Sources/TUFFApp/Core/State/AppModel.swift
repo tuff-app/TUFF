@@ -685,6 +685,7 @@ public final class AppModel {
         self.settingsStore.zoomLevel = settings.zoomLevel
         self.settingsStore.bypassModelRestrictions = settings.bypassModelRestrictions
         self.settingsStore.webSearchEnabled = settings.webSearchEnabled
+        self.settingsStore.mcpEnabled = settings.mcpEnabled
         self.settingsStore.pauseWebSearchWhenOffline = settings.pauseWebSearchWhenOffline
         self.settingsStore.runWebInSandbox = settings.runWebInSandbox
         self.settingsStore.runFilesInSandbox = settings.runFilesInSandbox
@@ -3077,6 +3078,7 @@ public final class AppModel {
             settingsStore.zoomLevel = settings.zoomLevel
             settingsStore.bypassModelRestrictions = settings.bypassModelRestrictions
             settingsStore.webSearchEnabled = settings.webSearchEnabled
+            settingsStore.mcpEnabled = settings.mcpEnabled
             settingsStore.pauseWebSearchWhenOffline = settings.pauseWebSearchWhenOffline
             settingsStore.runWebInSandbox = settings.runWebInSandbox
             settingsStore.runFilesInSandbox = settings.runFilesInSandbox
@@ -3228,6 +3230,7 @@ public final class AppModel {
         settings.zoomLevel = zoomLevel
         settings.bypassModelRestrictions = bypassModelRestrictions
         settings.webSearchEnabled = settingsStore.webSearchEnabled
+        settings.mcpEnabled = settingsStore.mcpEnabled
         settings.pauseWebSearchWhenOffline = settingsStore.pauseWebSearchWhenOffline
         settings.runWebInSandbox = settingsStore.runWebInSandbox
         settings.runFilesInSandbox = settingsStore.runFilesInSandbox
@@ -3688,9 +3691,10 @@ public final class AppModel {
                     }
                 }
             },
-                                       mcpCall: { [weak self] name, arguments in
+                                       mcpCall: { [weak self] name, arguments, hasWebContent in
                     guard let self else { throw AppMCPError.unknownTool(name) }
-                    return try await self.mcpServers.call(name, arguments: arguments)
+                    return try await self.mcpServers.call(name, arguments: arguments,
+                                                          webContentPresent: hasWebContent)
                 }), limits: toolLimits)
         let activity = toolStore.inferenceActivity
         activity.set(true)
@@ -4265,7 +4269,7 @@ public final class AppModel {
             fileWrite: workspace && codingEditMode != .readOnly,
             command: commands,
             commandNetwork: commands && settingsStore.codingNetworkEnabled,
-            mcp: !mcpServers.definitions.isEmpty)
+            mcp: settingsStore.mcpEnabled && !mcpServers.definitions.isEmpty)
     }
 
     public var toolSupport: AppToolSupport {
@@ -4419,6 +4423,15 @@ public final class AppModel {
         set {
             guard settingsStore.webSearchEnabled != newValue else { return }
             settingsStore.webSearchEnabled = newValue
+            persistSettings()
+        }
+    }
+
+    public var mcpEnabled: Bool {
+        get { settingsStore.mcpEnabled }
+        set {
+            guard settingsStore.mcpEnabled != newValue else { return }
+            settingsStore.mcpEnabled = newValue
             persistSettings()
         }
     }

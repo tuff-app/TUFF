@@ -643,6 +643,8 @@ public final class AppSettingsStore {
     public var customAccentColorHex: String = AppHexColor.defaultPurple.hexString
     public var zoomLevel: AppZoomLevel = .default
     public var webSearchEnabled = false
+    /// Composer switch for MCP tools. Off until the person turns it on.
+    public var mcpEnabled = false
     public var pauseWebSearchWhenOffline = false
     public var runWebInSandbox = false
     public var runFilesInSandbox = false

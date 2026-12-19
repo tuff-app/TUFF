@@ -386,11 +386,9 @@ final class AppMCPConnection: @unchecked Sendable {
         if process.isRunning {
             process.terminate()
         }
-        var waited = 0
-        while process.isRunning && waited < 300 {
-            usleep(10_000)
-            waited += 10
-        }
+        // Never spin on the main thread at quit. A server that has not exited
+        // after terminate is killed immediately; it owns no user work at this
+        // point.
         if process.isRunning {
             kill(process.processIdentifier, SIGKILL)
         }

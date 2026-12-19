@@ -587,7 +587,8 @@ public final class AppMCPServers: @unchecked Sendable {
         }
     }
 
-    public func call(_ exposedName: String, arguments: JSONValue) async throws -> String {
+    public func call(_ exposedName: String, arguments: JSONValue,
+                     webContentPresent: Bool = false) async throws -> String {
         try Task.checkCancellation()
         guard let tool = tool(forExposedName: exposedName) else {
             let entry = snapshot.servers.flatMap(\.tools).first { $0.tool.exposedName == exposedName }
@@ -598,7 +599,10 @@ public final class AppMCPServers: @unchecked Sendable {
         let alreadyAllowed = stateLock.withLock {
             persisted.allowedTools.contains(key)
         }
-        if !alreadyAllowed {
+        // A page in this answer can contain text that drives an always-allowed
+        // tool, and MCP servers run outside the sandbox. Ask again in that
+        // case; the stored approval only covers answers without web content.
+        if !alreadyAllowed || webContentPresent {
             let request = AppMCPApprovalRequest(
                 server: tool.server, tool: exposedName,
                 originalName: tool.originalName, arguments: arguments)

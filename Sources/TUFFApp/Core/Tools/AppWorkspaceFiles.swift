@@ -1,6 +1,7 @@
 #if os(macOS)
 import Darwin
 import Foundation
+import TUFFModelCatalog
 
 /// File operations relative to a selected directory. Every component is opened
 /// without following symlinks; an open directory descriptor anchors the walk.
@@ -22,6 +23,18 @@ struct AppWorkspaceFiles: Sendable {
         }
         if writing, components.contains(where: { $0.lowercased() == ".git" }) {
             throw Failure("Writing inside .git is not allowed.")
+        }
+        if writing {
+            // Whole Mac and home-folder workspaces include TUFF's own
+            // Application Support folder. Its config and MCP approvals decide
+            // what the model may do, so write tools must not reach it.
+            let resolved = (root as NSString).appendingPathComponent(path)
+            let target = (resolved as NSString).standardizingPath
+            let support = TUFFApplicationDirectories.applicationSupportURL()
+                .standardizedFileURL.path
+            if target == support || target.hasPrefix(support + "/") {
+                throw Failure("TUFF's own files cannot be changed from a chat.")
+            }
         }
         var parent = Darwin.open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard parent >= 0 else { throw Failure("The selected folder is unavailable.") }

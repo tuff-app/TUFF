@@ -17,7 +17,15 @@ public struct AppMCPTimeouts: Equatable, Sendable {
         self.callTool = callTool
     }
 
-    public static let standard = AppMCPTimeouts()
+    /// `TUFF_MCP_CALL_TIMEOUT` lets slow third-party tools get more than the
+    /// default 30 seconds without a rebuild. Invalid or non-positive values
+    /// are ignored.
+    public static let standard = AppMCPTimeouts(
+        callTool: {
+            guard let raw = ProcessInfo.processInfo.environment["TUFF_MCP_CALL_TIMEOUT"],
+                  let seconds = Double(raw), seconds > 0 else { return 30 }
+            return seconds
+        }())
 }
 
 public struct AppMCPServerConfig: Codable, Equatable, Sendable {
@@ -148,12 +156,9 @@ public struct AppMCPApprovalRequest: Equatable, Sendable, Identifiable {
     public let arguments: JSONValue
     public let argumentsText: String
 
-    public var displayArgumentsText: String {
-        let limit = 2_000
-        guard argumentsText.count > limit else { return argumentsText }
-        return String(argumentsText.prefix(limit))
-            + "\n… truncated (\(argumentsText.count) characters total)"
-    }
+    /// The whole call is shown. A person approving a tool has to see every
+    /// argument; the sheet scrolls, so nothing needs to be cut here.
+    public var displayArgumentsText: String { argumentsText }
 
     public init(id: UUID = UUID(), server: String, tool: String,
                 originalName: String, arguments: JSONValue) {

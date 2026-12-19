@@ -43,6 +43,16 @@ struct ToolToggleControls: View {
                     .frame(width: 360)
                     .padding(16)
             }
+
+            Button {
+                model.mcpEnabled.toggle()
+            } label: {
+                ComposerIcon(systemImage: "server.rack", isOn: mcpOn)
+            }
+            .buttonStyle(.plain)
+            .help(mcpHelp)
+            .accessibilityLabel("MCP tools")
+            .accessibilityValue(mcpOn ? "On" : "Off")
         }
         .appFont(.callout)
         .disabled(!model.toolSupport.allowsTools || model.isRunning)
@@ -75,6 +85,7 @@ struct ToolToggleControls: View {
     }
 
     private var webOn: Bool { model.webSearchEnabled && !model.isWebSearchPaused && model.toolSupport.allowsTools }
+    private var mcpOn: Bool { model.mcpEnabled && !model.mcpSnapshot.enabledTools.isEmpty }
 
     private var wholeMac: Bool { model.codingFolderID == AppModel.wholeMacWorkspaceID }
     private var filesOn: Bool { model.effectiveChatCapabilities.files }
@@ -98,6 +109,13 @@ struct ToolToggleControls: View {
         if wholeMac { return "Whole Mac file access" }
         if let folder = model.selectedCodingFolder { return "Workspace: \(folder.displayName)" }
         return "Searching \(model.toolStore.folders.count) selected folders"
+    }
+
+    private var mcpHelp: String {
+        if let note = unavailableNote { return note }
+        if !model.mcpEnabled { return "MCP tools: off" }
+        if model.mcpSnapshot.enabledTools.isEmpty { return "MCP tools: no enabled servers" }
+        return "MCP tools: on (\(model.mcpSnapshot.enabledToolCount) tools available to the model)"
     }
 
     private var unavailableNote: String? {

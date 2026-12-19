@@ -1,6 +1,7 @@
 #if os(macOS)
 import Darwin
 import Foundation
+import TUFFModelCatalog
 
 /// Commands run in a new process group, under a default-deny macOS seatbelt.
 /// `setsid`/`setpgid` system calls are denied to descendants, but
@@ -91,6 +92,13 @@ struct AppWorkspaceCommand: Sendable {
         }
         if allowWrite {
             profile += "\n(allow file-write* (subpath (param \"ROOT\")))"
+            // A home folder or Whole Mac workspace contains TUFF's own
+            // configuration: mcp.json, MCP approvals, settings, chats. The
+            // model's tools must not be able to rewrite what governs them.
+            let support = TUFFApplicationDirectories.applicationSupportURL()
+                .standardizedFileURL.path
+            args += ["-D", "SUPPORT=\(support)"]
+            profile += "\n(deny file-write* (subpath (param \"SUPPORT\")))"
             // Git runs hooks, filters and fsmonitor commands from .git outside
             // any sandbox, so planting them would persist as code execution.
             // The volume is case-insensitive by default.

@@ -90,9 +90,17 @@ struct SearchSettingsView: View {
                 Text("mcp.json")
                 Spacer()
                 Button("Show in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting([
-                        URL(fileURLWithPath: snapshot.configPath)
-                    ])
+                    let url = URL(fileURLWithPath: snapshot.configPath)
+                    let manager = FileManager.default
+                    // The file is optional and often does not exist yet. Reveal
+                    // its folder then, instead of silently selecting nothing.
+                    if !manager.fileExists(atPath: url.path) {
+                        try? manager.createDirectory(at: url.deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
+                    }
+                    let target = manager.fileExists(atPath: url.path)
+                        ? url : url.deletingLastPathComponent()
+                    NSWorkspace.shared.activateFileViewerSelecting([target])
                 }
             }
         }
