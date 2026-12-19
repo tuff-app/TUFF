@@ -4,6 +4,7 @@ import Foundation
 import Synchronization
 import Testing
 import TUFFInferenceTypes
+import TUFFModelCatalog
 @testable import TUFFAppCore
 import TUFFTestSupport
 
@@ -130,6 +131,30 @@ import TUFFTestSupport
         try files.write(".gitignore", content: "build\n")
         try files.write("sub/.github", content: "ok")
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".git/config").path))
+    }
+
+    /// `editBase` runs the write check but only reads, so this never touches
+    /// the real folder even when the check is broken.
+    @Test func supportFolderIsRefusedInAnyLetterCase() throws {
+        let support = TUFFApplicationDirectories.applicationSupportURL().standardizedFileURL.path
+        let file = String(support.dropFirst()) + "/TUFF/mcp.json"
+        let files = AppWorkspaceFiles(root: "/")
+        for path in [file, file.lowercased(), file.uppercased(),
+                     file.replacingOccurrences(of: "s", with: "\u{17F}")] {
+            let error = #expect(throws: AppWorkspaceFiles.Failure.self) { try files.editBase(path) }
+            #expect(error?.description == "TUFF's own files cannot be changed from a chat.")
+        }
+    }
+
+    @Test func supportFolderMatchIgnoresUnicodeFormButNotOtherFolders() {
+        let composed = "/Users/Jos\u{E9}/Library/Application Support"
+        let decomposed = "/users/JOSE\u{301}/library/application support"
+        #expect(AppWorkspaceFiles.isInside(decomposed + "/tuff/mcp.json", folder: composed))
+        #expect(AppWorkspaceFiles.isInside(composed + "/TUFF/mcp.json", folder: decomposed))
+        #expect(AppWorkspaceFiles.isInside(decomposed, folder: composed))
+        #expect(AppWorkspaceFiles.isInside(composed + "/\u{301}x", folder: composed))
+        #expect(!AppWorkspaceFiles.isInside(composed + " Files/x", folder: composed))
+        #expect(!AppWorkspaceFiles.isInside("/Users/Jose/Library/Application Support/x", folder: composed))
     }
 
     @Test func fileCapabilitiesAreIndependent() throws {
