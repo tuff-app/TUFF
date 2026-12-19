@@ -160,8 +160,10 @@ private final class ScriptedAPIHost: @unchecked Sendable {
             }
             return value.scripts.isEmpty ? value.defaultScript : value.scripts.removeFirst()
         }
-        defer { record.withLock { $0.active -= 1 } }
+        // Like the real host, the request stops counting as active before its
+        // terminal event is sent, so an unload that follows is not refused.
         func send(_ event: DecodeServiceEvent) {
+            if [.finished, .cancelled, .failed].contains(event.kind) { record.withLock { $0.active -= 1 } }
             emit(.generation(identity: identity, event: event))
         }
         emit(.queue(identity: identity, state: .admitted, position: nil))
@@ -900,6 +902,30 @@ private func post(_ port: Int, _ body: [String: Any], path: String = "/v1/chat/c
     @Test func anIdleDelayOfZeroUnloadsTheModelAfterTheResponse() async throws {
         let h = try Harness(unloadDelay: .immediately); defer { Task { await h.finish() } }
         _ = try await h.complete(try h.validated([user("a")]))
+        #expect(await eventually { h.host.record.withLock { $0.unloads == [model.apiModelID] } })
+        await h.finish()
+    }
+
+    /// The timer can fire while the slot is still taken. It waits its turn
+    /// instead of leaving the model loaded until the next request.
+    @Test func anIdleTimerThatFindsTheSlotTakenStillUnloads() async throws {
+        let h = try Harness(unloadDelay: .immediately); defer { Task { await h.finish() } }
+        h.host.record.withLock { $0.scripts = [Script(hold: true)] }
+        let request = Task { try await h.complete(try h.validated([user("a")])) }
+        #expect(await eventually { h.host.record.withLock { $0.started.count == 1 } })
+        let held = Box(true)
+        let other = Task {
+            try await h.provider.gate.run {
+                while held.value.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(5)) }
+            }
+        }
+        while await h.provider.queuedCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        h.host.record.withLock { $0.released = true }
+        _ = try await request.value
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(h.host.record.withLock { $0.unloads.isEmpty })
+        held.value.withLock { $0 = false }
+        try await other.value
         #expect(await eventually { h.host.record.withLock { $0.unloads == [model.apiModelID] } })
         await h.finish()
     }

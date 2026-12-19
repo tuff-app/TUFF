@@ -200,6 +200,21 @@ private func eventually(_ condition: () -> Bool) async -> Bool {
         #expect(!events.isEmpty)
     }
 
+    @Test func aHostThatGoesAwayEndsPendingAndLaterOperationsAsClosed() async throws {
+        let host = try ScriptedHost(); defer { host.finish() }
+        let client = try host.connect(); defer { client.close() }
+        let held = try host.request(hold: true)
+        let events = client.events(for: .start(held))
+        host.server.shutdown()
+        await #expect(throws: PrivateServingIPCClientError.closed) {
+            _ = try await drain(events)
+        }
+        #expect(client.isClosed)
+        await #expect(throws: PrivateServingIPCClientError.closed) {
+            _ = try await drain(client.events(for: .endSession(sessionID: UUID())))
+        }
+    }
+
     @Test func endSessionFailureIsReportedAndRetryable() async throws {
         let host = try ScriptedHost(); defer { host.finish() }
         let client = try host.connect(); defer { client.close() }

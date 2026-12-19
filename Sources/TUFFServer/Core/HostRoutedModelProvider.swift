@@ -312,10 +312,10 @@ public final class HostRoutedModelProvider: ServerModelProvider {
     }
 
     private func idleTimerFired(generation: UInt64) async {
-        guard state.withLock({ $0.runGeneration }) == generation,
-              !(await gate.isActive), await gate.queuedCount == 0 else { return }
-        // Taking the slot makes the release wait for any request that arrived
-        // in the meantime; the generation check then skips it.
+        guard state.withLock({ $0.runGeneration }) == generation else { return }
+        // Taking the slot makes the release wait for the run that armed this
+        // timer, which may still hold it, and for any request that arrived in
+        // the meantime; the generation check then skips it.
         _ = try? await gate.run { [self] in
             guard state.withLock({ $0.runGeneration }) == generation else { return false }
             state.withLock { $0.idleDeadline = nil }
