@@ -505,6 +505,52 @@ import Synchronization
         #expect((diagnostics?.subagentSeconds ?? 0) > 0)
     }
 
+    @Test func childSearchesAreKeptAndAFileFoundTwiceIsOneSource() async throws {
+        let capabilities = AppChatCapabilities(files: true, subagent: true)
+        var request = ToolLoopFixtures.request
+        request.tools = AppToolCatalog.definitions(for: capabilities)
+        func fileSearch(_ query: String, _ id: String) -> AppToolCall {
+            AppToolCall(id: id, name: "search_files", arguments: .object(["query": .string(query)]))
+        }
+        let client = ScriptedInferenceClient([
+            ToolLoopFixtures.callRound([delegateCall]),
+            ToolLoopFixtures.callRound([fileSearch("ferry", "f1")]),
+            ToolLoopFixtures.callRound([fileSearch("saturday", "f2")]),
+            ToolLoopFixtures.answer("At 09:30 [1], again [2], and kayaking [3]."),
+            ToolLoopFixtures.answer("Done [1]."),
+        ])
+        @Sendable func passage(_ start: Int, _ end: Int) -> AppFilePassage {
+            AppFilePassage(filePath: "/tmp/notes.md", folderID: UUID(), page: nil,
+                           lineStart: start, lineEnd: end, text: "Lines from \(start)", score: 1)
+        }
+        let toolbox = AppToolbox(
+            webSearch: { _, _ in AppWebSearchResponse(provider: .duckDuckGo, results: []) },
+            readWebpage: { url in AppWebPage(finalURL: url, title: "Page", text: "text") },
+            searchFiles: { query, _ in
+                query == "ferry" ? [passage(1, 6)] : [passage(1, 6), passage(7, 9)]
+            })
+        let runner = AppSubagent.attach(to: AppAnswerRunner(client: client, toolbox: toolbox),
+                                        request: request, capabilities: capabilities)
+        let events = await eventsOf(runner, capabilities: capabilities, request: request)
+
+        let sources = events.compactMap { event -> [AppSource]? in
+            if case .toolRoundFinished(_, let sources) = event { return sources }
+            return nil
+        }.last
+        #expect(sources?.map(\.location) == ["lines 1-6", "lines 7-9"])
+        let result = try #require(toolRounds(events).first?.results.first)
+        #expect(result.modelText == "At 09:30 [1], again [1], and kayaking [2].")
+        #expect(result.subagentRounds?.flatMap(\.calls).map(\.id) == ["f1", "f2"])
+        // Saved chats keep the searches, and chats from before still load.
+        let saved = try JSONEncoder().encode(result)
+        #expect(try JSONDecoder().decode(AppToolResult.self, from: saved) == result)
+        var old = try #require(try JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        old["subagentRounds"] = nil
+        let loaded = try JSONDecoder().decode(
+            AppToolResult.self, from: JSONSerialization.data(withJSONObject: old))
+        #expect(loaded.subagentRounds == nil)
+    }
+
     @Test func cancellationDuringSubagentGenerationStopsTheAnswer() async throws {
         let capabilities = AppChatCapabilities(web: true, subagent: true)
         var request = ToolLoopFixtures.request

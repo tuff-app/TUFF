@@ -118,6 +118,9 @@ public struct AppToolResult: Codable, Equatable, Sendable {
     public let summary: String
     /// Sources this result introduced, by citation number.
     public let sourceIDs: [Int]
+    /// The tool rounds a sub-agent ran for this call, kept so the finished
+    /// answer can still list them. Never sent to a model.
+    public var subagentRounds: [AppToolRound]?
 
     public init(callID: String, name: String, status: AppToolResultStatus,
                 modelText: String, summary: String, sourceIDs: [Int] = []) {

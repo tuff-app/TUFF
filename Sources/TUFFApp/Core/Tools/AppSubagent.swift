@@ -23,6 +23,7 @@ public enum AppSubagent {
         var terminal: AppAnswerEvent?
         var round = 0
         var sources: [AppSource] = []
+        var rounds: [AppToolRound] = []
 
         func beginRound(_ round: Int) -> Int {
             lock.withLock { self.round = round; self.text = ""; return round }
@@ -117,8 +118,9 @@ public enum AppSubagent {
                         title: "Sub-agent: \(activity.title)", detail: activity.detail,
                         state: activity.state, summary: activity.summary,
                         resultText: activity.resultText))
-                case .toolRoundFinished(_, let sources):
+                case .toolRoundFinished(let round, let sources):
                     collector.addSources(sources)
+                    collector.lock.withLock { collector.rounds.append(round) }
                 case .inference(.token(let token)):
                     collector.lock.withLock { collector.text += token.textDelta }
                 case .finished:
@@ -137,9 +139,17 @@ public enum AppSubagent {
         } onCancel: {
             cancellation.cancel()
         }
-        let (text, terminal, childSources) = collector.lock.withLock {
-            (collector.text, collector.terminal, collector.sources)
+        let (text, terminal, childSources, rounds) = collector.lock.withLock {
+            (collector.text, collector.terminal, collector.sources, collector.rounds)
         }
+        // Only the calls and results, as the sub-agent saw them. The source
+        // ids are dropped: they number the child's list, not the answer's.
+        context.recordRounds(rounds.map { round in
+            AppToolRound(id: round.id, calls: round.calls, results: round.results.map {
+                AppToolResult(callID: $0.callID, name: $0.name, status: $0.status,
+                              modelText: $0.modelText, summary: $0.summary)
+            })
+        })
         switch terminal {
         case .finished?:
             var report = text.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -13,11 +13,15 @@ public struct AppSubagentContext: Sendable {
     public var recordGenerationSeconds: @Sendable (Double) -> Void = { _ in }
     /// Child tool activity forwarded to the chat while the sub-agent runs.
     public var onActivity: @Sendable (AppToolActivity) async -> Void = { _ in }
-    /// Adds the child's web sources to the parent's list and returns the
+    /// Adds the child's sources to the parent's list and returns the
     /// child-id to parent-id mapping used to rewrite citations.
     public var absorbSources: @Sendable ([AppSource]) -> [Int: Int] = { _ in [:] }
+    /// Keeps the child's tool rounds with the call that started it.
+    public var recordRounds: @Sendable ([AppToolRound]) -> Void = { _ in }
     /// Prefix for forwarded activity IDs so child and parent calls stay apart.
     public var activityPrefix: String = "subagent"
+
+    public static func activityPrefix(callID: String) -> String { "\(callID)-sub" }
 }
 
 public struct AppToolbox: Sendable {
@@ -81,6 +85,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
     private var subagentToolSeconds = 0.0
     public private(set) var subagentGenerationSeconds = 0.0
     private var delegateTasks = 0
+    private var subagentRounds: [AppToolRound]?
     private static let maximumDelegateTasks = 3
     private let clock = ContinuousClock()
 
@@ -171,7 +176,8 @@ public final class AppToolAnswerSession: @unchecked Sendable {
             var activity = AppToolActivity(
                 id: call.id, name: call.name, title: AppToolActivity.title(for: call.name),
                 detail: Self.detail(for: call), state: .running, summary: "")
-            let result: AppToolResult
+            var result: AppToolResult
+            subagentRounds = nil
             if Task.isCancelled {
                 result = .init(callID: call.id, name: call.name, status: .cancelled,
                                modelText: "Stopped by the user.", summary: "Stopped")
@@ -184,6 +190,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
             } else {
                 await onActivity(activity)
                 result = await run(call, characterLimit: perCall, onActivity: onActivity)
+                result.subagentRounds = subagentRounds
             }
             activity.state = switch result.status {
             case .succeeded: .succeeded
@@ -282,7 +289,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                     }
                     delegateTasks += 1
                     activeSubagentStart = clock.now
-                    let prefix = "\(call.id)-sub"
+                    let prefix = AppSubagentContext.activityPrefix(callID: call.id)
                     let context = AppSubagentContext(
                         hasLocalContext: hasLocalContext,
                         userText: userText,
@@ -302,6 +309,9 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                         },
                         absorbSources: { [self] childSources in
                             self.absorbSources(childSources)
+                        },
+                        recordRounds: { [self] rounds in
+                            self.subagentRounds = rounds.isEmpty ? nil : rounds
                         },
                         activityPrefix: prefix)
                     do {
@@ -380,8 +390,9 @@ public final class AppToolAnswerSession: @unchecked Sendable {
         return source
     }
 
-    /// Brings a sub-agent's sources into this answer's list. Web sources that
-    /// are already present are reused; anything else gets the next free id.
+    /// Brings a sub-agent's sources into this answer's list. A web page or a
+    /// part of a file that is already present is reused; anything else gets
+    /// the next free id.
     func absorbSources(_ childSources: [AppSource]) -> [Int: Int] {
         var map: [Int: Int] = [:]
         for source in childSources {
@@ -390,6 +401,16 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                let existing = sources.first(where: {
                    $0.kind == .web
                        && $0.url.flatMap(URL.init(string:)).map(Self.normalized) == key
+               }) {
+                map[source.id] = existing.id
+                continue
+            }
+            // Without a location two passages of one file cannot be told
+            // apart, so those stay separate.
+            if source.kind == .file, source.location != nil,
+               let existing = sources.first(where: {
+                   $0.kind == .file && $0.filePath == source.filePath
+                       && $0.page == source.page && $0.location == source.location
                }) {
                 map[source.id] = existing.id
                 continue
