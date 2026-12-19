@@ -398,13 +398,21 @@ enum SyntheticSnapshot {
         var valueDim: Int { linearNumVHeads * linearValueHeadDim }
     }
 
+    /// `bits` is the checkpoint's base width, `routerBits` the router and
+    /// shared-expert gate's, and `expertBits` the routed gate, up and down
+    /// projections' where they differ from the base.
     static func buildQwen(at dir: String,
-                          seed: UInt64 = 0xC0FF_EE00_9A11_AB1E) throws -> Snapshot {
+                          seed: UInt64 = 0xC0FF_EE00_9A11_AB1E,
+                          bits: Int = 4,
+                          routerBits: Int = 8,
+                          expertBits: [Int]? = nil,
+                          groupSize: Int = 64) throws -> Snapshot {
         try? FileManager.default.removeItem(atPath: dir)
         try FileManager.default.createDirectory(atPath: dir,
                                                 withIntermediateDirectories: true)
 
         let arch = QwenArch()
+        let routed = expertBits ?? [bits, bits, bits]
         var rng = SplitMix64(seed: seed)
 
         var tensors: [(String, String, [Int], [UInt8])] = []
@@ -413,12 +421,12 @@ enum SyntheticSnapshot {
         // -- Embedding + untied lm_head (4-bit, group=64)
         appendQuantizedWeight(name: "language_model.model.embed_tokens",
                               outerShape: [arch.vocab],
-                              innerLogical: arch.hidden, bits: 4,
-                              groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                              innerLogical: arch.hidden, bits: bits,
+                              groupSize: groupSize, into: &tensors, rng: &rng)
         appendQuantizedWeight(name: "language_model.lm_head",
                               outerShape: [arch.vocab],
-                              innerLogical: arch.hidden, bits: 4,
-                              groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                              innerLogical: arch.hidden, bits: bits,
+                              groupSize: groupSize, into: &tensors, rng: &rng)
 
         for li in 0..<arch.numLayers {
             let prefix = "language_model.model.layers.\(li)"
@@ -426,20 +434,20 @@ enum SyntheticSnapshot {
                 // q_proj emits per-head [query ; gate] halves (attn_output_gate).
                 appendQuantizedWeight(name: prefix + ".self_attn.q_proj",
                                       outerShape: [2 * arch.numHeads * arch.headDim],
-                                      innerLogical: arch.hidden, bits: 4,
-                                      groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                      innerLogical: arch.hidden, bits: bits,
+                                      groupSize: groupSize, into: &tensors, rng: &rng)
                 appendQuantizedWeight(name: prefix + ".self_attn.k_proj",
                                       outerShape: [arch.numKVHeads * arch.headDim],
-                                      innerLogical: arch.hidden, bits: 4,
-                                      groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                      innerLogical: arch.hidden, bits: bits,
+                                      groupSize: groupSize, into: &tensors, rng: &rng)
                 appendQuantizedWeight(name: prefix + ".self_attn.v_proj",
                                       outerShape: [arch.numKVHeads * arch.headDim],
-                                      innerLogical: arch.hidden, bits: 4,
-                                      groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                      innerLogical: arch.hidden, bits: bits,
+                                      groupSize: groupSize, into: &tensors, rng: &rng)
                 appendQuantizedWeight(name: prefix + ".self_attn.o_proj",
                                       outerShape: [arch.hidden],
-                                      innerLogical: arch.numHeads * arch.headDim, bits: 4,
-                                      groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                      innerLogical: arch.numHeads * arch.headDim, bits: bits,
+                                      groupSize: groupSize, into: &tensors, rng: &rng)
                 appendUnquantizedBF16(name: prefix + ".self_attn.q_norm.weight",
                                       shape: [arch.headDim], into: &tensors, rng: &rng)
                 appendUnquantizedBF16(name: prefix + ".self_attn.k_norm.weight",
@@ -448,20 +456,20 @@ enum SyntheticSnapshot {
                 // Gated-DeltaNet linear attention bundle.
                 appendQuantizedWeight(name: prefix + ".linear_attn.in_proj_qkv",
                                       outerShape: [arch.qkvDim],
-                                      innerLogical: arch.hidden, bits: 4,
-                                      groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                      innerLogical: arch.hidden, bits: bits,
+                                      groupSize: groupSize, into: &tensors, rng: &rng)
                 appendQuantizedWeight(name: prefix + ".linear_attn.in_proj_z",
                                       outerShape: [arch.valueDim],
-                                      innerLogical: arch.hidden, bits: 4,
-                                      groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                      innerLogical: arch.hidden, bits: bits,
+                                      groupSize: groupSize, into: &tensors, rng: &rng)
                 appendQuantizedWeight(name: prefix + ".linear_attn.in_proj_a",
                                       outerShape: [arch.linearNumVHeads],
-                                      innerLogical: arch.hidden, bits: 4,
-                                      groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                      innerLogical: arch.hidden, bits: bits,
+                                      groupSize: groupSize, into: &tensors, rng: &rng)
                 appendQuantizedWeight(name: prefix + ".linear_attn.in_proj_b",
                                       outerShape: [arch.linearNumVHeads],
-                                      innerLogical: arch.hidden, bits: 4,
-                                      groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                      innerLogical: arch.hidden, bits: bits,
+                                      groupSize: groupSize, into: &tensors, rng: &rng)
                 appendUnquantizedBF16(name: prefix + ".linear_attn.conv1d.weight",
                                       shape: [arch.qkvDim, arch.linearConvKernelSize, 1],
                                       into: &tensors, rng: &rng)
@@ -473,40 +481,40 @@ enum SyntheticSnapshot {
                                       shape: [arch.linearValueHeadDim], into: &tensors, rng: &rng)
                 appendQuantizedWeight(name: prefix + ".linear_attn.out_proj",
                                       outerShape: [arch.hidden],
-                                      innerLogical: arch.valueDim, bits: 4,
-                                      groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                      innerLogical: arch.valueDim, bits: bits,
+                                      groupSize: groupSize, into: &tensors, rng: &rng)
             }
 
             // Router + sigmoid-gated shared expert — 8-bit gates, 4-bit MLP.
             appendQuantizedWeight(name: prefix + ".mlp.gate",
                                   outerShape: [arch.numExperts], innerLogical: arch.hidden,
-                                  bits: 8, groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                  bits: routerBits, groupSize: groupSize, into: &tensors, rng: &rng)
             appendQuantizedWeight(name: prefix + ".mlp.shared_expert_gate",
                                   outerShape: [1], innerLogical: arch.hidden,
-                                  bits: 8, groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                  bits: routerBits, groupSize: groupSize, into: &tensors, rng: &rng)
             appendQuantizedWeight(name: prefix + ".mlp.shared_expert.gate_proj",
                                   outerShape: [arch.sharedIntermediate], innerLogical: arch.hidden,
-                                  bits: 4, groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                  bits: bits, groupSize: groupSize, into: &tensors, rng: &rng)
             appendQuantizedWeight(name: prefix + ".mlp.shared_expert.up_proj",
                                   outerShape: [arch.sharedIntermediate], innerLogical: arch.hidden,
-                                  bits: 4, groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                  bits: bits, groupSize: groupSize, into: &tensors, rng: &rng)
             appendQuantizedWeight(name: prefix + ".mlp.shared_expert.down_proj",
                                   outerShape: [arch.hidden], innerLogical: arch.sharedIntermediate,
-                                  bits: 4, groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                  bits: bits, groupSize: groupSize, into: &tensors, rng: &rng)
 
             // Routed experts — stacked expert-major, 4-bit.
             appendQuantizedWeight(name: prefix + ".mlp.switch_mlp.gate_proj",
                                   outerShape: [arch.numExperts, arch.moeIntermediate],
-                                  innerLogical: arch.hidden, bits: 4,
-                                  groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                  innerLogical: arch.hidden, bits: routed[0],
+                                  groupSize: groupSize, into: &tensors, rng: &rng)
             appendQuantizedWeight(name: prefix + ".mlp.switch_mlp.up_proj",
                                   outerShape: [arch.numExperts, arch.moeIntermediate],
-                                  innerLogical: arch.hidden, bits: 4,
-                                  groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                  innerLogical: arch.hidden, bits: routed[1],
+                                  groupSize: groupSize, into: &tensors, rng: &rng)
             appendQuantizedWeight(name: prefix + ".mlp.switch_mlp.down_proj",
                                   outerShape: [arch.numExperts, arch.hidden],
-                                  innerLogical: arch.moeIntermediate, bits: 4,
-                                  groupSize: arch.groupSize, into: &tensors, rng: &rng)
+                                  innerLogical: arch.moeIntermediate, bits: routed[2],
+                                  groupSize: groupSize, into: &tensors, rng: &rng)
 
             // Plain pre-norm layer norms (no Gemma sandwich norms).
             appendUnquantizedBF16(name: prefix + ".input_layernorm.weight",
@@ -529,14 +537,18 @@ enum SyntheticSnapshot {
         let shardPath = (dir as NSString).appendingPathComponent(shardName)
         try writeShard(path: shardPath, tensors: tensors)
 
-        // -- Write config.json with 8-bit overrides for the router + gate.
+        // -- Write config.json with overrides wherever a width is not the base.
         var quant: [String: Any] = [
-            "bits": 4, "group_size": arch.groupSize, "mode": "affine"
+            "bits": bits, "group_size": groupSize, "mode": "affine"
         ]
         for li in 0..<arch.numLayers {
             let prefix = "language_model.model.layers.\(li)"
-            for k in ["mlp.gate", "mlp.shared_expert_gate"] {
-                quant[prefix + "." + k] = ["bits": 8, "group_size": arch.groupSize]
+            var widths = [("mlp.gate", routerBits), ("mlp.shared_expert_gate", routerBits)]
+            for (role, width) in zip(["gate_proj", "up_proj", "down_proj"], routed) {
+                widths.append(("mlp.switch_mlp." + role, width))
+            }
+            for (k, width) in widths where width != bits {
+                quant[prefix + "." + k] = ["bits": width, "group_size": groupSize]
             }
         }
 
@@ -720,9 +732,8 @@ enum SyntheticSnapshot {
                                               into tensors: inout [(String, String, [Int], [UInt8])],
                                               rng: inout SplitMix64) {
         precondition(innerLogical % groupSize == 0)
-        let factor = 32 / bits
-        precondition(innerLogical % factor == 0)
-        let innerSource = innerLogical / factor
+        precondition(innerLogical * bits % 32 == 0)
+        let innerSource = innerLogical * bits / 32
         let shape = outerShape + [innerSource]
         let elements = shape.reduce(1, *)
         var bytes = [UInt8](repeating: 0, count: elements * 4)

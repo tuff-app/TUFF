@@ -1,28 +1,54 @@
 import Foundation
 import TUFFFormat
 
-public enum RangeCopyTransform: UInt8, Sendable, Equatable {
-    case identity = 0
-    case fp32ToBF16 = 1
-    case fp16ToBF16 = 2
-    case fp16SymmetricBias = 3
-    case bf16NormPlusOne = 4
-    case bf16Q4Weights = 5
-    case bf16Q4Scales = 6
-    case bf16Q4Biases = 7
-    case bf16Q8Weights = 8
-    case bf16Q8Scales = 9
-    case bf16Q8Biases = 10
+public enum RangeCopyTransform: Sendable, Equatable {
+    case identity
+    case fp32ToBF16
+    case fp16ToBF16
+    case fp16SymmetricBias
+    case bf16NormPlusOne
+    case bf16Q4Weights
+    case bf16Q4Scales
+    case bf16Q4Biases
+    case bf16Q8Weights
+    case bf16Q8Scales
+    case bf16Q8Biases
     /// A norm weight an MLX conversion stored as `1 + w`, back to the `w`
     /// the runtime scales by `1 + w`. Exact: both values are BF16 and the
     /// difference is representable.
-    case bf16NormMinusOne = 11
+    case bf16NormMinusOne
     /// The low and high four codes of one packed 4-bit word, written as four
     /// 8-bit codes each. Two copies of the same word, to destinations eight
     /// bytes apart, widen a 4-bit tensor to 8-bit without changing a value:
     /// the scales and biases stay as they were.
-    case q4LowNibblesToQ8 = 12
-    case q4HighNibblesToQ8 = 13
+    case q4LowNibblesToQ8
+    case q4HighNibblesToQ8
+    /// Packed codes of one width rewritten at a wider one. The kernels read
+    /// only a few widths, so a weight stored at any other width is written at
+    /// the next one up. A code keeps its value and the scales and biases are
+    /// copied as they are, so the weight is the same number.
+    case widenCodes(from: Int, to: Int)
+
+    /// The number an install plan's fingerprint is hashed with.
+    public var rawValue: UInt8 {
+        switch self {
+        case .identity: 0
+        case .fp32ToBF16: 1
+        case .fp16ToBF16: 2
+        case .fp16SymmetricBias: 3
+        case .bf16NormPlusOne: 4
+        case .bf16Q4Weights: 5
+        case .bf16Q4Scales: 6
+        case .bf16Q4Biases: 7
+        case .bf16Q8Weights: 8
+        case .bf16Q8Scales: 9
+        case .bf16Q8Biases: 10
+        case .bf16NormMinusOne: 11
+        case .q4LowNibblesToQ8: 12
+        case .q4HighNibblesToQ8: 13
+        case .widenCodes(let from, let to): UInt8(16 + from * 16 + to)
+        }
+    }
 
     public var sourceAlignment: UInt64 {
         switch self {
@@ -32,6 +58,8 @@ public enum RangeCopyTransform: UInt8, Sendable, Equatable {
         case .q4LowNibblesToQ8, .q4HighNibblesToQ8: 4
         case .bf16Q4Weights, .bf16Q4Scales, .bf16Q4Biases: 64
         case .bf16Q8Weights, .bf16Q8Scales, .bf16Q8Biases: 128
+        // Eight codes at a time: `from` bytes in, `to` bytes out.
+        case .widenCodes(let from, _): UInt64(from)
         }
     }
     private var outputUnit: UInt64 {
@@ -42,6 +70,7 @@ public enum RangeCopyTransform: UInt8, Sendable, Equatable {
         case .bf16Q4Weights: 16
         case .bf16Q8Weights: 64
         case .bf16Q4Scales, .bf16Q4Biases, .bf16Q8Scales, .bf16Q8Biases: 2
+        case .widenCodes(_, let to): UInt64(to)
         }
     }
     func outputBytes(_ sourceBytes: UInt64) -> UInt64 { sourceBytes / sourceAlignment * outputUnit }
@@ -50,6 +79,12 @@ public enum RangeCopyTransform: UInt8, Sendable, Equatable {
             throw RepackError.configurationInvalid(detail: "conversion \(name) is not aligned to \(sourceAlignment) source bytes")
         }
         return outputBytes(sourceBytes)
+    }
+    /// The most source bytes whose output still fits a tile of `capacity`
+    /// bytes. Only widening writes more than it reads.
+    func maximumSourceBytes(fitting capacity: Int) -> Int {
+        guard outputUnit > sourceAlignment else { return capacity }
+        return Int(UInt64(capacity) / outputUnit * sourceAlignment)
     }
 }
 
@@ -207,9 +242,10 @@ public enum RangeCopyPlanner {
                         shardID: slice.sourceTensor.shardPath,
                         sourceOffset: slice.sourceTensor.absoluteOffset
                             + UInt64(expert) * slice.sourceOffsetPerExpert,
-                        size: slice.sizeInExpertBlob,
+                        size: slice.sourceSizePerExpert,
                         destinationPath: layer.path,
-                        destinationOffset: blobBase + slice.offsetInExpertBlob))
+                        destinationOffset: blobBase + slice.offsetInExpertBlob,
+                        transform: slice.transform))
                 }
             }
         }
@@ -219,17 +255,18 @@ public enum RangeCopyPlanner {
         // row-interleaved layout would need.
         if let table = repackPlan.ngramTable {
             for shard in table.shards {
-                for (source, destination) in [
-                    (shard.sourceWeight, shard.weightOffset),
-                    (shard.sourceScales, shard.scaleOffset),
-                    (shard.sourceBiases, shard.biasOffset),
+                for (source, destination, transform) in [
+                    (shard.sourceWeight, shard.weightOffset, shard.weightTransform),
+                    (shard.sourceScales, shard.scaleOffset, RangeCopyTransform.identity),
+                    (shard.sourceBiases, shard.biasOffset, RangeCopyTransform.identity),
                 ] {
                     copies.append(RangeCopy(
                         shardID: source.shardPath,
                         sourceOffset: source.absoluteOffset,
                         size: source.sizeBytes,
                         destinationPath: table.path,
-                        destinationOffset: destination))
+                        destinationOffset: destination,
+                        transform: transform))
                 }
             }
         }

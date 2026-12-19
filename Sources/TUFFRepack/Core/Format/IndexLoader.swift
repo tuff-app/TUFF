@@ -16,7 +16,7 @@ enum IndexLoader {
         let baseMode: String
         /// Per-tensor overrides (keyed by tensor name **without** the trailing
         /// `.weight` — matches the way `config.json` writes them).
-        let bitsOverrides: [String: QuantSpec]
+        var bitsOverrides: [String: QuantSpec]
         /// Resolved set of shard files referenced by the index, in
         /// encounter order. Order is stable enough for sequential I/O.
         let shardFilenames: [String]

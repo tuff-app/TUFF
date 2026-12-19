@@ -104,6 +104,12 @@ struct PerExpertTensorSlice: Sendable {
     let sourceOffsetPerExpert: UInt64  // stride per expert in source
     let sourceTensor: SourceTensor
     let bitsForWeights: Int?           // 4 for routed expert weight; nil for scales/biases
+    /// A widened slice is copied from `sourceOffsetPerExpert` bytes per
+    /// expert, which is what one expert takes in an MLX source.
+    var transform: RangeCopyTransform = .identity
+    var sourceSizePerExpert: UInt64 {
+        transform == .identity ? sizeInExpertBlob : sourceOffsetPerExpert
+    }
 }
 
 struct LayerFilePlan: Sendable {
@@ -145,6 +151,7 @@ struct NgramShardPlan: Sendable {
     let sourceWeight: SourceTensor
     let sourceScales: SourceTensor
     let sourceBiases: SourceTensor
+    var weightTransform: RangeCopyTransform = .identity
 }
 
 /// The n-gram per-layer-embedding table, held in one file outside the resident
@@ -530,10 +537,18 @@ enum RepackPlanner {
             for t in h.tensors { registry[t.name] = t }
         }
         var treatments: [String: Qwen4MLXSourceAdapter.ResidentTreatment] = [:]
+        var meta = meta
         if Qwen4MLXSourceAdapter.applies(to: registry, arch: arch) {
             let adapted = try Qwen4MLXSourceAdapter.adapt(registry: registry, arch: arch)
             registry = adapted.registry
             treatments = adapted.treatments
+            // The adapter renames tensors, and a per-tensor bit width is
+            // looked up by name.
+            meta.bitsOverrides = Dictionary(
+                meta.bitsOverrides.flatMap { module, spec in
+                    Qwen4MLXSourceAdapter.adaptedModules(module).map { ($0, spec) }
+                },
+                uniquingKeysWith: { first, _ in first })
         }
 
         // Source allowlisting owns exact fingerprint validation. Preserve the
@@ -591,6 +606,9 @@ enum RepackPlanner {
                                             family: arch.family,
                                             treatments: treatments)
 
+        let routedBits = try routedStoredBits(
+            names: routedByLayerAndRole.values.flatMap(\.values), meta: meta,
+            family: arch.family)
         var layerPlans: [LayerFilePlan] = []
         if arch.feedForwardKind == .mixtureOfExperts {
             let layersDir = (outputDir as NSString).appendingPathComponent("packed_experts")
@@ -618,7 +636,7 @@ enum RepackPlanner {
                 let lp = try planLayerFile(
                     path: path, layer: layer,
                     gateName: gName, upName: uName, downName: dName,
-                    registry: registry, meta: meta, arch: arch)
+                    registry: registry, meta: meta, arch: arch, storedBits: routedBits)
                 layerPlans.append(lp)
             }
         } else if !routedByLayerAndRole.isEmpty {
@@ -626,11 +644,10 @@ enum RepackPlanner {
                 detail: "dense architecture contains routed-expert tensors")
         }
 
-        try validateRoutedBitWidths(layerPlans)
-
         let ngramTable = try planNgramTable(
             shardBases: ngramShardBases,
             registry: registry,
+            meta: meta,
             arch: arch,
             outputDir: outputDir)
 
@@ -733,7 +750,8 @@ enum RepackPlanner {
                 continue
             }
 
-            if treatment == .widenQ4ToQ8 {
+            if treatment == .widenQ4ToQ8,
+               IndexLoader.quantSpec(forTensor: sourceName, meta: meta).bits == 4 {
                 let base = String(sourceName.dropLast(".weight".count))
                 guard let scales = registry[base + ".scales"],
                       let biases = registry[base + ".biases"],
@@ -741,10 +759,6 @@ enum RepackPlanner {
                     throw RepackError.missingScalesCompanion(name: name)
                 }
                 let spec = IndexLoader.quantSpec(forTensor: sourceName, meta: meta)
-                guard spec.bits == 4 else {
-                    throw RepackError.dtypeMismatch(name: name,
-                        detail: "expected 4-bit codes to widen, got \(spec.bits)-bit")
-                }
                 let logical = try logicalShape(forPackedSource: weight.shape, bits: 4, name: name)
                 let wOff = fileCursor
                 let wSize = weight.sizeBytes * 2
@@ -784,9 +798,14 @@ enum RepackPlanner {
                 }
                 let spec = IndexLoader.quantSpec(forTensor: sourceName, meta: meta)
                 let logical = try logicalShape(forPackedSource: weight.shape, bits: spec.bits, name: name)
+                let storedBits = try residentStoredBits(
+                    name: name, spec: spec, family: family)
+                let weightTransform: RangeCopyTransform = storedBits == spec.bits
+                    ? .identity : .widenCodes(from: spec.bits, to: storedBits)
 
                 let wOff = fileCursor
-                let wSize = weight.sizeBytes
+                let wSize = try weightTransform.destinationSize(
+                    sourceBytes: weight.sizeBytes, name: name)
                 let sOff = wOff + wSize
                 let sSize = try companionTransform.destinationSize(
                     sourceBytes: scales.sizeBytes, name: scales.name)
@@ -801,9 +820,10 @@ enum RepackPlanner {
                     fileOffset: wOff, sizeBytes: wSize,
                     scaleOffset: sOff, scaleSize: sSize,
                     biasOffset: bOff, biasSize: bSize,
-                    quantSpec: spec,
+                    quantSpec: QuantSpec(bits: storedBits, groupSize: spec.groupSize),
                     sourceWeight: weight, sourceScales: scales, sourceBiases: biases,
-                    companionTransform: companionTransform))
+                    companionTransform: companionTransform,
+                    weightTransform: weightTransform))
             } else {
                 // Unquantized (BF16 norm / scalar) — no companions.
                 let off = fileCursor
@@ -842,6 +862,7 @@ enum RepackPlanner {
     private static func planNgramTable(
         shardBases: [Int: (Int, String)],
         registry: [String: SourceTensor],
+        meta: IndexLoader.SourceMetadata,
         arch: ArchInfo,
         outputDir: String
     ) throws -> NgramTablePlan? {
@@ -918,8 +939,19 @@ enum RepackPlanner {
                     "n-gram shard row counts disagree: \(weight.shape[0])/"
                         + "\(scales.shape[0])/\(biases.shape[0])")
             }
-            // Eight 4-bit values per packed U32 word.
-            let width = Int(weight.shape[1]) * 8
+            // The table is read as 4-bit codes, so a narrower source is
+            // widened like any other weight.
+            let bits = IndexLoader.quantSpec(forTensor: base, meta: meta).bits
+            guard bits <= 4 else {
+                throw RepackError.configurationInvalid(detail:
+                    "\(base) is stored at \(bits) bits. TUFF reads the n-gram table at 4 bits or fewer.")
+            }
+            let weightTransform: RangeCopyTransform = bits == 4
+                ? .identity : .widenCodes(from: bits, to: 4)
+            guard let width = Int(exactly: try logicalShape(
+                forPackedSource: [weight.shape[1]], bits: bits, name: base)[0]) else {
+                throw RepackError.shapeMismatch(name: base, detail: "n-gram row is too wide")
+            }
             if rowWidth == 0 { rowWidth = width }
             guard width == rowWidth else {
                 throw RepackError.shapeMismatch(name: base, detail:
@@ -951,7 +983,8 @@ enum RepackPlanner {
             }
 
             let weightOffset = cursor
-            let scaleOffset = weightOffset + weight.sizeBytes
+            let scaleOffset = weightOffset + (try weightTransform.destinationSize(
+                sourceBytes: weight.sizeBytes, name: base))
             let biasOffset = scaleOffset + scales.sizeBytes
             cursor = biasOffset + biases.sizeBytes
             shards.append(NgramShardPlan(
@@ -963,7 +996,8 @@ enum RepackPlanner {
                 biasOffset: biasOffset,
                 sourceWeight: weight,
                 sourceScales: scales,
-                sourceBiases: biases))
+                sourceBiases: biases,
+                weightTransform: weightTransform))
             rowStart += rows
         }
 
@@ -1168,7 +1202,8 @@ enum RepackPlanner {
                                       gateName: String, upName: String, downName: String,
                                       registry: [String: SourceTensor],
                                       meta: IndexLoader.SourceMetadata,
-                                      arch: ArchInfo) throws -> LayerFilePlan {
+                                      arch: ArchInfo,
+                                      storedBits: Int) throws -> LayerFilePlan {
         let expertCount = arch.numExperts
         let roles: [(role: String, name: String)] = [
             ("gate", gateName), ("up", upName), ("down", downName)
@@ -1207,14 +1242,18 @@ enum RepackPlanner {
                                                      bits: spec.bits, name: name)
             let scalesLogical = Array(s.shape.dropFirst())
             let biasesLogical = Array(b.shape.dropFirst())
+            let transform: RangeCopyTransform = spec.bits == storedBits
+                ? .identity : .widenCodes(from: spec.bits, to: storedBits)
+            let storedWeightSize = try transform.destinationSize(
+                sourceBytes: perExpertWeightSize, name: name)
 
             let wSlice = PerExpertTensorSlice(
                 role: role, component: "weights", dtype: GTurboFormatV1.DType.u32.rawValue,
                 logicalShape: logicalPerExpert,
-                offsetInExpertBlob: blobCursor, sizeInExpertBlob: perExpertWeightSize,
+                offsetInExpertBlob: blobCursor, sizeInExpertBlob: storedWeightSize,
                 sourceOffsetPerExpert: perExpertWeightSize, sourceTensor: w,
-                bitsForWeights: spec.bits)
-            blobCursor += perExpertWeightSize
+                bitsForWeights: storedBits, transform: transform)
+            blobCursor += storedWeightSize
             let sSlice = PerExpertTensorSlice(
                 role: role, component: "scales", dtype: GTurboFormatV1.DType.bf16.rawValue,
                 logicalShape: scalesLogical,
@@ -1240,24 +1279,60 @@ enum RepackPlanner {
                              subTensors: subs)
     }
 
-    private static func validateRoutedBitWidths(_ layers: [LayerFilePlan]) throws {
-        var observed: [(layer: Int, role: String, bits: Int)] = []
-        for lp in layers {
-            for sub in lp.subTensors {
-                if let bits = sub.bitsForWeights {
-                    observed.append((lp.layerIndex, sub.role, bits))
-                }
+    // MARK: - Stored widths
+
+    /// The kernels read a few code widths only. A weight stored at any other
+    /// width is written at the next one up that they do read, which changes
+    /// no value: the codes, scales and biases stay the same numbers.
+    ///
+    /// Routers and the shared-expert gate are read at 8 bits and every other
+    /// resident weight at 4. An 8-bit source weight is left as it is, and the
+    /// manifest check decides whether that kind of weight may be 8-bit.
+    private static func residentStoredBits(name: String, spec: QuantSpec,
+                                           family: RepackModelFamily) throws -> Int {
+        guard widthRuleFamilies.contains(family) else { return spec.bits }
+        let router = name.hasSuffix(".router.proj.weight")
+            || name.hasSuffix(".mlp.gate.weight")
+            || name.hasSuffix(".mlp.shared_expert_gate.weight")
+        if router {
+            if spec.bits < 8, spec.groupSize != 64 {
+                throw RepackError.configurationInvalid(detail:
+                    "\(name) is stored at \(spec.bits) bits in groups of \(spec.groupSize). TUFF reads routers in groups of 64.")
             }
+            return 8
         }
-        guard let first = observed.first else { return }
-        let expected = first.bits
-        guard let mismatch = observed.first(where: { $0.bits != expected }) else { return }
-        throw RepackError.configurationInvalid(
-            detail: "routed expert weight bits differ across layers: "
-                + "layer \(first.layer) \(first.role)=\(first.bits) bits, "
-                + "layer \(mismatch.layer) \(mismatch.role)=\(mismatch.bits) bits; "
-                + "the manifest records one bit width for all routed experts")
+        if spec.bits <= 4 { return 4 }
+        // Embeddings and attention have 4-bit kernels only, and nothing reads
+        // 5 to 7 bits. Saying so here refuses the model before anything is
+        // downloaded.
+        let fourBitOnly = name == "language_model.model.embed_tokens.weight"
+            || name.hasSuffix(".self_attn.q_proj.weight")
+            || name.hasSuffix(".linear_attn.in_proj_qkv.weight")
+        if fourBitOnly || spec.bits != 8 {
+            throw RepackError.configurationInvalid(detail:
+                "\(name) is stored at \(spec.bits) bits. Outside the routed experts, TUFF reads weights at 4 bits or fewer.")
+        }
+        return 8
     }
+
+    /// The manifest records one width for all routed experts, so they are all
+    /// stored at the widest one the checkpoint uses.
+    private static func routedStoredBits(names: [String],
+                                         meta: IndexLoader.SourceMetadata,
+                                         family: RepackModelFamily) throws -> Int {
+        let widths = names.map { IndexLoader.quantSpec(forTensor: $0, meta: meta).bits }
+        guard let widest = widths.max() else { return 4 }
+        guard widthRuleFamilies.contains(family) else { return widest }
+        guard (2...6).contains(widest), widths.allSatisfy({ $0 >= 2 }) else {
+            throw RepackError.configurationInvalid(detail:
+                "routed experts are stored at \(Set(widths).sorted()) bits. TUFF reads them at 2 to 6 bits.")
+        }
+        return widest
+    }
+
+    /// The families whose kernels the width rules above describe. The others
+    /// have their own formats and planners.
+    private static let widthRuleFamilies: Set<RepackModelFamily> = [.gemma4, .qwen36, .qwen4Exp]
 
     // MARK: - Helpers
 

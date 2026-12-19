@@ -41,8 +41,10 @@ import Testing
         }
     }
 
-    @Test(arguments: [4, 8])
-    func fourAndEightBitKeepLegacyLayout(bits: Int) throws {
+    // 8-bit routed experts used to plan here too. Nothing but Flint reads
+    // them, so they are refused now (BitWidthWideningTests).
+    @Test(arguments: [4])
+    func fourBitKeepsLegacyLayout(bits: Int) throws {
         let root = temporaryRoot("legacy-\(bits)")
         defer { try? FileManager.default.removeItem(atPath: root) }
         let plan = try makePlan(at: root, gate: bits, up: bits, down: bits)
@@ -116,23 +118,20 @@ import Testing
         }
     }
 
-    @Test func mixedExpertBitWidthsAreRejectedAtPlanning() throws {
+    @Test func mixedExpertBitWidthsAreStoredAtTheWidest() throws {
         let root = temporaryRoot("mixed")
         defer { try? FileManager.default.removeItem(atPath: root) }
-        var caught: RepackError?
-        do {
-            _ = try makePlan(at: root, gate: 3, up: 4, down: 3)
-        } catch let error as RepackError {
-            caught = error
+        let plan = try makePlan(at: root, gate: 3, up: 4, down: 3)
+        for lp in plan.layers {
+            for slice in lp.subTensors where slice.component == "weights" {
+                #expect(slice.bitsForWeights == 4)
+                #expect(slice.transform
+                        == (slice.role == "up" ? .identity : .widenCodes(from: 3, to: 4)))
+                // 8,192 codes a projection: 4,096 bytes at 4 bits, 3,072 at 3.
+                #expect(slice.sizeInExpertBlob == 4_096)
+                #expect(slice.sourceSizePerExpert == (slice.role == "up" ? 4_096 : 3_072))
+            }
         }
-        let error = try #require(caught)
-        guard case .configurationInvalid(let detail) = error else {
-            Issue.record("expected configurationInvalid, got \(error)")
-            return
-        }
-        #expect(detail.contains("layer 0 gate=3 bits"))
-        #expect(detail.contains("layer 0 up=4 bits"))
-        #expect(!detail.contains("layer 0 down=3 bits"))
     }
 
     private func makePlan(at dir: String, gate: Int, up: Int, down: Int,

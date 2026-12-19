@@ -121,6 +121,17 @@ enum Qwen4MLXSourceAdapter {
         return Adapted(registry: registry, treatments: treatments)
     }
 
+    /// The modules a source module's tensors belong to after `adapt`, which is
+    /// what a per-module bit width has to be looked up by. A mix down is also
+    /// the block inject split from it.
+    static func adaptedModules(_ module: String) -> [String] {
+        guard let canonical = try? canonicalName(module + ".weight") else { return [module] }
+        let name = String(ngramShardName(canonical).dropLast(".weight".count))
+        let mixDown = "_hyper_connection.input_mix_weight_down"
+        guard name.contains(".layers."), name.hasSuffix(mixDown) else { return [name] }
+        return [name, String(name.dropLast("input_mix_weight_down".count)) + "block_inject_weight"]
+    }
+
     private static func canonicalName(_ name: String) throws -> String {
         if name.hasPrefix("model.vision_tower.") {
             return String(name.dropFirst("model.".count))

@@ -182,7 +182,8 @@ enum ResidentWriter {
             while remaining > 0 {
                 try Task.checkCancellation()
                 let alignment = Int(transform.sourceAlignment)
-                let count = min(Int(remaining), scratch.count) / alignment * alignment
+                let count = min(Int(remaining), transform.maximumSourceBytes(fitting: scratch.count))
+                    / alignment * alignment
                 guard count > 0 else { throw RepackError.configurationInvalid(detail: "unaligned source conversion") }
                 memcpy(scratch.baseAddress!, shard.base.advanced(by: Int(source)), count)
                 let written = try WriterCore.convertInPlace(scratch.baseAddress!, byteCount: count, transform: transform)
