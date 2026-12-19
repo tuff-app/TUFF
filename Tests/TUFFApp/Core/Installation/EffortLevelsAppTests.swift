@@ -40,6 +40,30 @@ import TUFFRuntimeDescriptions
         #expect(!custom(.gemma4_E4B).hasEffortLevels)
     }
 
+    /// A fine tune has its own manifest id. Its chat template decides, as it
+    /// does in the engine.
+    @Test func customManifestIDTakesLevelsFromItsChatTemplate() throws {
+        let bonsai25 = try #require(AppModelInstallDescriptor.catalog
+            .first { $0.catalogID == .bonsai25_27B })
+        let directory = try makeCompleteModelInstall("effort-custom-id", stampedAs: bonsai25)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manifestURL = directory.appendingPathComponent("manifest.json")
+        var manifest = try #require(try JSONSerialization.jsonObject(
+            with: Data(contentsOf: manifestURL)) as? [String: Any])
+        manifest["modelID"] = "someone/my-bonsai-fine-tune"
+        try JSONSerialization.data(withJSONObject: manifest).write(to: manifestURL)
+        let tokenizer = directory.appendingPathComponent("tokenizer")
+        try FileManager.default.createDirectory(at: tokenizer, withIntermediateDirectories: true)
+        let template = tokenizer.appendingPathComponent("chat_template.jinja")
+        let request = AppGenerationRequest(
+            modelDirectory: directory, prompt: "hello", reasoning: .on, reasoningEffort: .low)
+
+        try Data("{{ \(EffortLevelSupport.xhighEffortMarker) }}".utf8).write(to: template)
+        try request.validate()
+        try Data("{{ messages }}".utf8).write(to: template)
+        #expect(throws: AppInferenceError.self) { try request.validate() }
+    }
+
     @Test func validationAcceptsLevelsOnlyForSupportingTemplates() throws {
         try AppGenerationRequest.validateReasoning(
             family: .qwen4Exp, reasoning: .on, reasoningEffort: .low)

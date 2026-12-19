@@ -118,7 +118,8 @@ public struct AppGenerationRequest: Equatable, Sendable {
             family: family,
             reasoning: reasoning,
             reasoningEffort: reasoningEffort,
-            manifestModelID: Self.manifestModelID(directory: modelDirectory))
+            manifestModelID: Self.manifestModelID(directory: modelDirectory),
+            chatTemplate: Self.chatTemplate(directory: modelDirectory))
         try Self.validateImageCapacity(
             imageCount: imageAttachments.count,
             maxContextTokens: maxContextTokens,
@@ -198,11 +199,20 @@ public struct AppGenerationRequest: Equatable, Sendable {
         return root["modelID"] as? String
     }
 
+    private static func chatTemplate(directory: URL) -> String? {
+        try? String(contentsOf: directory.appendingPathComponent("tokenizer/chat_template.jinja"),
+                    encoding: .utf8)
+    }
+
+    /// A custom checkpoint has its own manifest id, so a Qwen 3.6 family one is
+    /// also accepted by its chat template, which is what the engine goes by.
+    /// The template is only read when the id didn't settle it.
     static func validateReasoning(
         family: ModelFamily,
         reasoning: ChatReasoning,
         reasoningEffort: ModelReasoningEffort?,
-        manifestModelID: String? = nil
+        manifestModelID: String? = nil,
+        chatTemplate: @autoclosure () -> String? = nil
     ) throws {
         if family == .gptOss {
             guard reasoning == .off else {
@@ -210,7 +220,8 @@ public struct AppGenerationRequest: Equatable, Sendable {
                     "GPT-OSS uses graded reasoning effort, not an on/off switch.")
             }
         } else if reasoningEffort != nil,
-                  !supportsEffortLevels(family: family, manifestModelID: manifestModelID) {
+                  !supportsEffortLevels(family: family, manifestModelID: manifestModelID),
+                  !(family == .qwen36 && EffortLevelSupport.supportsTemplate(chatTemplate())) {
             throw AppInferenceError.invalidRequest(
                 "Graded reasoning effort is supported by GPT-OSS, Inkling 2, Qwen 4 and Bonsai 2.5.")
         }
