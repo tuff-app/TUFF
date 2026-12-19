@@ -82,6 +82,7 @@ public struct AppAnswerRunner: Sendable {
                     readableURLs: Set<String> = [],
                     takeUserQueryCandidate: (@Sendable (String) -> Bool)? = nil,
                     cancellation: AppAnswerCancellation,
+                    onGeneration: (@Sendable (AppDiagnostics) -> Void)? = nil,
                     sink: @escaping @Sendable (AppAnswerEvent) async -> Void) async {
         let session = AppToolAnswerSession(capabilities: capabilities, limits: limits,
                                            toolbox: toolbox, firstSourceID: firstSourceID,
@@ -145,6 +146,9 @@ public struct AppAnswerRunner: Sendable {
 
             switch terminal {
             case .finished(let diagnostics)? where !calls.isEmpty:
+                // A generation before a tool round does not reach the sink,
+                // but a caller timing the work still needs its diagnostics.
+                onGeneration?(diagnostics)
                 guard !cancellation.isCancelled else {
                     await sink(.cancelled(finalize(diagnostics)))
                     return
@@ -179,6 +183,7 @@ public struct AppAnswerRunner: Sendable {
                 }
                 current.currentRounds = session.rounds
             case .finished(let diagnostics)?:
+                onGeneration?(diagnostics)
                 await sink(.finished(finalize(diagnostics) ?? diagnostics))
                 return
             case .failed(.malformedToolCall(let detail), let partial)?

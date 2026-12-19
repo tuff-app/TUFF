@@ -53,7 +53,8 @@ public struct AppToolActivity: Equatable, Sendable, Identifiable {
     public var resultText: String = ""
 
     public static func title(for name: String) -> String {
-        switch AppToolName(rawValue: name) {
+        if name == AppToolCatalog.delegateTaskName { return "Running a sub-agent" }
+        return switch AppToolName(rawValue: name) {
         case .webSearch?: "Searching the web"
         case .readWebpage?: "Reading a web page"
         case .searchFiles?: "Searching your files"
@@ -132,19 +133,21 @@ public final class AppToolAnswerSession: @unchecked Sendable {
             || elapsedSeconds >= limits.maximumToolSeconds
     }
 
+    private func seconds(_ duration: Duration) -> Double {
+        Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+    }
+
     public var elapsedSeconds: Double {
-        var elapsed = completedToolSeconds
-        if let activeToolStart {
-            let active = clock.now - activeToolStart
-            elapsed += Double(active.components.seconds)
-                + Double(active.components.attoseconds) / 1e18
-        }
-        if let activeSubagentStart {
-            let active = clock.now - activeSubagentStart
-            elapsed -= Double(active.components.seconds)
-                + Double(active.components.attoseconds) / 1e18
-        }
-        return max(0, elapsed - subagentWallSeconds + subagentToolSeconds)
+        // Raw tool wall includes the time a sub-agent held the call, so the
+        // completed and still-active parts are summed the same way and the
+        // sub-agent's wall is taken out once, with its own tool time added
+        // back in. Subtracting it from the completed total too made the time
+        // vanish after the call finished.
+        var raw = completedToolSeconds
+        if let activeToolStart { raw += seconds(clock.now - activeToolStart) }
+        var subagentWall = subagentWallSeconds
+        if let activeSubagentStart { subagentWall += seconds(clock.now - activeSubagentStart) }
+        return max(0, raw - subagentWall + subagentToolSeconds)
     }
 
     /// Runs one round's calls in order. Calls beyond the per-round limit, or
@@ -155,7 +158,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                         onActivity: @escaping @Sendable (AppToolActivity) async -> Void) async -> AppToolRound {
         activeToolStart = clock.now
         defer {
-            completedToolSeconds = elapsedSeconds
+            if let start = activeToolStart { completedToolSeconds += seconds(clock.now - start) }
             activeToolStart = nil
         }
         var round = AppToolRound(thinking: thinking?.isEmpty == false ? thinking : nil,

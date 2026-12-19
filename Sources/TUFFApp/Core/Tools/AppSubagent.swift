@@ -39,6 +39,27 @@ public enum AppSubagent {
         func finish(_ event: AppAnswerEvent) -> Int {
             lock.withLock { terminal = event; return round }
         }
+
+        private var childToolSeconds = 0.0
+        /// A generation's `toolSeconds` is cumulative for the child session,
+        /// so only the growth since the last one is new tool time.
+        func newToolSeconds(_ total: Double) -> Double {
+            lock.withLock {
+                let delta = max(0, total - childToolSeconds)
+                childToolSeconds = max(childToolSeconds, total)
+                return delta
+            }
+        }
+
+        /// One child generation: the seconds it spent generating and any new
+        /// tool time since the previous generation.
+        func addGeneration(_ diagnostics: AppDiagnostics) -> (generation: Double, tool: Double) {
+            let generation = (diagnostics.prefillSeconds ?? 0)
+                + (diagnostics.timeToFirstTokenSeconds ?? 0)
+                + diagnostics.decodeSeconds
+            let tool = newToolSeconds(diagnostics.toolSeconds ?? 0)
+            return (generation, tool)
+        }
     }
 
     static func run(_ task: String, runner: AppAnswerRunner, parent: AppGenerationRequest,
@@ -78,7 +99,14 @@ public enum AppSubagent {
                              localTexts: context.localTexts,
                              readableURLs: context.readableURLs,
                              takeUserQueryCandidate: context.takeUserQueryCandidate,
-                             cancellation: cancellation) { event in
+                             cancellation: cancellation,
+                             onGeneration: { diagnostics in
+                                 let added = collector.addGeneration(diagnostics)
+                                 if added.tool > 0 { context.recordToolSeconds(added.tool) }
+                                 if added.generation > 0 {
+                                     context.recordGenerationSeconds(added.generation)
+                                 }
+                             }) { event in
                 switch event {
                 case .generationStarted(let round):
                     let current = collector.beginRound(round)
@@ -93,12 +121,7 @@ public enum AppSubagent {
                     collector.addSources(sources)
                 case .inference(.token(let token)):
                     collector.lock.withLock { collector.text += token.textDelta }
-                case .finished(let diagnostics):
-                    context.recordToolSeconds(diagnostics.toolSeconds ?? 0)
-                    context.recordGenerationSeconds(
-                        (diagnostics.prefillSeconds ?? 0)
-                            + (diagnostics.timeToFirstTokenSeconds ?? 0)
-                            + diagnostics.decodeSeconds)
+                case .finished:
                     let current = collector.finish(event)
                     await context.onActivity(thinkingActivity(current, .succeeded, "Finished"))
                 case .failed:

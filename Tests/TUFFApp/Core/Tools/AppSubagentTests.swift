@@ -427,6 +427,24 @@ import Synchronization
         #expect(searches.queries == ["What are Swift actors?"])
     }
 
+    @Test func subagentToolTimeIsKeptAfterTheCallCompletes() async throws {
+        let capabilities = AppChatCapabilities(web: true, subagent: true)
+        var toolbox = ToolLoopFixtures.toolbox()
+        toolbox.subagent = { _, context in
+            try await Task.sleep(for: .milliseconds(80))
+            context.recordToolSeconds(0.03)
+            return "Report"
+        }
+        let session = AppToolAnswerSession(capabilities: capabilities, toolbox: toolbox,
+                                           userText: "hi")
+        _ = await session.execute(calls: [delegateCall], thinking: nil, content: "",
+                                  characterBudget: 4_000) { _ in }
+        // The sub-agent's own tool time is the answer's tool time; its
+        // generation wait is not. The elapsed value stayed 0 before.
+        #expect(session.elapsedSeconds >= 0.02)
+        #expect(session.elapsedSeconds < 0.07)
+    }
+
     @MainActor
     @Test func childSystemPromptIsBuiltFromItsOwnCapabilities() async throws {
         let capabilities = AppChatCapabilities(web: true, subagent: true)
