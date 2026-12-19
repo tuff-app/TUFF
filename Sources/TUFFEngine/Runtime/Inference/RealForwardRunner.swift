@@ -41,10 +41,6 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         return value != "off" && value != "0" && value != "false"
     }()
     var earlyExpertPrefetch = RealForwardRunner.earlyExpertPrefetchEnabled
-    /// The lookahead plan is made after the next layer's command buffer is
-    /// committed, not right after this layer's fetch. Part of the on path;
-    /// a test can turn it off to compare the two timings.
-    var plansAfterNextCommit = true
     /// Test-only: force the next-layer prediction so a wrong guess can be
     /// checked against the ordinary path.
     var debugPredictedExpertsOverride: [Int]?
@@ -5935,11 +5931,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     try checkCommandBufferError(earlySharedCB)
                     try planLookahead()
                 }
-                if plansAfterNextCommit {
-                    deferredLookahead = finishLookahead
-                } else {
-                    try finishLookahead()
-                }
+                // Planned after the next layer's command buffer is committed.
+                deferredLookahead = finishLookahead
             }
             precondition(pendingRoutedCommand == nil,
                          "routed command-buffer pipeline drained before queuing the next layer")
