@@ -31,11 +31,24 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     /// This runner's copy of the switch above, so a test can compare both
     /// settings in one process.
     var decodeSharedEncoderEnabled = RealForwardRunner.decodeSharedEncoder
-    static let hizErken = ProcessInfo.processInfo.environment["TUFF_HIZ_ERKEN"] ?? "4"
-    var commitsSharedEarly = ["1", "2", "3", "4"].contains(RealForwardRunner.hizErken)
-    var defersLookaheadRouter = ["2", "3", "4"].contains(RealForwardRunner.hizErken)
-    let speculatesRouted = ["3", "4"].contains(RealForwardRunner.hizErken)
-    let plansAfterNextCommit = RealForwardRunner.hizErken == "4"
+
+    /// Submit the shared branch and the lookahead router before waiting on the
+    /// real router, and speculatively run cached predicted experts. On by
+    /// default; `TUFF_EARLY_EXPERT_PREFETCH=off` restores the old path. The
+    /// instance copy lets a test compare both paths in one process.
+    static let earlyExpertPrefetchEnabled: Bool = {
+        let value = ProcessInfo.processInfo.environment["TUFF_EARLY_EXPERT_PREFETCH"]?.lowercased()
+        return value != "off" && value != "0" && value != "false"
+    }()
+    var earlyExpertPrefetch = RealForwardRunner.earlyExpertPrefetchEnabled
+    /// The lookahead plan is made after the next layer's command buffer is
+    /// committed, not right after this layer's fetch. Part of the on path;
+    /// a test can turn it off to compare the two timings.
+    var plansAfterNextCommit = true
+    /// Test-only: force the next-layer prediction so a wrong guess can be
+    /// checked against the ordinary path.
+    var debugPredictedExpertsOverride: [Int]?
+    private(set) var debugEarlyGuessUses = 0
     struct RoutedGuess {
         let layer: Int
         let experts: [Int]
@@ -5448,7 +5461,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 }
                 return true
             }
-            let defersLookahead = defersLookaheadRouter && commitsSharedEarly && usesHyperConnections
+            let defersLookahead = earlyExpertPrefetch && usesHyperConnections
                 && sharedProj != nil && lookahead.enabled && !lookahead.staged && !model.stagesDenseLayers
             if lookahead.enabled, !model.stagesDenseLayers, !defersLookahead {
                 lookaheadEncoded = try encodeLookaheadRouter(
@@ -5461,7 +5474,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             deferredLookahead = nil
             var earlySharedCB: MTLCommandBuffer?
             var usedGuess: RoutedGuess?
-            if commitsSharedEarly, usesHyperConnections, let sharedProj {
+            if earlyExpertPrefetch, usesHyperConnections, let sharedProj {
                 let early = ctx.queue.makeCommandBuffer()!
                 encodeSharedBranch(into: early, projections: sharedProj)
                 if defersLookahead {
@@ -5483,6 +5496,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         d: D, f: FmoE, topK: UInt32(cfg.topKExperts),
                         bitWidths: model.routedExpertBitWidths(layer: L))
                     usedGuess = guess
+                    debugEarlyGuessUses += 1
                 }
                 routedGuess = nil
                 early.commit()
@@ -5544,13 +5558,14 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             }
             func planLookahead() throws {
                 func readPredicted(_ buf: MTLBuffer) -> [Int] {
+                    if let override = debugPredictedExpertsOverride { return override }
                     let ptr = buf.contents().bindMemory(to: UInt32.self, capacity: cfg.topKExperts)
                     return (0..<cfg.topKExperts).map { min(Int(ptr[$0]), cfg.numExperts - 1) }
                 }
                 var reads: [(operation: @Sendable () throws -> Void, group: DispatchGroup)] = []
                 func planPrefetch(layer target: Int, experts predicted: [Int]) throws -> DispatchGroup? {
                     guard let plan = try model.planRoutedExperts(layer: target, experts: predicted, purpose: .prefetch) else { return nil }
-                    if speculatesRouted, defersLookahead, predicted.count == cfg.topKExperts,
+                    if earlyExpertPrefetch, defersLookahead, predicted.count == cfg.topKExperts,
                        try model.routedExpertStreamer(layer: target).mapsExperts {
                         let missing = Set(plan.misses)
                         routedGuess = RoutedGuess(
