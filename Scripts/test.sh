@@ -85,7 +85,7 @@ fi
 # The engine test target holds every test that touches Metal.
 gpu_target='^TUFFTestsCore\.'
 # Suites that run an installed model.
-model_suites='(InklingReference|PrismReference|VerifyExactness|FlintReference|NewModelToolSmoke|BonsaiTemplate|InklingPrompt|DecodeServiceConcurrent)Tests'
+model_suites='(InklingReference|PrismReference|VerifyExactness|FlintReference|NewModelToolSmoke|BonsaiTemplate|ChatMLEffort|InklingPrompt|DecodeServiceConcurrent)Tests'
 # Suites that need a real sandbox, container or network.
 security_suites='(AppWorkspace|SandboxLive|SandboxFilesLive|SandboxWebLive|PinnedHTTPTransport)Tests'
 

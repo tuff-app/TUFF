@@ -50,9 +50,16 @@ struct ChatMLEffortTests {
             == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
     }
 
-    @Test(.enabled(if: laneProvides("TUFF_BONSAI_27B_PACK")))
-    func installedPack() async throws {
-        let pack = try #require(ProcessInfo.processInfo.environment["TUFF_BONSAI_27B_PACK"])
+    /// Bonsai 2.5 27B and Qwen 3.8 27B ship the same template, so both are
+    /// checked against it when the models lane provides them.
+    @Test(.enabled(if: laneProvides("TUFF_PRISM_27B_OUTPUT")))
+    func installedBonsaiPack() async throws { try await installedPack("TUFF_PRISM_27B_OUTPUT") }
+
+    @Test(.enabled(if: laneProvides("TUFF_QWEN_DENSE_OUTPUT")))
+    func installedQwen38Pack() async throws { try await installedPack("TUFF_QWEN_DENSE_OUTPUT") }
+
+    private func installedPack(_ variable: String) async throws {
+        let pack = try #require(ProcessInfo.processInfo.environment[variable])
         let tok = try await GFTokenizer.load(forModelDirectory: URL(fileURLWithPath: pack))
         #expect(!tok.rendersQwen4Prompt)
         let user = Message(role: .user, content: "Hi")
