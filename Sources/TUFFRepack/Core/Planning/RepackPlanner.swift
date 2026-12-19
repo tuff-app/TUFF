@@ -722,7 +722,7 @@ enum RepackPlanner {
                 fileCursor = bOff + cSize
                 entries.append(ResidentEntry(
                     name: name, dtype: GTurboFormatV1.DType.u32.rawValue,
-                    logicalShape4: padTo4(weight.shape),
+                    logicalShape4: try padTo4(weight.shape, name: name),
                     fileOffset: wOff, sizeBytes: wSize,
                     scaleOffset: sOff, scaleSize: cSize,
                     biasOffset: bOff, biasSize: cSize,
@@ -753,7 +753,7 @@ enum RepackPlanner {
                 fileCursor = bOff + biases.sizeBytes
                 entries.append(ResidentEntry(
                     name: name, dtype: GTurboFormatV1.DType.u32.rawValue,
-                    logicalShape4: padTo4(logical),
+                    logicalShape4: try padTo4(logical, name: name),
                     fileOffset: wOff, sizeBytes: wSize,
                     scaleOffset: sOff, scaleSize: scales.sizeBytes,
                     biasOffset: bOff, biasSize: biases.sizeBytes,
@@ -797,7 +797,7 @@ enum RepackPlanner {
 
                 entries.append(ResidentEntry(
                     name: name, dtype: GTurboFormatV1.DType.u32.rawValue,
-                    logicalShape4: padTo4(logical),
+                    logicalShape4: try padTo4(logical, name: name),
                     fileOffset: wOff, sizeBytes: wSize,
                     scaleOffset: sOff, scaleSize: sSize,
                     biasOffset: bOff, biasSize: bSize,
@@ -812,7 +812,7 @@ enum RepackPlanner {
 
                 entries.append(ResidentEntry(
                     name: name, dtype: dtype,
-                    logicalShape4: padTo4(weight.shape),
+                    logicalShape4: try padTo4(weight.shape, name: name),
                     fileOffset: off, sizeBytes: size,
                     scaleOffset: 0, scaleSize: 0,
                     biasOffset: 0, biasSize: 0,
@@ -1179,7 +1179,7 @@ enum RepackPlanner {
 
         for (role, name) in roles {
             guard let w = registry[name] else { throw RepackError.missingTensor(name: name) }
-            if w.dtype != .u32 || w.shape.count != 3 || Int(w.shape[0]) != expertCount {
+            if w.dtype != .u32 || w.shape.count != 3 || Int(exactly: w.shape[0]) != expertCount {
                 throw RepackError.shapeMismatch(name: name,
                     detail: "expected U32 rank-3 with leading \(expertCount), got \(w.dtype) \(w.shape)")
             }
@@ -1278,10 +1278,19 @@ enum RepackPlanner {
         return ((v + p - 1) / p) * p
     }
 
-    private static func padTo4(_ s: [UInt64]) -> [UInt32] {
+    /// The manifest stores four 32-bit dimensions. A source header can name a
+    /// larger one without any payload behind it, so this refuses it instead of
+    /// trapping on the conversion.
+    static func padTo4(_ s: [UInt64], name: String) throws -> [UInt32] {
         var out: [UInt32] = []
         out.reserveCapacity(4)
-        for v in s.prefix(4) { out.append(UInt32(v)) }
+        for v in s.prefix(4) {
+            guard let dimension = UInt32(exactly: v) else {
+                throw RepackError.shapeMismatch(name: name,
+                    detail: "dimension \(v) is too large for the manifest")
+            }
+            out.append(dimension)
+        }
         while out.count < 4 { out.append(0) }
         return out
     }

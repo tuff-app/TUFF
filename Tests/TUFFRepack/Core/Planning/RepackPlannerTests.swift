@@ -83,6 +83,39 @@ import Testing
         #expect(detail.contains("193"))
     }
 
+    /// A header can name a width whose logical size no longer fits the
+    /// manifest's 32-bit dimensions, with no payload behind it.
+    @Test func aDimensionTooLargeForTheManifestIsRejected() throws {
+        #expect(try RepackPlanner.padTo4([8, 16], name: "w") == [8, 16, 0, 0])
+        #expect(try RepackPlanner.padTo4([0, UInt64(UInt32.max)], name: "w") == [0, UInt32.max, 0, 0])
+        #expect(throws: RepackError.self) {
+            _ = try RepackPlanner.padTo4([0, UInt64(UInt32.max) + 1], name: "w")
+        }
+    }
+
+    /// A leading dimension past Int.max, with an empty dimension beside it so
+    /// the header's size check has nothing to object to.
+    @Test func anExpertCountTooLargeToCountIsRejected() throws {
+        let root = temporaryRoot("huge-experts")
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try buildSnapshot(at: root, gate: 4, up: 4, down: 4, downPackedOverride: nil)
+        let shardPath = (root as NSString).appendingPathComponent(shardName)
+        try rewriteHeader(path: shardPath) { header in
+            let name = "language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight"
+            header[name] = ["dtype": "U32",
+                            "shape": [NSNumber(value: UInt64(1) << 63), 0, 1],
+                            "data_offsets": [0, 0]]
+        }
+        let meta = try IndexLoader.load(snapshotDir: root)
+        let arch = try ArchInfo.load(
+            configPath: (root as NSString).appendingPathComponent("config.json"))
+        #expect(throws: RepackError.self) {
+            _ = try RepackPlanner.plan(
+                meta: meta, arch: arch, shardHeaders: [try parseHeader(path: shardPath)],
+                outputDir: (root as NSString).appendingPathComponent("out"))
+        }
+    }
+
     @Test func mixedExpertBitWidthsAreRejectedAtPlanning() throws {
         let root = temporaryRoot("mixed")
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -247,6 +280,29 @@ import Testing
                                                     options: [.sortedKeys])
         while headerData.count % 8 != 0 { headerData.append(0x20) }
 
+        var shard = Data()
+        var length = UInt64(headerData.count).littleEndian
+        withUnsafeBytes(of: &length) { shard.append(contentsOf: $0) }
+        shard.append(headerData)
+        shard.append(payload)
+        try shard.write(to: URL(fileURLWithPath: path))
+    }
+
+    private func rewriteHeader(path: String,
+                               _ change: (inout [String: Any]) -> Void) throws {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        var headerSize: UInt64 = 0
+        withUnsafeMutableBytes(of: &headerSize) { raw in
+            for i in 0..<8 { raw[i] = data[data.startIndex + i] }
+        }
+        headerSize = UInt64(littleEndian: headerSize)
+        let payload = data.subdata(in: (8 + Int(headerSize))..<data.count)
+        var header = try #require(try JSONSerialization.jsonObject(
+            with: data.subdata(in: 8..<(8 + Int(headerSize)))) as? [String: Any])
+        change(&header)
+        var headerData = try JSONSerialization.data(withJSONObject: header,
+                                                    options: [.sortedKeys])
+        while headerData.count % 8 != 0 { headerData.append(0x20) }
         var shard = Data()
         var length = UInt64(headerData.count).littleEndian
         withUnsafeBytes(of: &length) { shard.append(contentsOf: $0) }
