@@ -133,7 +133,7 @@ extension GenerationConfig {
     /// (`RealForwardRunner.lastGreedyToken`) instead of sampling from the
     /// logits buffer. Anything else needs real logits.
     public var isPureGreedy: Bool {
-        temperature == 0 && repetitionPenalty == 1
+        temperature == 0 && repetitionPenalty == 1 && (presencePenalty ?? 0) == 0
     }
 
     /// The app and server turn on Auto speculation for every request. It
@@ -422,7 +422,7 @@ public func runRawCompletion(producer: any LogitProducer,
     // producer that can carry it there saves one submit-and-wait per token.
     // The repetition penalty rewrites the logits on the CPU between the head
     // and the sampler, so that configuration keeps its own command buffer.
-    let epilogueProducer = config.repetitionPenalty == 1.0
+    let epilogueProducer = config.repetitionPenalty == 1.0 && (config.presencePenalty ?? 0) == 0
         ? producer as? any EpilogueFusingLogitProducer
         : nil
     let targetCostReporter = producer as? any SpeculativeTargetCostReporting

@@ -26,6 +26,7 @@ public struct AppGenerationRequest: Equatable, Sendable {
     public var topK: Int?
     public var topP: Float?
     public var repetitionPenalty: Float
+    public var presencePenalty: Float = 0
     public var seed: UInt64?
     public var runtimeOptions: AppRuntimeOptions
     /// Tools declared to the model, in the model's native tool format.
@@ -97,7 +98,7 @@ public struct AppGenerationRequest: Equatable, Sendable {
     }
 
     public var isPureGreedy: Bool {
-        temperature == 0 && repetitionPenalty == 1
+        temperature == 0 && repetitionPenalty == 1 && presencePenalty == 0
     }
 
     public func validate(fileManager: FileManager = .default,
@@ -170,6 +171,9 @@ public struct AppGenerationRequest: Equatable, Sendable {
         guard repetitionPenalty >= 1 else {
             throw AppInferenceError.invalidRequest(
                 "Repetition penalty must be at least 1.")
+        }
+        guard presencePenalty.isFinite, (-2...2).contains(presencePenalty) else {
+            throw AppInferenceError.invalidRequest("Presence penalty must be between -2 and 2.")
         }
         try runtimeOptions.validate()
 

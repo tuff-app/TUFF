@@ -149,6 +149,52 @@ import TUFFValidationSupport
         #expect(count5 < trials / 8, "saturated id 5 drawn \(count5)/\(trials) despite penalty")
     }
 
+
+    @Test func presencePenalty_matchesHandCalculatedCPUReference() throws {
+        let vocab = 8
+        func apply(_ logits: [Float16], generated: [Int32],
+                   penalty: Float, cap: Float) -> [Float16] {
+            var out = logits
+            var seen = [UInt64](repeating: 0, count: (vocab + 63) / 64)
+            out.withUnsafeMutableBufferPointer { buffer in
+                Sampler.applyPresencePenaltyInPlace(
+                    logits: buffer.baseAddress!, vocab: vocab,
+                    generated: generated[...], penalty: penalty,
+                    logitSoftcap: cap, seen: &seen)
+            }
+            return out
+        }
+        let base: [Float16] = [4.0, 1.5, 2.0, -1.0, 0, 0, 0, 0]
+        let expected: [Float16] = [3.0, 0.5, 2.0, -2.0, 0, 0, 0, 0]
+        #expect(apply(base, generated: [0, 1, 1, 3], penalty: 1.0, cap: 0) == expected)
+        #expect(apply(base, generated: [99, -1, 0], penalty: 0.5, cap: 0)
+            == [3.5, 1.5, 2.0, -1.0, 0, 0, 0, 0])
+        #expect(apply(base, generated: [], penalty: 2.0, cap: 0) == base)
+
+        let cappedBase: [Float16] = [60.0, 10.0, 0, 0, 0, 0, 0, 0]
+        let penalized = apply(cappedBase, generated: [0, 1], penalty: 2.0, cap: 30)
+        let cap: Float = 30, limit: Float = cap * 0.9999
+        func expectedLogit(_ z: Float, _ p: Float) -> Float16 {
+            let capped = cap * tanhf(z / cap) - p
+            return Float16(cap * atanhf(max(min(capped, limit), -limit) / cap))
+        }
+        #expect(penalized[0] == expectedLogit(60.0, 2.0))
+        #expect(penalized[1] == expectedLogit(10.0, 2.0))
+        #expect(penalized[2] == 0)
+    }
+
+    @Test func presencePenalty_skipsPromptAndHitsGenerated() throws {
+        let rig = try Rig(vocab: 64)
+        var logits = [Float](repeating: 1.0, count: 64)
+        logits[5] = 2.0
+        var cfg = GenerationConfig(temperature: 0)
+        cfg.presencePenalty = 1.5
+        #expect(rig.draw(logits, config: cfg, position: 1, history: [5, 9]).id == 5)
+        let hit = rig.draw(logits, config: cfg, position: 1, history: [9, 5])
+        #expect(hit.id != 5)
+        #expect(hit.path == .hostPenalty)
+    }
+
     @Test func repetitionPenalty_matchesReferenceAcrossChangingHistories() throws {
         // Cross bitmap-word boundaries and reuse the sampler with unrelated,
         // empty, and shorter histories, as when a chat resets or continues.
