@@ -21,6 +21,25 @@ import TUFFRuntimeDescriptions
         #expect(descriptor(.gemma4_E4B)?.hasEffortLevels == false)
     }
 
+    /// A custom checkpoint isn't in the catalog, so its levels come from the
+    /// template it was imported with.
+    @Test func customCheckpointsTakeLevelsFromTheirTemplate() {
+        func custom(_ template: TUFFModelID) -> AppModelInstallDescriptor {
+            AppCustomCheckpoint(
+                id: "custom-00000000-0000-0000-0000-000000000001", name: "My fine tune",
+                sourcePath: "/tmp/custom.gturbo", templateID: template,
+                sourceIndexSHA256: String(repeating: "a", count: 64),
+                manifestSHA256: String(repeating: "b", count: 64),
+                installedBytes: 123).descriptor
+        }
+        for template in [TUFFModelID.qwen4_35B_A3B, .inkling2Mini, .bonsai25_27B] {
+            #expect(custom(template).catalogID == nil)
+            #expect(custom(template).hasEffortLevels)
+        }
+        #expect(!custom(.bonsai2_27B).hasEffortLevels)
+        #expect(!custom(.gemma4_E4B).hasEffortLevels)
+    }
+
     @Test func validationAcceptsLevelsOnlyForSupportingTemplates() throws {
         try AppGenerationRequest.validateReasoning(
             family: .qwen4Exp, reasoning: .on, reasoningEffort: .low)

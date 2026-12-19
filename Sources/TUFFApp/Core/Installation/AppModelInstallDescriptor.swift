@@ -228,11 +228,12 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
     }
 
     public var hasEffortLevels: Bool {
+        // For a custom checkpoint this is the template it was imported with,
+        // so one based on Qwen 4, Inkling 2 or Bonsai 2.5 has levels too.
         if let id = catalogDescriptor?.id {
             return EffortLevelSupport.supports(modelID: id)
         }
-        // A custom checkpoint with no catalog entry has no level support;
-        // this matches the previous behavior.
+        // Neither a catalog model nor a custom checkpoint with a known template.
         return false
     }
 
