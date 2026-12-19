@@ -97,9 +97,27 @@ struct ChatMLTemplateTests {
         ])
         #expect(p == "<|im_start|>system\nBe terse.<|im_end|>\n"
             + "<|im_start|>user\nA<|im_end|>\n"
-            + "<|im_start|>assistant\nB<|im_end|>\n"
+            + "<|im_start|>assistant\n<think>\n\n</think>\n\nB<|im_end|>\n"
             + "<|im_start|>user\nC<|im_end|>\n"
             + "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    }
+
+    @Test("A fresh render matches a continued chat with thinking off")
+    func freshRenderMatchesContinuedChat() throws {
+        // What the model has seen after one answer and a second question.
+        let continued = try tok.applyChatTemplate([Message(role: .user, content: "A")])
+            + "B"
+            + tok.decode(tok.encodeTextContinuation(userContent: "C"), skipSpecialTokens: false)
+        let messages = [
+            Message(role: .user, content: "A"),
+            Message(role: .assistant, content: "B"),
+            Message(role: .user, content: "C"),
+        ]
+        #expect(try tok.applyChatTemplate(messages) == continued)
+
+        // With thinking on, an earlier answer has no empty thought block.
+        let thinking = try tok.applyChatTemplate(messages, reasoning: .on)
+        #expect(thinking.contains("<|im_start|>assistant\nB<|im_end|>"))
     }
 
     @Test("Thinking history is preserved only when requested")

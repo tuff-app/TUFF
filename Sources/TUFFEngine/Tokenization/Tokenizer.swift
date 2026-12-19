@@ -917,6 +917,11 @@ public struct GFTokenizer: @unchecked Sendable {
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                !thinking.isEmpty {
                 content = "<think>\n\(thinking)\n</think>\n\n" + content
+            } else if reasoning == .off, message.role == .assistant {
+                // An answer written with thinking off came after the empty
+                // thought block, and a continued chat still has it in front
+                // of that answer. A fresh render of the same chat matches.
+                content = "<think>\n\n</think>\n\n" + content
             }
             s += Self.imStartMark + message.role.rawValue + "\n" + content + Self.imEndMark + "\n"
         }
