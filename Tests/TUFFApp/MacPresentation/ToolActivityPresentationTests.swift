@@ -36,6 +36,22 @@ import TUFFAppCore
         #expect(shown.first?.resultText == result.modelText)
     }
 
+    @Test func finishedSubagentCallListsWhatItRan() {
+        let call = AppToolCall(id: "one", name: "delegate_task", arguments: .object(["task": .string("Look")]))
+        let search = AppToolCall(id: "s1", name: "search_files", arguments: .object(["query": .string("ferry")]))
+        var result = AppToolResult(callID: "one", name: call.name, status: .succeeded,
+                                   modelText: "Report", summary: "Completed")
+        result.subagentRounds = [AppToolRound(calls: [search], results: [
+            AppToolResult(callID: "s1", name: search.name, status: .succeeded,
+                          modelText: "Found", summary: "1 passage from 1 file")])]
+        let shown = ToolActivityEntry.entries(from: [AppToolRound(calls: [call], results: [result])])
+        #expect(shown.map(\.id) == ["one", "one-sub-s1"])
+        #expect(shown.map(\.title) == ["Ran a sub-agent", "Searched your files"])
+        #expect(shown.last?.detail == "ferry")
+        #expect(ToolActivityEntry.headline(shown) == "Used a sub-agent")
+        #expect(entry("x", "delegate_task", .failed).title == "Sub-agent failed")
+    }
+
     // MARK: Reasoning and tools where they happened
 
     private func round(_ thinking: String?, _ content: String, calls: [String]) -> AppToolRound {

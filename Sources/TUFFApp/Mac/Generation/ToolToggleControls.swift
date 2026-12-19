@@ -24,6 +24,19 @@ struct ToolToggleControls: View {
                                 ? "Paused while offline" : (webOn ? "On" : "Off"))
 
             Button {
+                model.subagentsEnabled.toggle()
+            } label: {
+                ComposerIcon(systemImage: "person.2", isOn: model.effectiveChatCapabilities.subagent)
+            }
+            .buttonStyle(.plain)
+            .disabled(!otherToolOn && !model.subagentsEnabled)
+            .help(otherToolOn
+                  ? "Sub-agents (delegate_task)"
+                  : "Turn on Web, Files or workspace tools before using sub-agents")
+            .accessibilityLabel("Sub-agents")
+            .accessibilityValue(model.effectiveChatCapabilities.subagent ? "On" : "Off")
+
+            Button {
                 showingFolders.toggle()
             } label: {
                 if filesOn, let workspaceName {
@@ -75,6 +88,10 @@ struct ToolToggleControls: View {
     }
 
     private var webOn: Bool { model.webSearchEnabled && !model.isWebSearchPaused && model.toolSupport.allowsTools }
+    private var otherToolOn: Bool {
+        let caps = model.effectiveChatCapabilities
+        return caps.web || caps.files || caps.workspaceRead || caps.fileWrite || caps.command
+    }
 
     private var wholeMac: Bool { model.codingFolderID == AppModel.wholeMacWorkspaceID }
     private var filesOn: Bool { model.effectiveChatCapabilities.files }

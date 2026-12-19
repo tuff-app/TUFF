@@ -14,20 +14,22 @@ public struct AppChatCapabilities: Codable, Equatable, Hashable, Sendable {
     public var fileWrite: Bool
     public var command: Bool
     public var commandNetwork: Bool
+    public var subagent: Bool
 
-    public init(web: Bool = false, files: Bool = false, workspaceRead: Bool = false, fileWrite: Bool = false, command: Bool = false, commandNetwork: Bool = false) {
+    public init(web: Bool = false, files: Bool = false, workspaceRead: Bool = false, fileWrite: Bool = false, command: Bool = false, commandNetwork: Bool = false, subagent: Bool = false) {
         self.web = web
         self.files = files
         self.workspaceRead = workspaceRead
         self.fileWrite = fileWrite
         self.command = command
         self.commandNetwork = commandNetwork
+        self.subagent = subagent
     }
 
     public static let none = AppChatCapabilities()
-    public var isEmpty: Bool { !web && !files && !workspaceRead && !fileWrite && !command }
+    public var isEmpty: Bool { !web && !files && !workspaceRead && !fileWrite && !command && !subagent }
 
-    private enum CodingKeys: String, CodingKey { case web, files, workspaceRead, fileWrite, command, commandNetwork }
+    private enum CodingKeys: String, CodingKey { case web, files, workspaceRead, fileWrite, command, commandNetwork, subagent }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         web = try c.decodeIfPresent(Bool.self, forKey: .web) ?? false
@@ -36,6 +38,7 @@ public struct AppChatCapabilities: Codable, Equatable, Hashable, Sendable {
         fileWrite = try c.decodeIfPresent(Bool.self, forKey: .fileWrite) ?? false
         command = try c.decodeIfPresent(Bool.self, forKey: .command) ?? false
         commandNetwork = try c.decodeIfPresent(Bool.self, forKey: .commandNetwork) ?? false
+        subagent = try c.decodeIfPresent(Bool.self, forKey: .subagent) ?? false
     }
 }
 
@@ -115,6 +118,9 @@ public struct AppToolResult: Codable, Equatable, Sendable {
     public let summary: String
     /// Sources this result introduced, by citation number.
     public let sourceIDs: [Int]
+    /// The tool rounds a sub-agent ran for this call, kept so the finished
+    /// answer can still list them. Never sent to a model.
+    public var subagentRounds: [AppToolRound]?
 
     public init(callID: String, name: String, status: AppToolResultStatus,
                 modelText: String, summary: String, sourceIDs: [Int] = []) {

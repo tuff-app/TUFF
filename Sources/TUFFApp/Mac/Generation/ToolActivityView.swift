@@ -12,6 +12,11 @@ struct ToolActivityEntry: Identifiable, Equatable {
     let resultText: String
     let state: AppToolActivity.State
 
+    /// The delegated call itself, or the sub-agent's own thinking.
+    private var isSubagent: Bool {
+        name == AppToolCatalog.delegateTaskName || name == "subagent"
+    }
+
     var title: String {
         let running = state == .running
         if state == .failed || state == .refused || state == .cancelled {
@@ -25,7 +30,7 @@ struct ToolActivityEntry: Identifiable, Equatable {
             case .writeFile?: action = "File write"
             case .editFile?: action = "File edit"
             case .runCommand?: action = "Command"
-            case nil: action = "Tool call"
+            case nil: action = isSubagent ? "Sub-agent" : "Tool call"
             }
             let suffix = state == .failed ? "failed" : (state == .refused ? "not run" : "stopped")
             return "\(action) \(suffix)"
@@ -39,6 +44,7 @@ struct ToolActivityEntry: Identifiable, Equatable {
         case .writeFile?: return running ? "Writing a file" : "Wrote a file"
         case .editFile?: return running ? "Editing a file" : "Edited a file"
         case .runCommand?: return running ? "Running a command" : "Ran a command"
+        case nil where isSubagent: return running ? "Running a sub-agent" : "Ran a sub-agent"
         case nil: return running ? "Using a tool" : (name.isEmpty ? "Retried a tool call" : "Tool call")
         }
     }
@@ -64,19 +70,23 @@ struct ToolActivityEntry: Identifiable, Equatable {
         rounds.flatMap(entries(from:))
     }
 
-    /// A finished round's calls with their results. Ids are the call ids.
+    /// A finished round's calls with their results, each followed by what its
+    /// sub-agent ran. Ids are the call ids, prefixed for a sub-agent's calls
+    /// the same way as while it runs.
     static func entries(from round: AppToolRound) -> [ToolActivityEntry] {
-        zip(round.calls, round.results).map { call, result in
+        zip(round.calls, round.results).flatMap { call, result in
             let state: AppToolActivity.State = switch result.status {
             case .succeeded: .succeeded
             case .failed: .failed
             case .refused: .refused
             case .cancelled: .cancelled
             }
-            return ToolActivityEntry(
+            let prefix = AppSubagentContext.activityPrefix(callID: call.id)
+            return [ToolActivityEntry(
                 id: call.id, name: call.name,
                 detail: AppToolAnswerSession.detail(for: call), summary: result.summary,
-                resultText: result.modelText, state: state)
+                resultText: result.modelText, state: state)]
+                + entries(from: result.subagentRounds ?? []).map { $0.withID("\(prefix)-\($0.id)") }
         }
     }
 
@@ -85,6 +95,10 @@ struct ToolActivityEntry: Identifiable, Equatable {
         if let running = entries.last(where: { $0.state == .running }) {
             return running.detail.isEmpty ? running.title + "…"
                 : "\(running.title): \(running.detail)"
+        }
+        let failed = entries.contains { $0.state == .failed }
+        if entries.contains(where: { $0.name == AppToolCatalog.delegateTaskName }) {
+            return "Used a sub-agent" + (failed ? ", with errors" : "")
         }
         let kinds = Set(entries.compactMap { AppToolName(rawValue: $0.name) })
         let usedWeb = kinds.contains(.webSearch) || kinds.contains(.readWebpage)
@@ -104,12 +118,13 @@ struct ToolActivityEntry: Identifiable, Equatable {
         case (false, true): done = "Searched your files"
         case (false, false): done = entries.last?.title ?? "Used tools"
         } }
-        if entries.contains(where: { $0.state == .failed }) { return done + ", with errors" }
+        if failed { return done + ", with errors" }
         return done
     }
 
     static func symbol(_ entries: [ToolActivityEntry]) -> String {
         entries.contains { $0.state == .failed } ? "exclamationmark.triangle.fill"
+            : entries.contains { $0.name == AppToolCatalog.delegateTaskName } ? "person.2"
             : entries.contains { $0.name == AppToolName.runCommand.rawValue } ? "terminal"
             : entries.contains { [AppToolName.listFiles.rawValue, AppToolName.readFile.rawValue,
                                    AppToolName.writeFile.rawValue, AppToolName.editFile.rawValue].contains($0.name) } ? "folder"

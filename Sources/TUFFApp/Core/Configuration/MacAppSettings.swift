@@ -201,6 +201,7 @@ struct MacAppSettings: Codable, Equatable, Sendable {
     /// Composer switches for web search and local file search. Off until the
     /// person turns them on; they stay as last set.
     var webSearchEnabled: Bool = false
+    var subagentsEnabled: Bool = false
     var pauseWebSearchWhenOffline: Bool = false
     /// Web searches and page reads go through the sandbox. Off until the
     /// person turns it on; files written before it existed load as off.
@@ -238,6 +239,7 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         case bypassModelRestrictions
         case zoomLevel
         case webSearchEnabled
+        case subagentsEnabled
         case pauseWebSearchWhenOffline
         case runWebInSandbox
         case runFilesInSandbox
@@ -334,6 +336,8 @@ struct MacAppSettings: Codable, Equatable, Sendable {
             Bool.self, forKey: .runFilesInSandbox) ?? false
         webSearchEnabled = try container.decodeIfPresent(
             Bool.self, forKey: .webSearchEnabled) ?? false
+        subagentsEnabled = try container.decodeIfPresent(
+            Bool.self, forKey: .subagentsEnabled) ?? false
         fileSearchEnabled = try container.decodeIfPresent(
             Bool.self, forKey: .fileSearchEnabled) ?? false
         codingWriteEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingWriteEnabled) ?? false
