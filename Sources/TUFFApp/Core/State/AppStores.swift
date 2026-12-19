@@ -631,6 +631,8 @@ public final class AppSettingsStore {
     public var topK = 64
     public var topPEnabled = true
     public var topP = 0.95
+    public var presencePenalty = 0.0
+    public var thinkingOff: AppSamplingSettings?
     public var newlineShortcut: AppNewlineShortcut = .shiftReturn
     public var showPromptExamples = true
     public var sentPromptBehavior: AppSentPromptBehavior = .keep

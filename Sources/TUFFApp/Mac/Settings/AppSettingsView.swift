@@ -367,43 +367,75 @@ struct AppSettingsView: View {
         }
     }
 
+    @ViewBuilder
     private var samplingSettings: some View {
-        Section("Sampling") {
-            LabeledContent("Temperature") {
-                HStack(spacing: 10) {
-                    Slider(value: profileBinding(\.temperature), in: 0...2, step: 0.05)
-                    Text(selectedProfile.temperature,
-                         format: .number.precision(.fractionLength(2)))
-                        .monospacedDigit()
-                        .frame(width: 38, alignment: .trailing)
+        switch selectedProfileInstall.descriptor.reasoningControl {
+        case .toggle, .toggleWithPreservation:
+            Section("Sampling with thinking on") { samplingRows(profileBinding(\.thinkingOn)) }
+            Section("Sampling with thinking off") {
+                samplingRows(thinkingOffBinding)
+                HStack {
+                    Text("Until you change these, thinking-off chats use the values above.")
+                        .settingsNote()
+                    Spacer()
+                    Button("Same as thinking on") {
+                        var profile = selectedProfile
+                        profile.thinkingOff = nil
+                        model.updateSettingsProfile(profile, for: selectedProfileInstall)
+                    }
+                    .disabled(selectedProfile.thinkingOff == nil)
+                    .controlSize(.small)
+                    .help("Use the thinking-on values for thinking-off chats again")
                 }
             }
-            Toggle("Top-K", isOn: profileBinding(\.topKEnabled))
-            if selectedProfile.topKEnabled {
-                // The number sits beside its stepper at the trailing edge,
-                // where the Temperature and P rows show theirs. As the
-                // stepper's own label it hugged the row's title instead.
-                LabeledContent("K value") {
-                    HStack(spacing: 10) {
-                        Text("\(selectedProfile.topK)")
-                            .monospacedDigit()
-                        Stepper("K value", value: profileBinding(\.topK), in: 1...256)
-                            .labelsHidden()
-                    }
+        default:
+            Section("Sampling") { samplingRows(profileBinding(\.thinkingOn)) }
+        }
+    }
+
+    private var thinkingOffBinding: Binding<AppSamplingSettings> {
+        Binding {
+            selectedProfile.sampling(thinking: false)
+        } set: { value in
+            var profile = selectedProfile
+            profile.thinkingOff = value
+            model.updateSettingsProfile(profile, for: selectedProfileInstall)
+        }
+    }
+
+    @ViewBuilder
+    private func samplingRows(_ set: Binding<AppSamplingSettings>) -> some View {
+        sliderRow("Temperature", value: set.temperature, range: 0...2, step: 0.05)
+        Toggle("Top-K", isOn: set.topKEnabled)
+        if set.wrappedValue.topKEnabled {
+            // The number sits beside its stepper at the trailing edge,
+            // where the Temperature and P rows show theirs. As the
+            // stepper's own label it hugged the row's title instead.
+            LabeledContent("K value") {
+                HStack(spacing: 10) {
+                    Text("\(set.wrappedValue.topK)")
+                        .monospacedDigit()
+                    Stepper("K value", value: set.topK, in: 1...256)
+                        .labelsHidden()
                 }
-                Toggle("Top-P", isOn: profileBinding(\.topPEnabled))
-                if selectedProfile.topPEnabled {
-                    LabeledContent("P value") {
-                        HStack(spacing: 10) {
-                            Slider(value: profileBinding(\.topP),
-                                   in: 0.01...1, step: 0.01)
-                            Text(selectedProfile.topP,
-                                 format: .number.precision(.fractionLength(2)))
-                                .monospacedDigit()
-                                .frame(width: 38, alignment: .trailing)
-                        }
-                    }
-                }
+            }
+            Toggle("Top-P", isOn: set.topPEnabled)
+            if set.wrappedValue.topPEnabled {
+                sliderRow("P value", value: set.topP, range: 0.01...1, step: 0.01)
+            }
+        }
+        sliderRow("Presence penalty", value: set.presencePenalty, range: 0...2, step: 0.1)
+            .help("Lowers every token already used in this answer; 0 is off. Discourages repetition.")
+    }
+
+    private func sliderRow(_ title: String, value: Binding<Double>,
+                           range: ClosedRange<Double>, step: Double) -> some View {
+        LabeledContent(title) {
+            HStack(spacing: 10) {
+                Slider(value: value, in: range, step: step)
+                Text(value.wrappedValue, format: .number.precision(.fractionLength(2)))
+                    .monospacedDigit()
+                    .frame(width: 38, alignment: .trailing)
             }
         }
     }
