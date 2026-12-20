@@ -327,18 +327,6 @@ struct PromptComposerView: View {
             }
             .buttonStyle(.borderless)
             .help("Clear the message and its attachments")
-        } else if !model.isSelectedConversationRunning && model.hasOutputTranscript {
-            Button {
-                model.clearOutput()
-            } label: {
-                Label("New chat", systemImage: "square.and.pencil")
-                    .labelStyle(.iconOnly)
-                    .frame(width: 32, height: 32)
-                    .contentShape(Circle())
-                    .tuffHoverGlass()
-            }
-            .buttonStyle(.borderless)
-            .help("New chat")
         }
     }
 }

@@ -6,6 +6,7 @@ More low-bit checkpoints import, and the local API accepts presence penalty.
 - This does not support every bit width. Checkpoints that need wider embedding or attention kernels are refused before downloading weights. Invalid quantization metadata is also caught while planning the import.
 - The local API accepts `presence_penalty` from -2 to 2. It applies once to each token already generated in the current answer. The default is still 0. Apple and remote models refuse a nonzero value. Written by @betamuh in #89. Thank you!
 - Earlier thinking-off answers use the same empty thinking markers as continued chats, so rendering the history stays consistent.
+- I removed the duplicate New Chat button beside Send. New Chat stays in the sidebar.
 
 The importer also includes fixes for Qwen 4 per-tensor bit settings and n-gram table space accounting identified by @betamuh in #91. Thank you!
 
