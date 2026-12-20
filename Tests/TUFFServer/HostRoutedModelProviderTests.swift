@@ -577,6 +577,25 @@ private func post(_ port: Int, _ body: [String: Any], path: String = "/v1/chat/c
         await h.finish()
     }
 
+    @Test func anUnsupportedPresencePenaltyIsABadRequest() async throws {
+        let h = try Harness(); defer { Task { await h.finish() } }
+        h.host.record.withLock { $0.defaultScript = Script(
+            failure: "This engine version does not support presence_penalty; update the engine or set it to 0.",
+            failureKind: "unsupportedPresencePenalty") }
+        let server = TUFFHTTPServer(provider: h.provider)
+        let port = try #require(try await server.start(port: 0).localAddress?.port)
+        for stream in [false, true] {
+            let reply = try await post(port, ["model": "default", "stream": stream,
+                "presence_penalty": 1.5, "messages": [user("hello")]])
+            #expect(reply.status == 400)
+            #expect(reply.text.contains("unsupported_parameter"))
+            #expect(reply.text.contains("presence_penalty"))
+            #expect(reply.text.contains("update the engine"))
+        }
+        try await server.shutdown()
+        await h.finish()
+    }
+
     private static let unreadableCall = "The model produced a tool call TUFF could not read, so nothing was run."
 
     @Test func anUnreadableToolCallIsRetriedOnceWithACorrection() async throws {

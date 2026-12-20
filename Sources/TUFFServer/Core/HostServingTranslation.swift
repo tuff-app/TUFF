@@ -183,6 +183,10 @@ enum HostServingTranslation {
 
     /// The error a failed generation maps to.
     static func requestError(message: String, kind: String?) -> any Error {
+        if kind == "unsupportedPresencePenalty" {
+            return ServerRequestError.invalid(
+                message: message, param: "presence_penalty", code: "unsupported_parameter")
+        }
         if message.contains("-token context") || message.contains("exceeds this Auto context") {
             return ServerRequestError.invalid(
                 message: message, param: "messages", code: "context_length_exceeded")

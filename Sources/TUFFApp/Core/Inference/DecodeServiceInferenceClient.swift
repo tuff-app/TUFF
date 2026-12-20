@@ -218,8 +218,10 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                     }
                 } catch {
                     if case AppInferenceError.invalidRequest(let message) = error {
-                        continuation.yield(DecodeServiceEvent(kind: .failed,
-                            generationID: request.generationID, error: message))
+                        var event = DecodeServiceEvent(kind: .failed,
+                            generationID: request.generationID, error: message)
+                        event.errorKind = "unsupportedPresencePenalty"
+                        continuation.yield(event)
                         continuation.finish()
                     } else {
                         continuation.finish(throwing: error)

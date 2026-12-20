@@ -21,6 +21,7 @@ import TUFFInferenceTypes
         #expect(events.first?.kind == .failed)
         #expect(events.first?.generationID == command.generationID)
         #expect(events.first?.error?.contains("presence_penalty") == true)
+        #expect(events.first?.errorKind == "unsupportedPresencePenalty")
     }
 
     @Test func requestValidationAndGreedyFlagCoverPresencePenalty() throws {
