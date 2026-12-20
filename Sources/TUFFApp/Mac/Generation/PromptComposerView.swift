@@ -187,14 +187,11 @@ struct PromptComposerView: View {
             GenerateControl(model: model)
         }
         .animation(TUFFMotion.standard, value: model.contextUsage.isTight)
-        .animation(TUFFMotion.standard, value: clearActionKind)
+        .animation(TUFFMotion.standard, value: showsClearAction)
     }
 
-    /// Which of the two buttons before Send is showing, if either.
-    private var clearActionKind: Int {
-        if model.isSelectedConversationRunning { return 0 }
-        if model.hasComposedInput { return 1 }
-        return model.hasOutputTranscript ? 2 : 0
+    private var showsClearAction: Bool {
+        !model.isSelectedConversationRunning && model.hasComposedInput
     }
 
     /// One control for everything that can be added to a message.
@@ -311,7 +308,7 @@ struct PromptComposerView: View {
 
     @ViewBuilder
     private var clearAction: some View {
-        if !model.isSelectedConversationRunning && model.hasComposedInput {
+        if showsClearAction {
             Button {
                 model.promptText = ""
                 model.clearImages()
