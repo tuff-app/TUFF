@@ -217,9 +217,9 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                         }
                     }
                 } catch {
-                    if case AppInferenceError.invalidRequest = error {
+                    if case AppInferenceError.invalidRequest(let message) = error {
                         continuation.yield(DecodeServiceEvent(kind: .failed,
-                            generationID: request.generationID, error: error.localizedDescription))
+                            generationID: request.generationID, error: message))
                         continuation.finish()
                     } else {
                         continuation.finish(throwing: error)
