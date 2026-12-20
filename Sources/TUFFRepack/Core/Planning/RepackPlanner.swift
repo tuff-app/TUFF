@@ -798,6 +798,15 @@ enum RepackPlanner {
                 }
                 let spec = IndexLoader.quantSpec(forTensor: sourceName, meta: meta)
                 let logical = try logicalShape(forPackedSource: weight.shape, bits: spec.bits, name: name)
+                // The scales have one value per group, so a width or group
+                // size that config.json gets wrong shows here, before
+                // anything is downloaded.
+                if widthRuleFamilies.contains(family),
+                   let columns = logical.last, let groups = scales.shape.last,
+                   columns != groups * UInt64(spec.groupSize) {
+                    throw RepackError.configurationInvalid(detail:
+                        "config.json says \(name) is \(spec.bits)-bit in groups of \(spec.groupSize), but the tensor is not that shape.")
+                }
                 let storedBits = try residentStoredBits(
                     name: name, spec: spec, family: family)
                 let weightTransform: RangeCopyTransform = storedBits == spec.bits

@@ -188,6 +188,29 @@ import Testing
         #expect(detail.contains("groups of 64"))
     }
 
+    /// Seen on a real upload: config.json called a 4-bit tensor 8-bit.
+    @Test func aWidthTheTensorDoesNotHaveIsRefused() throws {
+        let root = temporaryRoot("wrong-config")
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let snapshot = try SyntheticSnapshot.buildQwen(at: root)
+        let configURL = URL(fileURLWithPath: (root as NSString).appendingPathComponent("config.json"))
+        var config = try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as! [String: Any]
+        var quant = config["quantization"] as! [String: Any]
+        quant["language_model.model.layers.0.mlp.shared_expert.gate_proj"] = ["bits": 8, "group_size": 64]
+        config["quantization"] = quant
+        try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]).write(to: configURL)
+
+        let detail = try refusal {
+            let meta = try IndexLoader.load(snapshotDir: root)
+            let arch = try ArchInfo.load(configPath: configURL.path)
+            _ = try RepackPlanner.plan(
+                meta: meta, arch: arch, shardHeaders: [try parseHeader(path: snapshot.shardPath)],
+                outputDir: (root as NSString).appendingPathComponent("out"))
+        }
+        #expect(detail.contains("mlp.shared_expert.gate_proj"))
+        #expect(detail.contains("not that shape"))
+    }
+
     // MARK: - Qwen 4
 
     @Test func theNgramTableIsWidenedToFourBits() throws {
