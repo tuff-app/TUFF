@@ -1,6 +1,7 @@
 #if os(macOS)
 import Darwin
 import Foundation
+import TUFFModelCatalog
 
 /// File operations relative to a selected directory. Every component is opened
 /// without following symlinks; an open directory descriptor anchors the walk.
@@ -23,13 +24,57 @@ struct AppWorkspaceFiles: Sendable {
         if writing, components.contains(where: { $0.lowercased() == ".git" }) {
             throw Failure("Writing inside .git is not allowed.")
         }
+        let protectedIDs: [(dev: dev_t, ino: ino_t)] = writing ? {
+            var ids: [(dev: dev_t, ino: ino_t)] = []
+            let support = TUFFApplicationDirectories.applicationSupportURL()
+                .standardizedFileURL.path
+            var s = stat()
+            if stat(support, &s) == 0 { ids.append((s.st_dev, s.st_ino)) }
+            let prefs = (NSHomeDirectory() as NSString)
+                .appendingPathComponent("Library/Preferences/\(TUFFApplicationDirectories.preferencesSuiteName()).plist")
+            var p = stat()
+            if stat(prefs, &p) == 0 { ids.append((p.st_dev, p.st_ino)) }
+            return ids
+        }() : []
+        let protectedPrefsPath: String? = writing ? (NSHomeDirectory() as NSString)
+            .appendingPathComponent("Library/Preferences/\(TUFFApplicationDirectories.preferencesSuiteName()).plist") : nil
+        func isProtected(_ fd: Int32) -> Bool {
+            guard !protectedIDs.isEmpty else { return false }
+            var info = stat()
+            guard fstat(fd, &info) == 0 else { return false }
+            return protectedIDs.contains { info.st_dev == $0.dev && info.st_ino == $0.ino }
+        }
         var parent = Darwin.open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard parent >= 0 else { throw Failure("The selected folder is unavailable.") }
+        if isProtected(parent) {
+            close(parent)
+            throw Failure("TUFF's own files cannot be changed from a chat.")
+        }
         for component in components.dropLast() {
             let next = component.withCString { openat(parent, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
             close(parent)
             guard next >= 0 else { throw Failure("A directory is missing or is a symbolic link.") }
+            if isProtected(next) {
+                close(next)
+                throw Failure("TUFF's own files cannot be changed from a chat.")
+            }
             parent = next
+        }
+        if !protectedIDs.isEmpty {
+            var targetInfo = stat()
+            if name.withCString({ fstatat(parent, $0, &targetInfo, AT_SYMLINK_NOFOLLOW) }) == 0,
+               protectedIDs.contains(where: { targetInfo.st_dev == $0.dev && targetInfo.st_ino == $0.ino }) {
+                close(parent)
+                throw Failure("TUFF's own files cannot be changed from a chat.")
+            }
+        }
+        if let protectedPrefsPath {
+            let resolved = ((root as NSString).appendingPathComponent(path) as NSString).standardizingPath
+            if resolved.caseInsensitiveCompare(protectedPrefsPath) == .orderedSame
+                || resolved.caseInsensitiveCompare("/System/Volumes/Data" + protectedPrefsPath) == .orderedSame {
+                close(parent)
+                throw Failure("TUFF's own files cannot be changed from a chat.")
+            }
         }
         return (parent, name)
     }
@@ -85,7 +130,13 @@ struct AppWorkspaceFiles: Sendable {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
             }
             if name == "." || name == ".." { continue }
-            entries.append(AppFileNameText.safe(name))
+            var label = AppFileNameText.safe(name)
+            var info = stat()
+            if name.withCString({ fstatat(directory, $0, &info, AT_SYMLINK_NOFOLLOW) }) == 0,
+               (info.st_mode & S_IFMT) == S_IFDIR {
+                label += "/"
+            }
+            entries.append(label)
             if entries.count >= 500 { break }
         }
         return entries.sorted().joined(separator: "\n") + (entries.count == 500 ? "\n[Listing limited to 500 entries.]" : "")
@@ -210,6 +261,28 @@ struct AppWorkspaceFiles: Sendable {
     func edit(_ path: String, old: String, new: String) throws {
         let text = try read(path)
         try write(path, content: Self.replacing(old, with: new, in: text), condition: .matching(text))
+    }
+
+    func delete(_ path: String, matching original: String? = nil) throws {
+        let (parent, name) = try openParent(path, writing: true)
+        defer { close(parent) }
+        var info = stat()
+        let found = name.withCString { fstatat(parent, $0, &info, AT_SYMLINK_NOFOLLOW) }
+        guard found == 0 else {
+            if errno == ENOENT { throw Failure("The file does not exist.") }
+            throw Failure("Could not inspect the file.")
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1 else {
+            throw Failure("Only regular files without symbolic or hard links can be deleted.")
+        }
+        if let original {
+            let current = try read(name, in: parent)
+            guard let current, current.utf8.elementsEqual(original.utf8) else {
+                throw Failure("The file changed on disk. Discard this proposal and ask TUFF to try again.")
+            }
+        }
+        let status = name.withCString { unlinkat(parent, $0, 0) }
+        guard status == 0 else { throw Failure("Could not delete the file.") }
     }
 
     static func replacing(_ old: String, with new: String, in text: String) throws -> String {

@@ -78,14 +78,29 @@ public struct AppAnswerRunner: Sendable {
                     firstSourceID: Int,
                     userText: String,
                     hasLocalContext: Bool = false,
+                    hasWebContent: Bool = false,
+                    localTexts: [String] = [],
+                    readableURLs: Set<String> = [],
+                    takeUserQueryCandidate: (@Sendable (String) -> Bool)? = nil,
+                    markParentLocalContext: (@Sendable () -> Void)? = nil,
+                    markParentWebContent: (@Sendable () -> Void)? = nil,
                     cancellation: AppAnswerCancellation,
+                    onGeneration: (@Sendable (AppDiagnostics) -> Void)? = nil,
                     sink: @escaping @Sendable (AppAnswerEvent) async -> Void) async {
-        let session = AppToolAnswerSession(capabilities: capabilities, limits: limits,
-                                           toolbox: toolbox, firstSourceID: firstSourceID,
-                                           userText: userText,
-                                           hasLocalContext: hasLocalContext
-                                            || !request.imageAttachments.isEmpty
-                                            || request.history.contains(where: Self.turnContainsLocalContext))
+        let historyHasWebContent = hasWebContent || request.history.contains(where: Self.turnContainsWebContent)
+        let session = AppToolAnswerSession(
+            capabilities: capabilities, limits: limits,
+            toolbox: toolbox, firstSourceID: firstSourceID,
+            userText: userText,
+            hasLocalContext: hasLocalContext
+                || !request.imageAttachments.isEmpty
+                || request.history.contains(where: Self.turnContainsLocalContext),
+            hasWebContent: historyHasWebContent,
+            localTexts: localTexts,
+            readableURLs: readableURLs,
+            takeUserQueryCandidate: takeUserQueryCandidate,
+            markParentLocalContext: markParentLocalContext,
+            markParentWebContent: markParentWebContent)
         var current = request
         var malformedRetries = 0
         var inFlightRetries = 0
@@ -96,7 +111,10 @@ public struct AppAnswerRunner: Sendable {
         func finalize(_ diagnostics: AppDiagnostics?) -> AppDiagnostics? {
             guard var diagnostics else { return nil }
             diagnostics.toolRounds = session.rounds.count
-            diagnostics.toolSeconds = session.rounds.isEmpty ? nil : toolSeconds
+            diagnostics.toolSeconds = session.rounds.isEmpty ? nil : session.elapsedSeconds
+            if session.subagentGenerationSeconds > 0 {
+                diagnostics.subagentSeconds = session.subagentGenerationSeconds
+            }
             return diagnostics
         }
 
@@ -135,6 +153,11 @@ public struct AppAnswerRunner: Sendable {
                 if terminal == nil { terminal = .failed(.unknown("\(error)"), partial: nil) }
             }
 
+            switch terminal {
+            case .finished(let diagnostics)?:
+                onGeneration?(diagnostics)
+            default: break
+            }
             switch terminal {
             case .finished(let diagnostics)? where !calls.isEmpty:
                 guard !cancellation.isCancelled else {
@@ -233,16 +256,60 @@ public struct AppAnswerRunner: Sendable {
             || turn.sources.contains(where: { $0.kind == .file }) {
             return true
         }
-        return turn.toolRounds.contains { round in
+        return roundsContainLocalContext(turn.toolRounds)
+    }
+
+    private static func roundsContainLocalContext(_ rounds: [AppToolRound]) -> Bool {
+        rounds.contains { round in
             round.results.contains { result in
+                if let childRounds = result.subagentRounds, roundsContainLocalContext(childRounds) {
+                    return true
+                }
                 if result.name == AppToolName.searchFiles.rawValue {
                     return result.status == .succeeded
                 }
-                guard result.status != .refused,
-                      let name = AppToolName(rawValue: result.name) else { return false }
+                guard result.status != .refused else { return false }
+                if result.name == AppToolCatalog.delegateTaskName {
+                    return result.subagentRounds == nil
+                }
+                guard let name = AppToolName(rawValue: result.name) else {
+                    if AppMCPConfigurationSnapshot.isMCPToolName(result.name) { return true }
+                    return false
+                }
                 switch name {
-                case .listFiles, .readFile, .writeFile, .editFile, .runCommand: return true
+                case .listFiles, .readFile, .writeFile, .editFile, .deleteFile, .runCommand,
+                     .listChats, .searchChats, .readChat: return true
                 case .webSearch, .readWebpage, .searchFiles: return false
+                }
+            }
+        }
+    }
+
+    private static func turnContainsWebContent(_ turn: AppChatTurn) -> Bool {
+        if turn.sources.contains(where: { $0.kind == .web }) { return true }
+        return roundsContainWebContent(turn.toolRounds, commandNetwork: turn.capabilities.commandNetwork)
+    }
+
+    private static func roundsContainWebContent(_ rounds: [AppToolRound], commandNetwork: Bool = false) -> Bool {
+        rounds.contains { round in
+            round.results.contains { result in
+                if let childRounds = result.subagentRounds,
+                   roundsContainWebContent(childRounds, commandNetwork: commandNetwork) {
+                    return true
+                }
+                if result.name == AppToolCatalog.delegateTaskName, result.status != .refused, result.subagentRounds == nil {
+                    return true
+                }
+                if AppMCPConfigurationSnapshot.isMCPToolName(result.name), result.status == .succeeded || result.status == .failed {
+                    return true
+                }
+                switch AppToolName(rawValue: result.name) {
+                case .webSearch?, .readWebpage?, .listChats?, .searchChats?, .readChat?:
+                    return result.status == .succeeded
+                case .runCommand?:
+                    return commandNetwork && (result.status == .succeeded || result.status == .failed)
+                default:
+                    return false
                 }
             }
         }

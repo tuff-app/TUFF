@@ -117,6 +117,9 @@ enum TranscriptSegment: Equatable, Identifiable {
 extension ToolActivityEntry {
     func withID(_ id: String) -> ToolActivityEntry {
         ToolActivityEntry(id: id, name: name, detail: detail, summary: summary,
-                          resultText: resultText, state: state)
+                          resultText: resultText, state: state,
+                          subagentRounds: subagentRounds,
+                          subagentConversationID: subagentConversationID,
+                          referencedConversationIDs: referencedConversationIDs)
     }
 }

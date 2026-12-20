@@ -103,6 +103,21 @@ public struct AppPersistedChatTurn: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+public enum AppConversationSidebarState: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case working
+    case settled
+    case done
+}
+
+public enum AppSubagentStatus: String, Codable, Equatable, Hashable, Sendable {
+    case queued
+    case running
+    case waiting
+    case finished
+    case failed
+    case cancelled
+}
+
 public struct AppConversationRecord: Codable, Equatable, Sendable, Identifiable {
     public let id: UUID
     public var title: String
@@ -110,13 +125,31 @@ public struct AppConversationRecord: Codable, Equatable, Sendable, Identifiable 
     public let createdAt: Date
     public var updatedAt: Date
     public var turns: [AppPersistedChatTurn]
+    /// Sidebar workflow bucket (Settled or Done; Working is derived while live).
+    public var sidebarState: AppConversationSidebarState
+    /// Parent chat id when this conversation is a sub-agent.
+    public var parentConversationID: UUID?
+    /// Last persisted status for a sub-agent chat.
+    public var subagentStatus: AppSubagentStatus?
+    /// Whether this sub-agent inherited local file/chat context from its parent.
+    public var inheritedLocalContext: Bool?
+    /// Whether this sub-agent inherited untrusted web/MCP content from its parent.
+    public var inheritedWebContent: Bool?
+
+    public var isSubagent: Bool { parentConversationID != nil }
+
     public init(
         id: UUID = UUID(),
         title: String = "New Chat",
         modelID: String,
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
-        turns: [AppPersistedChatTurn] = []
+        turns: [AppPersistedChatTurn] = [],
+        sidebarState: AppConversationSidebarState = .settled,
+        parentConversationID: UUID? = nil,
+        subagentStatus: AppSubagentStatus? = nil,
+        inheritedLocalContext: Bool? = nil,
+        inheritedWebContent: Bool? = nil
     ) {
         self.id = id
         self.title = title
@@ -124,15 +157,35 @@ public struct AppConversationRecord: Codable, Equatable, Sendable, Identifiable 
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.turns = turns
+        self.sidebarState = sidebarState
+        self.parentConversationID = parentConversationID
+        self.subagentStatus = subagentStatus
+        self.inheritedLocalContext = inheritedLocalContext
+        self.inheritedWebContent = inheritedWebContent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        modelID = try container.decode(String.self, forKey: .modelID)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        turns = try container.decodeIfPresent([AppPersistedChatTurn].self, forKey: .turns) ?? []
+        sidebarState = try container.decodeIfPresent(AppConversationSidebarState.self, forKey: .sidebarState) ?? .settled
+        parentConversationID = try container.decodeIfPresent(UUID.self, forKey: .parentConversationID)
+        subagentStatus = try container.decodeIfPresent(AppSubagentStatus.self, forKey: .subagentStatus)
+        inheritedLocalContext = try container.decodeIfPresent(Bool.self, forKey: .inheritedLocalContext)
+        inheritedWebContent = try container.decodeIfPresent(Bool.self, forKey: .inheritedWebContent)
     }
 }
 
 public struct AppConversationArchive: Codable, Equatable, Sendable {
     /// 2 adds per-turn documents and the answering model to each turn. 3 adds
-    /// tool rounds, sources and the turn's capabilities. Every addition
-    /// decodes as absent, so older archives load unchanged and are rewritten
-    /// at the current schema on the next save.
-    public static let currentSchemaVersion = 3
+    /// tool rounds, sources and the turn's capabilities. 4 adds sidebar state,
+    /// parent/child sub-agent links and cross-chat references. Every addition
+    /// decodes as absent, so older archives load unchanged.
+    public static let currentSchemaVersion = 4
 
     public var schemaVersion: Int
     public var selectedConversationID: UUID?
@@ -148,11 +201,23 @@ public struct AppConversationArchive: Codable, Equatable, Sendable {
         self.conversations = conversations
     }
 
-    /// The oldest schema that holds everything in this archive. Only tool
-    /// rounds, sources and search settings need 3. Without them the archive is
-    /// written as 2, which TUFF 7 still opens, so trying 8.0 does not lock
-    /// ordinary chats away from an earlier version.
+    /// The oldest schema that holds everything in this archive.
     public var requiredSchemaVersion: Int {
+        let usesAgentTree = conversations.contains { conversation in
+            conversation.sidebarState != .settled
+                || conversation.parentConversationID != nil
+                || conversation.subagentStatus != nil
+                || conversation.turns.contains { turn in
+                    turn.capabilities.mcp || turn.capabilities.subagent || turn.capabilities.crossChatContext
+                        || turn.toolRounds.contains { round in
+                            round.results.contains {
+                                $0.subagentConversationID != nil || $0.subagentRounds != nil
+                                    || $0.referencedConversationIDs != nil
+                            }
+                        }
+                }
+        }
+        if usesAgentTree { return 4 }
         let usesTools = conversations.contains { conversation in
             conversation.turns.contains {
                 !$0.toolRounds.isEmpty || !$0.sources.isEmpty || $0.capabilities != .none

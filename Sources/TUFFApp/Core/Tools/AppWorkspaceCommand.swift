@@ -1,6 +1,7 @@
 #if os(macOS)
 import Darwin
 import Foundation
+import TUFFModelCatalog
 
 /// Commands run in a new process group, under a default-deny macOS seatbelt.
 /// `setsid`/`setpgid` system calls are denied to descendants, but
@@ -91,6 +92,45 @@ struct AppWorkspaceCommand: Sendable {
         }
         if allowWrite {
             profile += "\n(allow file-write* (subpath (param \"ROOT\")))"
+            // A home folder or Whole Mac workspace contains TUFF's own
+            // configuration: mcp.json, MCP approvals, settings, chats. The
+            // model's tools must not be able to rewrite what governs them.
+            let rawSupport = TUFFApplicationDirectories.applicationSupportURL()
+                .standardizedFileURL.path
+            let support = canonicalPath(rawSupport) ?? rawSupport
+            let rawPrefs = (NSHomeDirectory() as NSString)
+                .appendingPathComponent("Library/Preferences/\(TUFFApplicationDirectories.preferencesSuiteName()).plist")
+            let prefs = canonicalPath(rawPrefs) ?? rawPrefs
+            var protectedParents: [String] = []
+            func collectParents(of target: String) {
+                var dir = (target as NSString).deletingLastPathComponent
+                while dir.count > root.count && dir.hasPrefix(root == "/" ? "/" : root + "/") {
+                    if !protectedParents.contains(dir) { protectedParents.append(dir) }
+                    let next = (dir as NSString).deletingLastPathComponent
+                    if next == dir { break }
+                    dir = next
+                }
+            }
+            var denyIndex = 0
+            func denyLiteral(_ path: String) {
+                let param = "DENY\(denyIndex)"
+                denyIndex += 1
+                args += ["-D", "\(param)=\(path)"]
+                profile += "\n(deny file-write* (literal (param \"\(param)\")))"
+            }
+            func denySubpath(_ path: String) {
+                let param = "DENYSUB\(denyIndex)"
+                denyIndex += 1
+                args += ["-D", "\(param)=\(path)"]
+                profile += "\n(deny file-write* (subpath (param \"\(param)\")))"
+            }
+            let supportVariants = support.hasPrefix("/System/Volumes/Data/")
+                ? [support] : [support, "/System/Volumes/Data" + support]
+            let prefsVariants = prefs.hasPrefix("/System/Volumes/Data/")
+                ? [prefs] : [prefs, "/System/Volumes/Data" + prefs]
+            for path in supportVariants { denySubpath(path); collectParents(of: path) }
+            for path in prefsVariants { denyLiteral(path); collectParents(of: path) }
+            for parent in protectedParents { denyLiteral(parent) }
             // Git runs hooks, filters and fsmonitor commands from .git outside
             // any sandbox, so planting them would persist as code execution.
             // The volume is case-insensitive by default.
@@ -115,9 +155,10 @@ struct AppWorkspaceCommand: Sendable {
         // Lower both soft and hard limits before evaluating model-supplied
         // shell code. RLIMIT_NPROC counts this user's processes, not just this
         // group, so a very busy account may be unable to launch more children.
+        let cpuSeconds = max(30, min(120, Int(timeout.rounded(.up))))
         let limits = """
         n=$(ulimit -Hu); case "$n" in unlimited) n=\(processCeiling);; *[!0-9]*|'') exit 125;; *) [ "$n" -gt \(processCeiling) ] && n=\(processCeiling);; esac
-        t=$(ulimit -Ht); case "$t" in unlimited) t=30;; *[!0-9]*|'') exit 125;; *) [ "$t" -gt 30 ] && t=30;; esac
+        t=$(ulimit -Ht); case "$t" in unlimited) t=\(cpuSeconds);; *[!0-9]*|'') exit 125;; *) [ "$t" -gt \(cpuSeconds) ] && t=\(cpuSeconds);; esac
         f=$(ulimit -Hf); case "$f" in unlimited) f=1048576;; *[!0-9]*|'') exit 125;; *) [ "$f" -gt 1048576 ] && f=1048576;; esac
         d=$(ulimit -Hn); case "$d" in unlimited) d=256;; *[!0-9]*|'') exit 125;; *) [ "$d" -gt 256 ] && d=256;; esac
         ulimit -Su "$n" && ulimit -Hu "$n" && ulimit -St "$t" && ulimit -Ht "$t" && ulimit -Sf "$f" && ulimit -Hf "$f" && ulimit -Sn "$d" && ulimit -Hn "$d" || exit 125

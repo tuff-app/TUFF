@@ -30,7 +30,7 @@ struct StatusHUDView: View {
             // centred beside it.
             .padding(.top, Self.top(collapsed: collapsed))
             .padding(.leading, collapsed
-                     ? Self.contentInset + SidebarToggleButton.collapsedSize + 10
+                     ? Self.contentInset + SidebarHeaderButtons.collapsedPairWidth + 10
                      : Self.contentInset)
             .padding(.trailing, Self.contentInset)
             .animation(TUFFMotion.sidebar, value: collapsed)
@@ -50,12 +50,23 @@ struct StatusHUDView: View {
                 TUFFStripNotice(notice: notice, center: noticeCenter)
                     .transition(.offset(x: 12).combined(with: .opacity))
             } else if showsMetrics {
-                HUDMetricView(value: rateText, label: "tok/s", animated: !model.isRunning)
-                HUDMetricView(value: tokensText, label: "tokens", animated: !model.isRunning)
-                HStack(spacing: 2) {
-                    HUDMetricView(value: memoryText, label: "memory", animated: !model.isRunning)
-                        .help(memoryHelp)
-                    InfoPopoverButton(subject: "Memory", text: memoryHelp, arrowEdge: .bottom)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        HUDMetricView(value: rateText, label: "tok/s", animated: !model.isRunning)
+                        HUDMetricView(value: tokensText, label: "tokens", animated: !model.isRunning)
+                        HStack(spacing: 2) {
+                            HUDMetricView(value: memoryText, label: "memory", animated: !model.isRunning)
+                                .help(memoryHelp)
+                            InfoPopoverButton(subject: "Memory", text: memoryHelp, arrowEdge: .bottom)
+                            ejectButton
+                        }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    HStack(spacing: 6) {
+                        HUDMetricView(value: rateText, label: "tok/s", animated: !model.isRunning)
+                        ejectButton
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
                     ejectButton
                 }
             }

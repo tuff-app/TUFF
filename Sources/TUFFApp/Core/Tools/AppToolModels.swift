@@ -14,20 +14,34 @@ public struct AppChatCapabilities: Codable, Equatable, Hashable, Sendable {
     public var fileWrite: Bool
     public var command: Bool
     public var commandNetwork: Bool
+    public var mcp: Bool
+    public var subagent: Bool
+    public var crossChatContext: Bool
 
-    public init(web: Bool = false, files: Bool = false, workspaceRead: Bool = false, fileWrite: Bool = false, command: Bool = false, commandNetwork: Bool = false) {
+    public init(web: Bool = false, files: Bool = false, workspaceRead: Bool = false,
+                fileWrite: Bool = false, command: Bool = false, commandNetwork: Bool = false,
+                mcp: Bool = false, subagent: Bool = false, crossChatContext: Bool = false) {
         self.web = web
         self.files = files
         self.workspaceRead = workspaceRead
         self.fileWrite = fileWrite
         self.command = command
         self.commandNetwork = commandNetwork
+        self.mcp = mcp
+        self.subagent = subagent
+        self.crossChatContext = crossChatContext
     }
 
     public static let none = AppChatCapabilities()
-    public var isEmpty: Bool { !web && !files && !workspaceRead && !fileWrite && !command }
+    public var isEmpty: Bool {
+        !web && !files && !workspaceRead && !fileWrite && !command
+            && !mcp && !subagent && !crossChatContext
+    }
 
-    private enum CodingKeys: String, CodingKey { case web, files, workspaceRead, fileWrite, command, commandNetwork }
+    private enum CodingKeys: String, CodingKey {
+        case web, files, workspaceRead, fileWrite, command, commandNetwork
+        case mcp, subagent, crossChatContext
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         web = try c.decodeIfPresent(Bool.self, forKey: .web) ?? false
@@ -36,6 +50,9 @@ public struct AppChatCapabilities: Codable, Equatable, Hashable, Sendable {
         fileWrite = try c.decodeIfPresent(Bool.self, forKey: .fileWrite) ?? false
         command = try c.decodeIfPresent(Bool.self, forKey: .command) ?? false
         commandNetwork = try c.decodeIfPresent(Bool.self, forKey: .commandNetwork) ?? false
+        mcp = try c.decodeIfPresent(Bool.self, forKey: .mcp) ?? false
+        subagent = try c.decodeIfPresent(Bool.self, forKey: .subagent) ?? false
+        crossChatContext = try c.decodeIfPresent(Bool.self, forKey: .crossChatContext) ?? false
     }
 }
 
@@ -115,15 +132,28 @@ public struct AppToolResult: Codable, Equatable, Sendable {
     public let summary: String
     /// Sources this result introduced, by citation number.
     public let sourceIDs: [Int]
+    /// The tool rounds a sub-agent ran for this call, kept so the finished
+    /// answer can still list them. Never sent to a model.
+    public var subagentRounds: [AppToolRound]?
+    /// The child conversation created for a `delegate_task` call.
+    public var subagentConversationID: UUID?
+    /// Other conversations referenced by a cross-chat context tool.
+    public var referencedConversationIDs: [UUID]?
 
     public init(callID: String, name: String, status: AppToolResultStatus,
-                modelText: String, summary: String, sourceIDs: [Int] = []) {
+                modelText: String, summary: String, sourceIDs: [Int] = [],
+                subagentRounds: [AppToolRound]? = nil,
+                subagentConversationID: UUID? = nil,
+                referencedConversationIDs: [UUID]? = nil) {
         self.callID = callID
         self.name = name
         self.status = status
         self.modelText = modelText
         self.summary = summary
         self.sourceIDs = sourceIDs
+        self.subagentRounds = subagentRounds
+        self.subagentConversationID = subagentConversationID
+        self.referencedConversationIDs = referencedConversationIDs
     }
 }
 

@@ -100,6 +100,14 @@ private struct WorkspaceEditSection: View {
                             .appFont(.body.weight(.medium))
                             .lineLimit(1)
                             .truncationMode(.middle)
+                        if edit.isDeletion {
+                            Text("Delete")
+                                .appFont(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.red.opacity(0.16), in: Capsule())
+                                .foregroundStyle(.red)
+                        }
                         if let lines {
                             WorkspaceDiffCounts(lines: lines)
                         }
@@ -117,9 +125,9 @@ private struct WorkspaceEditSection: View {
                     .disabled(isBusy)
                 // One accent button per card: Apply All leads when there are
                 // several files, this Apply when there is one.
-                Button("Apply") { resolve(true) }
+                Button(edit.isDeletion ? "Delete" : "Apply") { resolve(true) }
                     .buttonStyle(WorkspaceApplyButtonStyle(prominent: isOnly))
-                    .disabled(isBusy || !canApply || (lines ?? []).isEmpty)
+                    .disabled(isBusy || !canApply || (!edit.isDeletion && (lines ?? []).isEmpty))
                     .help(canApply ? "" : Self.cannotApplyHelp)
             }
             .controlSize(.small)

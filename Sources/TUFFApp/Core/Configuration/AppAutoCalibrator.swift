@@ -2,6 +2,9 @@ import Foundation
 import TUFFInferenceTypes
 import TUFFModelCatalog
 import TUFFModelMetadata
+#if os(macOS)
+import IOKit.ps
+#endif
 
 /// Bounded local probes use an ordinary text request with no tools, attachments,
 /// history or saved chat. Heavy streaming exits early instead of spending many
@@ -9,6 +12,18 @@ import TUFFModelMetadata
 public enum AppAutoCalibrator {
     static let maximumSeconds: TimeInterval = 15
     static let maximumCandidates = 3
+
+    /// True while this Mac is running on battery power.
+    public static func isOnBatteryPower() -> Bool {
+        #if os(macOS)
+        guard let type = IOPSGetProvidingPowerSourceType(nil)?.takeUnretainedValue() as String? else {
+            return false
+        }
+        return type == kIOPMBatteryPowerKey
+        #else
+        return false
+        #endif
+    }
 
     /// A smaller expert cache can pay for more resident projections. Comparing
     /// caches while freezing projection residency misses that useful tradeoff.

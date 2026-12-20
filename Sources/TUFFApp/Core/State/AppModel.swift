@@ -119,9 +119,22 @@ public final class AppModel {
     /// loads on this Mac. Enabled whenever settings persistence is active;
     /// tests can override it directly.
     @ObservationIgnored var autoCalibratesOnFirstLoad = false
+    /// Runs the hidden out-of-history auto-title prompt. Enabled whenever
+    /// settings persistence is active so unit test mock clients aren't hit by
+    /// unsolicited title requests; tests can override it directly.
+    @ObservationIgnored var autoTitleGenerationEnabled = false
     /// Optional injectable hooks so unit tests can verify one-time calibration
     /// gating without touching the user's Application Support directory.
     @ObservationIgnored var autoCalibrationLayoutProvider: ((URL) -> ModelWeightLayoutSummary?)?
+    /// Shown when an uncalibrated model skipped the 15-second Auto tune
+    /// (because the Mac was on battery or loading for a message).
+    public struct AutoTuneOffer: Equatable, Sendable {
+        public let onBattery: Bool
+        public init(onBattery: Bool) { self.onBattery = onBattery }
+    }
+    public private(set) var autoTuneOffer: AutoTuneOffer?
+
+    @ObservationIgnored var autoCalibrationIsOnBattery: @Sendable () -> Bool = AppAutoCalibrator.isOnBatteryPower
     @ObservationIgnored var autoCalibrationIsCalibrated: @Sendable (String) -> Bool = AppAutoPerformanceRecords.isCalibrated
     @ObservationIgnored var autoCalibrationMarkCalibrated: @Sendable (String) -> Void = AppAutoPerformanceRecords.markCalibrated
     @ObservationIgnored var autoCalibrationRecord: @Sendable (String, InferencePlanObservation) -> Void = AppAutoPerformanceRecords.record
@@ -478,11 +491,15 @@ public final class AppModel {
         let conversationID: UUID
         let runtimeKey: AppLoadedRuntimeKey
         let modelProfileKey: String
+        let modelDirectoryURL: URL
+        let maxContextTokens: Int
         let scopedClient: any AppInferenceClient
+        let titleClientOverride: (any AppInferenceClient)?
         let cancellation = AppAnswerCancellation()
         var task: Task<Void, Never>?
         var currentGenerationThinking = ""
         var hasHandledTerminalEvent = false
+        var terminalSubagentStatus: AppSubagentStatus = .finished
         var cancellationPending = false
         var observationStart: AppAutoObservationWindow?
         var phase: AppGenerationPhase = .prefill
@@ -493,11 +510,16 @@ public final class AppModel {
         var preparingToolCallPlaceholderID: String?
 
         init(conversationID: UUID, runtimeKey: AppLoadedRuntimeKey,
-             modelProfileKey: String, scopedClient: any AppInferenceClient) {
+             modelProfileKey: String, modelDirectoryURL: URL,
+             maxContextTokens: Int, scopedClient: any AppInferenceClient,
+             titleClientOverride: (any AppInferenceClient)? = nil) {
             self.conversationID = conversationID
             self.runtimeKey = runtimeKey
             self.modelProfileKey = modelProfileKey
+            self.modelDirectoryURL = modelDirectoryURL
+            self.maxContextTokens = maxContextTokens
             self.scopedClient = scopedClient
+            self.titleClientOverride = titleClientOverride
         }
     }
     private var activeAnswerRuns: [UUID: ActiveAnswerRun] = [:]
@@ -577,7 +599,8 @@ public final class AppModel {
                 providerStore: AppRemoteProviderStore? = nil,
                 networkStatus: AppNetworkStatus? = nil,
                 deletionCleanup: AppModelDeletionCleanup? = nil,
-                mtpInstaller: (any AppMTPHeadInstallerClient)? = nil) {
+                mtpInstaller: (any AppMTPHeadInstallerClient)? = nil,
+                mcpServers: AppMCPServers? = nil) {
         let directory = (modelDirectory ?? AppModelLocation.defaultURL()).standardizedFileURL
         let installETAClock = SuspendingClock()
         let settingsProfileKey = installer.descriptor.settingsProfileKey
@@ -622,6 +645,16 @@ public final class AppModel {
         // pass an installer of their own.
         self.mtpInstaller = mtpInstaller ?? (settingsPersistenceEnabled ? RepackMTPHeadInstallerClient() : nil)
         self.deletionCleanup = deletionCleanup ?? (settingsPersistenceEnabled ? .standard : .none)
+        let resolvedMCP: AppMCPServers
+        if let mcpServers {
+            resolvedMCP = mcpServers
+        } else if settingsPersistenceEnabled {
+            resolvedMCP = AppMCPServers(configURL: AppMCPServers.defaultConfigURL())
+        } else {
+            resolvedMCP = AppMCPServers(configURL: nil)
+        }
+        self.mcpServers = resolvedMCP
+        self.mcpSnapshot = resolvedMCP.snapshot
         self.memorySampler = memorySampler
         self.attachmentStore = attachmentStore
         self.isVisionRuntimeSupported = visionRuntimeSupported
@@ -650,6 +683,7 @@ public final class AppModel {
         self.automaticMemory = modelSettings.automaticMemory
         self.automaticMemoryProfile = modelSettings.automaticMemoryProfile
         self.autoCalibratesOnFirstLoad = settingsPersistenceEnabled
+        self.autoTitleGenerationEnabled = settingsPersistenceEnabled
         self.maxContextTokens = modelSettings.contextTokens
         self.temperature = modelSettings.temperature
         self.topKEnabled = modelSettings.topKEnabled
@@ -674,6 +708,11 @@ public final class AppModel {
         self.settingsStore.zoomLevel = settings.zoomLevel
         self.settingsStore.bypassModelRestrictions = settings.bypassModelRestrictions
         self.settingsStore.webSearchEnabled = settings.webSearchEnabled
+        self.settingsStore.mcpEnabled = settings.mcpEnabled
+        self.settingsStore.subagentEnabled = settings.subagentEnabled
+        self.settingsStore.crossChatContextEnabled = settings.crossChatContextEnabled
+        self.settingsStore.titleGenerationTiming = settings.titleGenerationTiming
+        self.settingsStore.titleGenerationModelID = settings.titleGenerationModelID
         self.settingsStore.pauseWebSearchWhenOffline = settings.pauseWebSearchWhenOffline
         self.settingsStore.runWebInSandbox = settings.runWebInSandbox
         self.settingsStore.runFilesInSandbox = settings.runFilesInSandbox
@@ -767,6 +806,10 @@ public final class AppModel {
             source.resume()
         }
         #endif
+        resolvedMCP.setApprovalHandler { [weak self] request in
+            guard let self else { return .deny }
+            return await self.requestMCPApproval(request)
+        }
     }
 
     public static let appleModelID = "apple.on-device"
@@ -931,6 +974,7 @@ public final class AppModel {
     /// left alone — only the loaded runtime and the active directory change.
     public func selectModel(_ coordinator: ModelInstallCoordinator) {
         guard canSelectModel(coordinator) else { return }
+        autoTuneOffer = nil
         // An existing chat carries on through the new model. History is stored
         // as turns and re-rendered in the destination's prompt format on the
         // next submission, so nothing has to be replayed in the old dialect.
@@ -1114,7 +1158,12 @@ public final class AppModel {
         guard conversationStore.conversations.contains(where: { $0.id == record.id }) else {
             return false
         }
+        if isDelegatedChildActive(record.id) { return false }
         if isRunning {
+            let children = conversationStore.children(of: record.id)
+            if children.contains(where: { activeAnswerRuns[$0.id] != nil || $0.id == conversationStore.selectedConversationID }) {
+                return false
+            }
             return activeAnswerRuns[record.id] == nil
                 && record.id != conversationStore.selectedConversationID
         }
@@ -1208,8 +1257,18 @@ public final class AppModel {
     private var runsBlockSelectionChange: Bool {
         client is any AppPooledInferenceClient ? isSelectedConversationRunning : isRunning
     }
+    private func isDelegatedChildActive(_ id: UUID) -> Bool {
+        guard let record = conversationStore.conversations.first(where: { $0.id == id }),
+              record.isSubagent else { return false }
+        return record.subagentStatus == .running
+            || record.subagentStatus == .queued
+            || record.subagentStatus == .waiting
+    }
+
     public var isSelectedConversationRunning: Bool {
-        conversationStore.selectedConversationID.map { activeAnswerRuns[$0] != nil } ?? false
+        conversationStore.selectedConversationID.map {
+            activeAnswerRuns[$0] != nil || isDelegatedChildActive($0)
+        } ?? false
     }
 
     public var isModelAvailable: Bool {
@@ -1541,7 +1600,7 @@ public final class AppModel {
         // it is in flight sent a request without those images and then landed
         // them on the next message instead.
         let selectedID = conversationStore.selectedConversationID
-        let selectedAlreadyRunning = selectedID.map { activeAnswerRuns[$0] != nil } ?? false
+        let selectedAlreadyRunning = isSelectedConversationRunning
         let requestedRuntime = currentRuntimeKey
         let admissionCompatible = activeAnswerRuns.count < 4
             && (activeAnswerRuns.isEmpty || client is any AppSessionInferenceClient)
@@ -1567,7 +1626,7 @@ public final class AppModel {
     /// A submission can start immediately against a ready runtime or begin the
     /// selected model's normal load and run once that same load reaches ready.
     public var canSubmit: Bool {
-        guard hasComposedInput, !runsAfterCurrentLoad,
+        guard hasComposedInput, !runsAfterCurrentLoad, !isSelectedConversationRunning,
               !(conversationStore.selectedConversationID.map { sessionCleanups[$0] != nil } ?? false)
         else { return false }
         return canRun || canLoadModel
@@ -2229,7 +2288,21 @@ public final class AppModel {
 
     public func tuneAutomaticMemory() {
         guard canTuneAutomaticMemory else { return }
+        autoTuneOffer = nil
         beginLoad(calibrate: true, automaticCalibration: false)
+    }
+
+    public func runAutoTuneOffer() {
+        tuneAutomaticMemory()
+    }
+
+    public func dismissAutoTuneOffer() {
+        autoTuneOffer = nil
+    }
+
+    private func setAutoTuneOffer(_ offer: AutoTuneOffer?, generation: UInt64) {
+        guard generation == loadGeneration else { return }
+        autoTuneOffer = offer
     }
 
     public var canTuneAutomaticMemory: Bool {
@@ -2268,6 +2341,8 @@ public final class AppModel {
             engineIdentity: (client as? any AppInferenceEngineReporting)?.currentEngineIdentity) }
         if calibration != nil && baseline != nil { toolStore.inferenceActivity.set(true) }
         let isCalibrated = autoCalibrationIsCalibrated
+        let isOnBattery = autoCalibrationIsOnBattery
+        let deferAutoCalibration = runsAfterCurrentLoad
         let markCalibrated = autoCalibrationMarkCalibrated
         let recordCalibration = autoCalibrationRecord
         let calibrationObservations = autoCalibrationObservations
@@ -2362,7 +2437,16 @@ public final class AppModel {
                             await self?.applyLoadState(.ready(modelDirectory: directory, loadSeconds: seconds),
                                                        generation: generation, sequence: readySequence)
                         }
+                    } else if automaticCalibration && (deferAutoCalibration || isOnBattery()) {
+                        // Never stall a user's message or drain battery with an
+                        // unasked 15-second probe: finish loading and ask instead.
+                        let readySequence = emitted.withLock { $0 += 1; return $0 }
+                        let seconds = deferredReadySeconds.withLock { $0 }
+                        await self?.applyLoadState(.ready(modelDirectory: directory, loadSeconds: seconds),
+                                                   generation: generation, sequence: readySequence)
+                        await self?.setAutoTuneOffer(AutoTuneOffer(onBattery: isOnBattery()), generation: generation)
                     } else {
+                        await self?.setAutoTuneOffer(nil, generation: generation)
                         let tuningSequence = emitted.withLock { $0 += 1; return $0 }
                         await self?.applyLoadState(.loading(.calibratingAuto), generation: generation, sequence: tuningSequence)
                         // Record only the resolved identity once tuning starts
@@ -3062,6 +3146,11 @@ public final class AppModel {
             settingsStore.zoomLevel = settings.zoomLevel
             settingsStore.bypassModelRestrictions = settings.bypassModelRestrictions
             settingsStore.webSearchEnabled = settings.webSearchEnabled
+            settingsStore.mcpEnabled = settings.mcpEnabled
+            settingsStore.subagentEnabled = settings.subagentEnabled
+            settingsStore.crossChatContextEnabled = settings.crossChatContextEnabled
+            settingsStore.titleGenerationTiming = settings.titleGenerationTiming
+            settingsStore.titleGenerationModelID = settings.titleGenerationModelID
             settingsStore.pauseWebSearchWhenOffline = settings.pauseWebSearchWhenOffline
             settingsStore.runWebInSandbox = settings.runWebInSandbox
             settingsStore.runFilesInSandbox = settings.runFilesInSandbox
@@ -3213,6 +3302,11 @@ public final class AppModel {
         settings.zoomLevel = zoomLevel
         settings.bypassModelRestrictions = bypassModelRestrictions
         settings.webSearchEnabled = settingsStore.webSearchEnabled
+        settings.mcpEnabled = settingsStore.mcpEnabled
+        settings.subagentEnabled = settingsStore.subagentEnabled
+        settings.crossChatContextEnabled = settingsStore.crossChatContextEnabled
+        settings.titleGenerationTiming = settingsStore.titleGenerationTiming
+        settings.titleGenerationModelID = settingsStore.titleGenerationModelID
         settings.pauseWebSearchWhenOffline = settingsStore.pauseWebSearchWhenOffline
         settings.runWebInSandbox = settingsStore.runWebInSandbox
         settings.runFilesInSandbox = settingsStore.runFilesInSandbox
@@ -3504,6 +3598,7 @@ public final class AppModel {
         }
         var request: AppGenerationRequest
         let capabilities = effectiveChatCapabilities
+        mcpSnapshot = mcpServers.snapshot
         do {
             request = try makeRequest(capabilities: capabilities)
         } catch let appError as AppInferenceError {
@@ -3593,8 +3688,11 @@ public final class AppModel {
         request.conversationKey = conversationStore.selectedConversationID?.uuidString
         let firstSourceID = conversationStore.nextSourceID
         let userText = promptText
+        let selectedRecord = conversationStore.selectedConversation
         let hasLocalContext = !outputDocumentAttachments.isEmpty || !retained.isEmpty
             || conversation.contains { !$0.documents.isEmpty || !$0.images.isEmpty }
+            || selectedRecord?.inheritedLocalContext == true
+        let hasInheritedWebContent = selectedRecord?.inheritedWebContent == true
         if sentPromptBehavior == .clear {
             promptText = ""
             documentAttachments.removeAll()
@@ -3610,12 +3708,19 @@ public final class AppModel {
         }
 
         let scopedClient: any AppInferenceClient
+        var titleClientOverride: (any AppInferenceClient)?
         if isAppleSelected {
-            scopedClient = AppleInferenceClient(kind: selectedAppleModel ?? .onDevice)
+            let kind = selectedAppleModel ?? .onDevice
+            scopedClient = AppleInferenceClient(kind: kind)
+            titleClientOverride = AppleInferenceClient(kind: kind)
         } else if let remote = selectedRemoteModel, let provider = selectedRemoteProvider {
+            let providerClient = providerStore.client(for: provider)
             scopedClient = RemoteInferenceClient(
-                client: providerStore.client(for: provider), model: remote.modelID,
+                client: providerClient, model: remote.modelID,
                 maxTokens: nil, reasoning: remoteReasoningEffort.map(RemoteReasoning.effort) ?? .providerDefault)
+            titleClientOverride = RemoteInferenceClient(
+                client: providerClient, model: remote.modelID,
+                maxTokens: 32, reasoning: .providerDefault)
         } else if let sessionClient = client as? any AppSessionInferenceClient {
             scopedClient = sessionClient.scopedSession(conversationStore.sessionID(for: conversationID))
         } else {
@@ -3624,9 +3729,32 @@ public final class AppModel {
         let answerRun = ActiveAnswerRun(
             conversationID: conversationID, runtimeKey: runRuntimeKey,
             modelProfileKey: selectedProviderKey,
-            scopedClient: scopedClient)
+            modelDirectoryURL: URL(fileURLWithPath: modelPathText),
+            maxContextTokens: effectiveMaxContextTokens,
+            scopedClient: scopedClient,
+            titleClientOverride: titleClientOverride)
+        if let selected = conversationStore.selectedConversation, selected.isSubagent {
+            conversationStore.setSubagentStatus(.running, for: selected.id)
+        }
         activeAnswerRuns[conversationID] = answerRun
         runState = .running
+        if titleGenerationTiming == .beforeFirstReply,
+           let record = conversationStore.conversations.first(where: { $0.id == conversationID }),
+           !record.isSubagent,
+           record.turns.count == 1,
+           let firstPrompt = record.turns.first?.prompt,
+           !firstPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           record.title == AppConversationStore.automaticTitle(for: firstPrompt) {
+            scheduleHiddenTitleGeneration(
+                conversationID: conversationID,
+                prompt: firstPrompt,
+                expectedTitle: record.title,
+                chatClient: scopedClient,
+                titleClientOverride: titleClientOverride,
+                chatRequestModelDirectory: answerRun.modelDirectoryURL,
+                chatMaxContextTokens: answerRun.maxContextTokens,
+                chatRuntimeOptions: runtimeOptions)
+        }
         let webInSandbox = settingsStore.runWebInSandbox
         #if os(macOS)
         // After an idle stop or a failed start the sandbox is started again
@@ -3637,13 +3765,46 @@ public final class AppModel {
         let workspace = codingWorkspacePath
         let reviewEdits = codingEditMode == .review
         var toolLimits = AppToolLimits.standard
-        if capabilities.fileWrite || capabilities.command { toolLimits.maximumToolRounds = 12 }
-        let runner = AppAnswerRunner(
+        if capabilities.fileWrite || capabilities.command || capabilities.mcp || capabilities.subagent {
+            toolLimits.maximumToolRounds = 12
+        }
+        let mcpServers = mcpServers
+        let baseRunner = AppAnswerRunner(
             client: scopedClient,
             toolbox: toolStore.makeToolbox(provider: settingsStore.searchProvider, limits: toolLimits,
                                        webInSandbox: webInSandbox, workspace: workspace,
                                        workspaceWrite: capabilities.fileWrite && !reviewEdits, commandNetwork: capabilities.commandNetwork,
                                        wholeMacSearch: workspace == "/",
+                                       crossChat: { [weak self] call in
+                guard capabilities.crossChatContext else {
+                    throw AppToolValidationError("Cross-chat context is disabled for this chat.")
+                }
+                return try await MainActor.run {
+                    guard let self, self.effectiveChatCapabilities.crossChatContext else {
+                        throw AppToolValidationError("Cross-chat context was turned off.")
+                    }
+                    switch call {
+                    case .listChats(let limit):
+                        return self.conversationStore.listOtherChats(excluding: conversationID, limit: limit)
+                    case .searchChats(let query, let limit):
+                        return self.conversationStore.searchOtherChats(query: query, excluding: conversationID, limit: limit)
+                    case .readChat(let id, let turnLimit):
+                        return self.conversationStore.readOtherChat(id: id, excluding: conversationID, turnLimit: turnLimit)
+                    default:
+                        throw AppToolValidationError("Unsupported cross-chat call.")
+                    }
+                }
+            },
+                                       mcpTools: capabilities.mcp ? mcpServers.snapshot.enabledTools : [],
+                                       callMCP: { tool, arguments, hasWebContent in
+                guard capabilities.mcp else {
+                    throw AppMCPError.disabled("MCP tools are turned off for this chat.")
+                }
+                return try await mcpServers.call(
+                    tool.exposedName, arguments: arguments,
+                    webContentPresent: hasWebContent,
+                    conversationID: conversationID)
+            },
                                        reviewCoding: { [weak self] call in
                 guard reviewEdits else { return nil }
                 guard let self, let workspace else {
@@ -3661,7 +3822,7 @@ public final class AppModel {
                     let current = self.effectiveChatCapabilities
                     switch call {
                     case .listFiles, .readFile: return current.workspaceRead
-                    case .writeFile, .editFile: return current.fileWrite && self.codingEditMode == (reviewEdits ? .review : .immediate)
+                    case .writeFile, .editFile, .deleteFile: return current.fileWrite && self.codingEditMode == (reviewEdits ? .review : .immediate)
                     case .runCommand:
                         return current.command && (!capabilities.fileWrite
                             || current.fileWrite && self.codingEditMode == (reviewEdits ? .review : .immediate))
@@ -3671,6 +3832,40 @@ public final class AppModel {
                     }
                 }
             }), limits: toolLimits)
+        let subagentModelKey = selectedProviderKey
+        let subagentHooks = AppSubagentPersistenceHooks(
+            onStart: { [weak self] task, inheritedLocal, inheritedWeb in
+                await MainActor.run {
+                    guard let self else { return nil }
+                    var childCaps = capabilities
+                    childCaps.subagent = false
+                    return self.conversationStore.createSubagentConversation(
+                        parentID: conversationID,
+                        task: task,
+                        modelID: subagentModelKey,
+                        capabilities: childCaps,
+                        inheritedLocalContext: inheritedLocal,
+                        inheritedWebContent: inheritedWeb)
+                }
+            },
+            onUpdate: { [weak self] childID, status, text, thinking, rounds, sources in
+                await MainActor.run {
+                    self?.conversationStore.updateSubagentTurn(
+                        childID: childID, status: status, response: text,
+                        thinking: thinking, toolRounds: rounds, sources: sources)
+                }
+            },
+            onFinish: { [weak self] childID, status, report, thinking, rounds, sources in
+                await MainActor.run {
+                    self?.conversationStore.updateSubagentTurn(
+                        childID: childID, status: status, response: report,
+                        thinking: thinking, toolRounds: rounds, sources: sources)
+                }
+            })
+        let runner = capabilities.subagent
+            ? AppSubagent.attach(to: baseRunner, request: request, capabilities: capabilities,
+                                 persistence: subagentHooks)
+            : baseRunner
         let activity = toolStore.inferenceActivity
         activity.set(true)
         answerRun.observationStart = .begin()
@@ -3680,7 +3875,9 @@ public final class AppModel {
             let model = self
             await runner.run(answerRequest, capabilities: capabilities,
                              firstSourceID: firstSourceID, userText: userText,
-                             hasLocalContext: hasLocalContext, cancellation: cancellation) { [weak model] event in
+                             hasLocalContext: hasLocalContext,
+                             hasWebContent: hasInheritedWebContent,
+                             cancellation: cancellation) { [weak model] event in
                 await model?.apply(answer: event, for: conversationID)
             }
             // The terminal event clears activity on the main actor. Clearing
@@ -3705,6 +3902,16 @@ public final class AppModel {
         isCancellationPending = true
         run.cancellation.cancel()
         run.scopedClient.cancel()
+        // Cancel any running child sub-agent tasks belonging to this parent.
+        for child in conversationStore.children(of: conversationID) {
+            if let childRun = activeAnswerRuns[child.id] {
+                childRun.cancellationPending = true
+                childRun.cancellation.cancel()
+                childRun.scopedClient.cancel()
+            } else if child.subagentStatus == .running || child.subagentStatus == .queued {
+                conversationStore.setSubagentStatus(.cancelled, for: child.id)
+            }
+        }
     }
 
     /// What the model reads for the message being composed: attached files
@@ -3983,7 +4190,8 @@ public final class AppModel {
                 maxNewTokens: AnthropicWire.defaultMaxTokens,
                 maxContextTokens: Self.remoteContextTokens,
                 temperature: 1, topK: nil, topP: nil,
-                tools: AppToolCatalog.definitions(for: capabilities),
+                tools: AppToolCatalog.definitions(for: capabilities,
+                                                  mcpTools: capabilities.mcp ? mcpServers.snapshot.enabledTools : []),
                 conversationKey: conversationStore.selectedConversationID?.uuidString)
         }
         var request = AppGenerationRequest(
@@ -4013,9 +4221,11 @@ public final class AppModel {
             runtimeOptions: effective.options(
                 prefillEnabled: runtimeOptions.prefillEnabled,
                 prefillChunkTokens: runtimeOptions.prefillChunkTokens),
-            tools: AppToolCatalog.definitions(for: capabilities),
+            tools: AppToolCatalog.definitions(for: capabilities,
+                                              mcpTools: capabilities.mcp ? mcpServers.snapshot.enabledTools : []),
             conversationKey: conversationStore.selectedConversationID?.uuidString,
             preservesFullHistory: automaticMemory)
+        request.baseSystemPrompt = effectiveSystemPrompt ?? ""
         request.automaticSpeculation = fasterReplies
         try request.validate(requireModelDirectory: true)
         return request
@@ -4146,6 +4356,7 @@ public final class AppModel {
     private func finishSuccessfully(_ diagnostics: AppDiagnostics) {
         guard let run = handlingAnswerRun, !run.hasHandledTerminalEvent else { return }
         run.hasHandledTerminalEvent = true
+        run.terminalSubagentStatus = .finished
         materializeServiceTranscript()
         if run.conversationID == conversationStore.selectedConversationID {
             self.diagnostics = diagnostics
@@ -4174,6 +4385,7 @@ public final class AppModel {
     private func finishCancelled(_ diagnostics: AppDiagnostics) {
         guard let run = handlingAnswerRun, !run.hasHandledTerminalEvent else { return }
         run.hasHandledTerminalEvent = true
+        run.terminalSubagentStatus = .cancelled
         materializeServiceTranscript()
         if run.conversationID == conversationStore.selectedConversationID {
             self.diagnostics = diagnostics
@@ -4193,6 +4405,7 @@ public final class AppModel {
     private func finishWithError(_ appError: AppInferenceError) {
         guard let run = handlingAnswerRun, !run.hasHandledTerminalEvent else { return }
         run.hasHandledTerminalEvent = true
+        run.terminalSubagentStatus = .failed
         if appError.isEngineTransportFailure, loadedRuntimeKey == run.runtimeKey {
             loadedRuntimeKey = nil
             loadState = .notLoaded
@@ -4204,11 +4417,37 @@ public final class AppModel {
 
     private func finishTerminalRun() {
         guard let conversationID = handlingAnswerConversationID else { return }
-        activeAnswerRuns.removeValue(forKey: conversationID)
+        let completedRun = activeAnswerRuns.removeValue(forKey: conversationID)
+        if let completedRun,
+           let record = conversationStore.conversations.first(where: { $0.id == conversationID }) {
+            if record.isSubagent {
+                conversationStore.setSubagentStatus(completedRun.terminalSubagentStatus, for: conversationID)
+            } else if completedRun.terminalSubagentStatus == .finished {
+                conversationStore.setSidebarState(.done, for: conversationID)
+            }
+        }
         runState = activeAnswerRuns.isEmpty ? .idle : .running
         if activeAnswerRuns.isEmpty { toolStore.inferenceActivity.set(false) }
         if activeAnswerRuns.isEmpty, AppAutoMemoryPressureMonitor.shared.snapshot.pressure != .normal {
             reclaimIdleConversationSessions()
+        }
+        if let completedRun, completedRun.terminalSubagentStatus == .finished,
+           let record = conversationStore.conversations.first(where: { $0.id == conversationID }),
+           !record.isSubagent,
+           record.turns.count == 1,
+           titleGenerationTiming == .afterFirstReply,
+           let firstPrompt = record.turns.first?.prompt,
+           !firstPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           record.title == AppConversationStore.automaticTitle(for: firstPrompt) {
+            scheduleHiddenTitleGeneration(
+                conversationID: conversationID,
+                prompt: firstPrompt,
+                expectedTitle: record.title,
+                chatClient: completedRun.scopedClient,
+                titleClientOverride: completedRun.titleClientOverride,
+                chatRequestModelDirectory: completedRun.modelDirectoryURL,
+                chatMaxContextTokens: completedRun.maxContextTokens,
+                chatRuntimeOptions: runtimeOptions)
         }
         restoreSelectedRunPresentation()
         // Auto learns from every answer, but its next plan waits for the next
@@ -4239,7 +4478,10 @@ public final class AppModel {
             workspaceRead: workspace,
             fileWrite: workspace && codingEditMode != .readOnly,
             command: commands,
-            commandNetwork: commands && settingsStore.codingNetworkEnabled)
+            commandNetwork: commands && settingsStore.codingNetworkEnabled,
+            mcp: settingsStore.mcpEnabled && !mcpServers.definitions.isEmpty,
+            subagent: settingsStore.subagentEnabled && conversationStore.selectedConversation?.isSubagent != true,
+            crossChatContext: settingsStore.crossChatContextEnabled)
     }
 
     public var toolSupport: AppToolSupport {
@@ -4397,6 +4639,182 @@ public final class AppModel {
         }
     }
 
+    public var mcpEnabled: Bool {
+        get { settingsStore.mcpEnabled }
+        set {
+            guard settingsStore.mcpEnabled != newValue else { return }
+            settingsStore.mcpEnabled = newValue
+            persistSettings()
+        }
+    }
+
+    public var subagentEnabled: Bool {
+        get { settingsStore.subagentEnabled }
+        set {
+            guard settingsStore.subagentEnabled != newValue else { return }
+            settingsStore.subagentEnabled = newValue
+            persistSettings()
+        }
+    }
+
+    public var crossChatContextEnabled: Bool {
+        get { settingsStore.crossChatContextEnabled }
+        set {
+            guard settingsStore.crossChatContextEnabled != newValue else { return }
+            settingsStore.crossChatContextEnabled = newValue
+            persistSettings()
+        }
+    }
+
+    public var titleGenerationTiming: AppTitleGenerationTiming {
+        get { settingsStore.titleGenerationTiming }
+        set {
+            guard settingsStore.titleGenerationTiming != newValue else { return }
+            settingsStore.titleGenerationTiming = newValue
+            persistSettings()
+        }
+    }
+
+    public var titleGenerationModelID: String {
+        get { settingsStore.titleGenerationModelID }
+        set {
+            guard settingsStore.titleGenerationModelID != newValue else { return }
+            settingsStore.titleGenerationModelID = newValue
+            persistSettings()
+        }
+    }
+
+    /// Options for the auto-title model picker. Empty string means same as chat.
+    /// Only lists options that run without unloading or switching the active local model.
+    public var titleGenerationModelOptions: [(id: String, label: String)] {
+        var options: [(id: String, label: String)] = [("", "Same as chat")]
+        if availableAppleModels.contains(.onDevice) {
+            options.append((AppleModelKind.onDevice.rawValue, AppleModelKind.onDevice.name))
+        }
+        return options
+    }
+
+    private func scheduleHiddenTitleGeneration(
+        conversationID: UUID,
+        prompt: String,
+        expectedTitle: String,
+        chatClient: any AppInferenceClient,
+        titleClientOverride: (any AppInferenceClient)? = nil,
+        chatRequestModelDirectory: URL,
+        chatMaxContextTokens: Int,
+        chatRuntimeOptions: AppRuntimeOptions
+    ) {
+        guard autoTitleGenerationEnabled else { return }
+        let configuredModel = titleGenerationModelID
+        let snippet = String(prompt.trimmingCharacters(in: .whitespacesAndNewlines).prefix(400))
+        let titlePrompt = """
+            Write a very short title (2 to 4 words, max 15 characters) summarizing this chat message. \
+            Reply with ONLY the title. No quotes, no markdown, no period.
+
+            \(snippet)
+            """
+        let targetClient: any AppInferenceClient
+        var ephemeralSessionClient: (any AppSessionInferenceClient)?
+        var ephemeralSessionID: UUID?
+        if configuredModel == AppleModelKind.onDevice.rawValue, availableAppleModels.contains(.onDevice) {
+            targetClient = AppleInferenceClient(kind: .onDevice)
+        } else if let titleClientOverride {
+            // Fresh client instance avoids generationInFlight races with Apple/remote answers.
+            targetClient = titleClientOverride
+        } else if chatClient is AppleInferenceClient || chatClient is RemoteInferenceClient {
+            targetClient = chatClient
+        } else if let sessionClient = client as? any AppSessionInferenceClient {
+            let sid = UUID()
+            targetClient = sessionClient.scopedSession(sid)
+            ephemeralSessionClient = sessionClient
+            ephemeralSessionID = sid
+        } else {
+            targetClient = chatClient
+        }
+        let req = AppGenerationRequest(
+            modelDirectory: chatRequestModelDirectory,
+            prompt: titlePrompt,
+            systemPrompt: "You generate ultra-short chat titles. Reply with only the title.",
+            history: [],
+            maxNewTokens: 24,
+            maxContextTokens: chatMaxContextTokens,
+            reasoning: .off,
+            temperature: 0.2,
+            topK: 40,
+            topP: 0.9,
+            runtimeOptions: chatRuntimeOptions,
+            tools: [],
+            currentRounds: [],
+            conversationKey: nil)
+        let cleanupClient = ephemeralSessionClient
+        let cleanupSessionID = ephemeralSessionID
+        Task { @MainActor [weak self] in
+            defer {
+                if let cleanupClient, let cleanupSessionID {
+                    Task { try? await cleanupClient.endSession(cleanupSessionID, requestID: UUID()) }
+                }
+            }
+            var raw = ""
+            do {
+                for try await event in targetClient.generate(req) {
+                    if Task.isCancelled { return }
+                    switch event {
+                    case .token(let tokenEvent):
+                        raw += tokenEvent.textDelta
+                    case .finished, .cancelled, .failed:
+                        break
+                    default:
+                        break
+                    }
+                    if raw.count >= 120 { break }
+                }
+            } catch {
+                return
+            }
+            guard let self,
+                  let title = AppConversationStore.sanitizedGeneratedTitle(raw, maxLength: 20),
+                  let current = self.conversationStore.conversations.first(where: { $0.id == conversationID }),
+                  current.title == expectedTitle else { return }
+            self.conversationStore.renameConversation(id: conversationID, title: title)
+        }
+    }
+
+    // MARK: - Sidebar state
+
+    public func isConversationRunningDirectly(_ id: UUID) -> Bool {
+        activeAnswerRuns[id] != nil
+    }
+
+    public func isConversationWaitingForApproval(_ id: UUID) -> Bool {
+        mcpApprovalConversationID == id
+    }
+
+    public func isConversationWorking(_ id: UUID) -> Bool {
+        if activeAnswerRuns[id] != nil { return true }
+        return conversationStore.children(of: id).contains {
+            activeAnswerRuns[$0.id] != nil || $0.subagentStatus == .running || $0.subagentStatus == .queued
+        }
+    }
+
+    public func sidebarSection(for record: AppConversationRecord) -> AppConversationSidebarState {
+        if isConversationWorking(record.id) { return .working }
+        return record.sidebarState == .done ? .done : .settled
+    }
+
+    public func setSidebarState(_ state: AppConversationSidebarState, for record: AppConversationRecord) {
+        conversationStore.setSidebarState(state, for: record.id)
+    }
+
+    public func openParent(of record: AppConversationRecord) {
+        guard let parent = conversationStore.parent(of: record.id) else { return }
+        selectConversation(parent)
+    }
+
+    public func openConversation(id: UUID) {
+        guard let target = conversationStore.conversations.first(where: { $0.id == id }) else { return }
+        selectConversation(target)
+    }
+
     public var fileSearchEnabled: Bool {
         get { settingsStore.fileSearchEnabled }
         set {
@@ -4497,6 +4915,8 @@ public final class AppModel {
             result = try review.propose(root: root, path: path, with: content)
         case .editFile(let path, let old, let new):
             result = try review.propose(root: root, path: path, replacing: old, with: new)
+        case .deleteFile(let path):
+            result = try review.proposeDelete(root: root, path: path)
         default:
             return nil
         }
@@ -4521,6 +4941,92 @@ public final class AppModel {
             settingsStore.searchProvider = newValue
             persistSettings()
         }
+    }
+
+    public private(set) var mcpSnapshot = AppMCPConfigurationSnapshot.empty
+    public var mcpApprovalRequest: AppMCPApprovalRequest?
+    public private(set) var mcpApprovalConversationID: UUID?
+    private struct PendingMCPApproval {
+        let request: AppMCPApprovalRequest
+        let conversationID: UUID?
+        let continuation: CheckedContinuation<AppMCPApprovalDecision, Never>
+    }
+    private var mcpApprovalQueue: [PendingMCPApproval] = []
+    private var mcpApprovalContinuation: CheckedContinuation<AppMCPApprovalDecision, Never>?
+    public let mcpServers: AppMCPServers
+
+    public func refreshMCPServers() async {
+        await mcpServers.refresh()
+        mcpSnapshot = mcpServers.snapshot
+    }
+
+    public func setMCPServerEnabled(_ name: String, enabled: Bool) async {
+        await mcpServers.setServerEnabled(name, enabled: enabled)
+        mcpSnapshot = mcpServers.snapshot
+    }
+
+    public func setMCPToolEnabled(_ exposedName: String, enabled: Bool) {
+        mcpServers.setToolEnabled(exposedName, enabled: enabled)
+        mcpSnapshot = mcpServers.snapshot
+    }
+
+    public func revokeMCPPermissions() {
+        mcpServers.revokeAllPermissions()
+        mcpSnapshot = mcpServers.snapshot
+    }
+
+    public func answerMCPApproval(_ decision: AppMCPApprovalDecision) {
+        guard let continuation = mcpApprovalContinuation else { return }
+        mcpApprovalContinuation = nil
+        mcpApprovalRequest = nil
+        mcpApprovalConversationID = nil
+        continuation.resume(returning: decision)
+        presentNextMCPApprovalIfNeeded()
+    }
+
+    private func presentNextMCPApprovalIfNeeded() {
+        guard mcpApprovalContinuation == nil, !mcpApprovalQueue.isEmpty else { return }
+        let next = mcpApprovalQueue.removeFirst()
+        mcpApprovalContinuation = next.continuation
+        mcpApprovalRequest = next.request
+        mcpApprovalConversationID = next.conversationID
+    }
+
+    public func requestMCPApproval(_ request: AppMCPApprovalRequest,
+                                   conversationID: UUID? = nil) async -> AppMCPApprovalDecision {
+        let resolvedConversationID = conversationID ?? request.conversationID
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: .deny)
+                    return
+                }
+                if mcpApprovalContinuation == nil {
+                    mcpApprovalContinuation = continuation
+                    mcpApprovalRequest = request
+                    mcpApprovalConversationID = resolvedConversationID
+                } else {
+                    mcpApprovalQueue.append(PendingMCPApproval(
+                        request: request,
+                        conversationID: resolvedConversationID,
+                        continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.mcpApprovalRequest == request {
+                    self.answerMCPApproval(.deny)
+                } else if let idx = self.mcpApprovalQueue.firstIndex(where: { $0.request == request }) {
+                    let removed = self.mcpApprovalQueue.remove(at: idx)
+                    removed.continuation.resume(returning: .deny)
+                }
+            }
+        }
+    }
+
+    public func shutdownMCPServers() {
+        mcpServers.shutdown()
     }
 
     public var outputToolActivities: [AppToolActivity] { conversationStore.outputToolActivities }
@@ -4616,6 +5122,7 @@ public final class AppModel {
         removePreparingToolActivity()
         guard let run = handlingAnswerRun, !run.hasHandledTerminalEvent else { return }
         run.hasHandledTerminalEvent = true
+        run.terminalSubagentStatus = .cancelled
         if run.conversationID == conversationStore.selectedConversationID { error = .cancelled }
         recordAnswer()
         finishTerminalRun()

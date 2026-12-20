@@ -156,6 +156,7 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
     private let onRequestError: @Sendable (String) -> Void
     private let attachmentRoot: URL
     private var bodyParser: StreamingChatRequestBody?
+    private var mcpBodyBuffer: Data?
     private var bodyError: (any Error)?
     private var requestArrival = DispatchTime.now().uptimeNanoseconds
     private var receivedBodyBytes = 0
@@ -283,6 +284,13 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
                 .lowercased().hasPrefix("application/json") == true
     }
 
+    static func carriesMCPBody(_ head: HTTPRequestHead) -> Bool {
+        head.method == .POST
+            && requestPath(head) == MCPServerEndpoint.path
+            && head.headers.first(name: "content-type")?
+                .lowercased().hasPrefix("application/json") == true
+    }
+
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         switch unwrapInboundIn(data) {
         case .head(let head):
@@ -301,6 +309,7 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
                 ? StreamingChatRequestBody(attachmentRoot: attachmentRoot,
                                            visionCapability: provider.parserVisionCapability)
                 : nil
+            mcpBodyBuffer = accepted && Self.carriesMCPBody(head) ? Data() : nil
             bodyError = nil
             receivedBodyBytes = 0
             if let refusal {
@@ -328,6 +337,19 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
                 return
             }
             guard bodyError == nil else { return }
+            if mcpBodyBuffer != nil {
+                guard receivedBodyBytes <= MCPServerEndpoint.maximumBodyBytes else {
+                    bodyError = ServerRequestError.invalid(
+                        message: "MCP request body is too large",
+                        param: nil, code: "request_too_large")
+                    mcpBodyBuffer = nil
+                    return
+                }
+                if let bytes = part.readBytes(length: part.readableBytes) {
+                    mcpBodyBuffer?.append(contentsOf: bytes)
+                }
+                return
+            }
             guard let parser = bodyParser else { return }
             do { try parser.feed(&part) }
             catch {
@@ -340,9 +362,11 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
             guard let head else { return }
             self.head = nil
             let parser = bodyParser
+            let mcpData = mcpBodyBuffer
             // Cleared on every path below: a retained parser pins its staged
             // images until the connection closes.
             bodyParser = nil
+            mcpBodyBuffer = nil
             if let bodyError {
                 self.bodyError = nil
                 if let requestError = bodyError as? ServerRequestError {
@@ -353,6 +377,10 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
                                OpenAIErrorEnvelope(message: "malformed JSON request",
                                                    code: "invalid_json"))
                 }
+                return
+            }
+            if let mcpData {
+                respondToMCP(mcpData, context: context)
                 return
             }
             do {
@@ -412,7 +440,12 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
                 return
             }
             handleCompletion(body: body, api: InferenceAPI.forPath(path)!, context: context)
+        case (.POST, MCPServerEndpoint.path):
+            writeError(context, status: .unsupportedMediaType,
+                       OpenAIErrorEnvelope(message: "content-type must be application/json",
+                                           code: "unsupported_media_type"))
         case (_, "/health"), (_, "/v1/models"), (_, "/v1/chat/completions"), (_, "/v1/messages"), (_, "/v1/responses"),
+             (_, MCPServerEndpoint.path),
              (_, ServerControl.statusPath) where control != nil,
              (_, ServerControl.unloadPath) where control != nil:
             writeError(context, status: .methodNotAllowed,
@@ -446,6 +479,19 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
             let unloaded = unload ? await control.unloadIfIdle() : true
             let status = await control.status()
             self.writeCodable(contextBox.value, status: unloaded ? .ok : .conflict, status)
+        }
+    }
+
+    private func respondToMCP(_ body: Data, context: ChannelHandlerContext) {
+        let contextBox = SendableContext(context)
+        inFlightRequests += 1
+        activeTask = childChannels.startTask {
+            defer {
+                contextBox.value.eventLoop.execute { self.inFlightRequests -= 1 }
+            }
+            let outcome = await MCPServerEndpoint.handle(body: body, provider: self.provider)
+            let data = outcome.body ?? Data()
+            self.writeData(contextBox.value, status: HTTPResponseStatus(statusCode: outcome.statusCode), data: data)
         }
     }
 

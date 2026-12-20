@@ -25,9 +25,11 @@ struct ServerWorkspaceView: View {
                 if controller.isAvailable {
                     statusCard
                     configurationCard
+                    mcpServerCard
                     activityCard
                 } else {
                     cloneBuildCard
+                    mcpServerCard
                 }
             }
             .workspaceColumn()
@@ -279,6 +281,44 @@ struct ServerWorkspaceView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .tuffInset()
+    }
+
+    private var mcpServerCard: some View {
+        let base = controller.endpoint.hasSuffix("/v1")
+            ? String(controller.endpoint.dropLast(3))
+            : controller.endpoint
+        let mcpURL = "\(base)/mcp"
+        let snippet = """
+        {
+          "mcpServers": {
+            "tuff": {
+              "command": "tuff",
+              "args": ["mcp", "--url", "\(mcpURL)"]
+            }
+          }
+        }
+        """
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("MCP server")
+                .appFont(.headline)
+            Text("Lets Claude, bots, and other MCP clients call TUFF's local models via \(mcpURL) or `tuff mcp`. Uses the same access and API key rules as the Background API.")
+                .appFont(.caption)
+                .foregroundStyle(TUFFDesign.secondaryTextColor)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 12) {
+                Text(mcpURL)
+                    .appFont(.body.monospaced())
+                    .textSelection(.enabled)
+                Spacer()
+                Button {
+                    copy(snippet)
+                } label: {
+                    Label("Copy Config", systemImage: "doc.on.doc")
+                }
+                .accessibilityHint("Copies the MCP client JSON configuration")
+            }
+        }
+        .tuffCard()
     }
 
     private var activityCard: some View {

@@ -181,7 +181,13 @@ public final class AppConversationStore {
         guard let repository else { return }
         do {
             archive = try repository.load()
-            conversations = archive.conversations.sorted { $0.updatedAt > $1.updatedAt }
+            conversations = archive.conversations.map { record in
+                var copy = record
+                if copy.subagentStatus == .running || copy.subagentStatus == .queued || copy.subagentStatus == .waiting {
+                    copy.subagentStatus = .cancelled
+                }
+                return copy
+            }.sorted { $0.updatedAt > $1.updatedAt }
             selectedConversationID = archive.selectedConversationID.flatMap { selected in
                 conversations.contains(where: { $0.id == selected }) ? selected : nil
             } ?? conversations.first?.id
@@ -202,6 +208,172 @@ public final class AppConversationStore {
     public var selectedConversation: AppConversationRecord? {
         guard let selectedConversationID else { return nil }
         return conversations.first { $0.id == selectedConversationID }
+    }
+
+    public var topLevelConversations: [AppConversationRecord] {
+        conversations.filter { $0.parentConversationID == nil }
+    }
+
+    public func children(of parentID: UUID) -> [AppConversationRecord] {
+        conversations.filter { $0.parentConversationID == parentID }
+            .sorted { $0.createdAt < $1.createdAt }
+    }
+
+    public func parent(of childID: UUID) -> AppConversationRecord? {
+        guard let parentID = conversations.first(where: { $0.id == childID })?.parentConversationID else {
+            return nil
+        }
+        return conversations.first { $0.id == parentID }
+    }
+
+    public func setSidebarState(_ state: AppConversationSidebarState, for id: UUID) {
+        guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
+        let normalized: AppConversationSidebarState = state == .done ? .done : .settled
+        guard conversations[index].sidebarState != normalized else { return }
+        conversations[index].sidebarState = normalized
+        persistArchive()
+    }
+
+    public func createSubagentConversation(
+        parentID: UUID,
+        task: String,
+        modelID: String,
+        capabilities: AppChatCapabilities,
+        inheritedLocalContext: Bool = false,
+        inheritedWebContent: Bool = false,
+        now: Date = Date()
+    ) -> UUID {
+        let id = UUID()
+        let turn = AppPersistedChatTurn(
+            prompt: task,
+            response: "",
+            modelID: modelID,
+            capabilities: capabilities)
+        let record = AppConversationRecord(
+            id: id,
+            title: Self.automaticTitle(for: task),
+            modelID: modelID,
+            createdAt: now,
+            updatedAt: now,
+            turns: [turn],
+            sidebarState: .settled,
+            parentConversationID: parentID,
+            subagentStatus: .running,
+            inheritedLocalContext: inheritedLocalContext ? true : nil,
+            inheritedWebContent: inheritedWebContent ? true : nil)
+        conversations.insert(record, at: 0)
+        persistArchive()
+        return id
+    }
+
+    public func updateSubagentTurn(
+        childID: UUID,
+        status: AppSubagentStatus,
+        response: String,
+        thinking: String,
+        toolRounds: [AppToolRound],
+        sources: [AppSource],
+        now: Date = Date()
+    ) {
+        guard let index = conversations.firstIndex(where: { $0.id == childID }) else { return }
+        conversations[index].subagentStatus = status
+        conversations[index].updatedAt = now
+        if !conversations[index].turns.isEmpty {
+            conversations[index].turns[0].response = response
+            conversations[index].turns[0].thinking = thinking.isEmpty ? nil : thinking
+            conversations[index].turns[0].toolRounds = toolRounds
+            conversations[index].turns[0].sources = sources
+        }
+        if selectedConversationID == childID {
+            restoreSelectedTurns()
+        }
+        if status == .finished || status == .failed || status == .cancelled {
+            persistArchive()
+        }
+    }
+
+    public func setSubagentStatus(_ status: AppSubagentStatus, for childID: UUID) {
+        guard let index = conversations.firstIndex(where: { $0.id == childID }) else { return }
+        guard conversations[index].subagentStatus != status else { return }
+        conversations[index].subagentStatus = status
+        persistArchive()
+    }
+
+    // MARK: Cross-chat context helpers
+
+    public func listOtherChats(excluding excludedID: UUID?, limit: Int) -> AppCrossChatResult {
+        let items = conversations
+            .filter { $0.id != excludedID && !$0.turns.isEmpty }
+            .prefix(max(1, min(20, limit)))
+        guard !items.isEmpty else {
+            return AppCrossChatResult(text: "No other saved chats found.", summary: "No other chats")
+        }
+        let formatter = ISO8601DateFormatter()
+        let lines = items.map { chat -> String in
+            let parentNote = chat.parentConversationID.map { " [sub-agent of \($0.uuidString)]" } ?? ""
+            return "- \(chat.title)\(parentNote) (id: \(chat.id.uuidString), turns: \(chat.turns.count), updated: \(formatter.string(from: chat.updatedAt)))"
+        }
+        return AppCrossChatResult(
+            text: "Other saved chats:\n" + lines.joined(separator: "\n"),
+            summary: "Listed \(items.count) chat\(items.count == 1 ? "" : "s")",
+            referencedIDs: items.map(\.id))
+    }
+
+    public func searchOtherChats(query: String, excluding excludedID: UUID?, limit: Int) -> AppCrossChatResult {
+        let needle = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else {
+            return AppCrossChatResult(text: "Empty query.", summary: "Empty query")
+        }
+        var blocks: [String] = []
+        var ids: [UUID] = []
+        let cap = max(1, min(10, limit))
+        for chat in conversations where chat.id != excludedID && !chat.turns.isEmpty {
+            let titleMatch = chat.title.lowercased().contains(needle)
+            let matchedTurn = chat.turns.first {
+                $0.prompt.lowercased().contains(needle) || $0.response.lowercased().contains(needle)
+            }
+            guard titleMatch || matchedTurn != nil else { continue }
+            var snippet = ""
+            if let turn = matchedTurn {
+                let source = turn.response.lowercased().contains(needle) ? turn.response : turn.prompt
+                if let range = source.range(of: needle, options: [.caseInsensitive]) {
+                    let start = source.index(range.lowerBound, offsetBy: -80, limitedBy: source.startIndex) ?? source.startIndex
+                    let end = source.index(range.upperBound, offsetBy: 160, limitedBy: source.endIndex) ?? source.endIndex
+                    snippet = String(source[start..<end]).replacingOccurrences(of: "\n", with: " ")
+                } else {
+                    snippet = String(source.prefix(200)).replacingOccurrences(of: "\n", with: " ")
+                }
+            }
+            blocks.append("[\(chat.title)] (id: \(chat.id.uuidString))\n\(snippet)")
+            ids.append(chat.id)
+            if blocks.count >= cap { break }
+        }
+        guard !blocks.isEmpty else {
+            return AppCrossChatResult(text: "No other chats matched \"\(query)\".", summary: "No matching chats")
+        }
+        return AppCrossChatResult(
+            text: "Matching chats for \"\(query)\":\n\n" + blocks.joined(separator: "\n\n"),
+            summary: "Found \(ids.count) chat\(ids.count == 1 ? "" : "s")",
+            referencedIDs: ids)
+    }
+
+    public func readOtherChat(id: UUID, excluding excludedID: UUID?, turnLimit: Int) -> AppCrossChatResult {
+        guard id != excludedID else {
+            return AppCrossChatResult(text: "That is the current chat.", summary: "Current chat")
+        }
+        guard let chat = conversations.first(where: { $0.id == id }) else {
+            return AppCrossChatResult(text: "No saved chat found with id \(id.uuidString).", summary: "Chat not found")
+        }
+        let turns = chat.turns.suffix(max(1, min(20, turnLimit)))
+        let body = turns.enumerated().map { idx, turn -> String in
+            let user = String(turn.prompt.prefix(600))
+            let reply = String(turn.response.prefix(1200))
+            return "Turn \(idx + 1)\nUser: \(user)\nAssistant: \(reply)"
+        }.joined(separator: "\n\n")
+        return AppCrossChatResult(
+            text: "Chat: \(chat.title) (id: \(chat.id.uuidString))\n\n\(body)",
+            summary: "Read \(chat.title)",
+            referencedIDs: [chat.id])
     }
 
     public func startNewConversation(modelID: String, now: Date = Date()) {
@@ -291,13 +463,24 @@ public final class AppConversationStore {
     }
 
     public func deleteConversation(id: UUID) {
-        guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
-        conversations.remove(at: index)
-        outputByConversation.removeValue(forKey: id)
-        draftByConversation.removeValue(forKey: id)
-        pendingTurns.removeValue(forKey: id)
-        if selectedConversationID == id {
-            selectedConversationID = conversations.first?.id
+        guard conversations.contains(where: { $0.id == id }) else { return }
+        let childIDs = conversations.filter { $0.parentConversationID == id }.map(\.id)
+        let removedIDs = Set([id] + childIDs)
+        conversations.removeAll { removedIDs.contains($0.id) }
+        for removed in removedIDs {
+            outputByConversation.removeValue(forKey: removed)
+            draftByConversation.removeValue(forKey: removed)
+            pendingTurns.removeValue(forKey: removed)
+            do {
+                try repository?.deleteAttachments(conversationID: removed)
+            } catch {
+                persistenceError = String(describing: error)
+            }
+            removeSavedState(conversationID: removed)
+        }
+        if let selected = selectedConversationID, removedIDs.contains(selected) {
+            selectedConversationID = conversations.first(where: { $0.parentConversationID == nil })?.id
+                ?? conversations.first?.id
             outputPromptText = ""
             outputImageAttachments = []
             outputDocumentAttachments = []
@@ -307,12 +490,6 @@ public final class AppConversationStore {
             outputTurnIsRecorded = false
             restoreSelectedTurns()
         }
-        do {
-            try repository?.deleteAttachments(conversationID: id)
-        } catch {
-            persistenceError = String(describing: error)
-        }
-        removeSavedState(conversationID: id)
         persistArchive()
     }
 
@@ -526,12 +703,15 @@ public final class AppConversationStore {
     /// use buries the real chats under them. A chat with a turn in it is never
     /// touched.
     private func discardEmptyConversations(keeping keptID: UUID?) {
+        let parentIDs = Set(conversations.compactMap(\.parentConversationID))
         let discarded = conversations.filter {
-            $0.turns.isEmpty && $0.id != keptID
+            $0.turns.isEmpty && $0.id != keptID && !$0.isSubagent
+                && !parentIDs.contains($0.id)
                 && (draftByConversation[$0.id]?.isEmpty ?? true)
         }
         guard !discarded.isEmpty else { return }
-        conversations.removeAll { $0.turns.isEmpty && $0.id != keptID }
+        let ids = Set(discarded.map(\.id))
+        conversations.removeAll { ids.contains($0.id) }
         for record in discarded {
             outputByConversation.removeValue(forKey: record.id)
             draftByConversation.removeValue(forKey: record.id)
@@ -583,7 +763,7 @@ public final class AppConversationStore {
         conversations.insert(record, at: 0)
     }
 
-    private static func automaticTitle(for prompt: String) -> String {
+    public static func automaticTitle(for prompt: String) -> String {
         let cleaned = cleanedTitle(prompt)
         guard cleaned.count > 52 else { return cleaned.isEmpty ? "New Chat" : cleaned }
         let end = cleaned.index(cleaned.startIndex, offsetBy: 49)
@@ -592,6 +772,38 @@ public final class AppConversationStore {
 
     private static func cleanedTitle(_ value: String) -> String {
         value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// Cleans a model-generated chat title: drops reasoning tags, quotes,
+    /// newlines, and trailing punctuation, keeping it short for the sidebar.
+    public static func sanitizedGeneratedTitle(_ raw: String, maxLength: Int = 20) -> String? {
+        var text = raw
+        if let endThink = text.range(of: "</think>", options: [.caseInsensitive, .backwards]) {
+            text = String(text[endThink.upperBound...])
+        }
+        // Take the first non-empty line, drop common labels/quotes/punctuation.
+        let firstLine = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        var cleaned = firstLine
+        for prefix in ["title:", "chat title:"] where cleaned.lowercased().hasPrefix(prefix) {
+            cleaned = String(cleaned.dropFirst(prefix.count))
+        }
+        let stripSet = CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "\"'`“”‘’*#:.-—–"))
+        cleaned = cleaned.trimmingCharacters(in: stripSet)
+        cleaned = cleanedTitle(cleaned)
+        guard !cleaned.isEmpty else { return nil }
+        if cleaned.count > maxLength {
+            let cut = cleaned.index(cleaned.startIndex, offsetBy: maxLength)
+            let prefix = String(cleaned[..<cut])
+            if let lastSpace = prefix.lastIndex(of: " "), prefix.distance(from: prefix.startIndex, to: lastSpace) >= 6 {
+                cleaned = String(prefix[..<lastSpace]).trimmingCharacters(in: stripSet)
+            } else {
+                cleaned = prefix.trimmingCharacters(in: stripSet)
+            }
+        }
+        return cleaned.isEmpty ? nil : cleaned
     }
 }
 
@@ -652,7 +864,12 @@ public final class AppSettingsStore {
     public var codingCommandEnabled = false
     public var codingNetworkEnabled = false
     public var codingFolderID: String?
+    public var mcpEnabled = false
+    public var subagentEnabled = false
+    public var crossChatContextEnabled = false
     public var searchProvider: AppSearchProviderKind = .duckDuckGo
+    public var titleGenerationTiming: AppTitleGenerationTiming = .afterFirstReply
+    public var titleGenerationModelID = ""
     /// App-wide escape hatch from the hardware and memory gates.
     public var bypassModelRestrictions = false
     /// The selected model's system prompt, loaded from its profile.

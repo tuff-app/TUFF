@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import Synchronization
+import TUFFInferenceTypes
 import TUFFModelCatalog
 
 /// Whether a model can be offered tools. Decided per model from real-model
@@ -400,6 +401,13 @@ public final class AppToolStore {
                             webInSandbox: Bool = false, workspace: String? = nil,
                             workspaceWrite: Bool = false, commandNetwork: Bool = false,
                             wholeMacSearch: Bool = false,
+                            crossChat: @escaping @Sendable (AppValidatedToolCall) async throws -> AppCrossChatResult = { _ in
+                                throw AppToolValidationError("Cross-chat context is unavailable.")
+                            },
+                            mcpTools: [AppMCPTool] = [],
+                            callMCP: @escaping @Sendable (AppMCPTool, JSONValue, Bool) async throws -> String = { _, _, _ in
+                                throw AppMCPError.configuration("MCP tools are unavailable.")
+                            },
                             reviewCoding: @escaping @Sendable (AppValidatedToolCall) async throws -> String? = { _ in nil },
                             codingAllowed: @escaping @Sendable (AppValidatedToolCall) async -> Bool = { _ in true }) -> AppToolbox {
         let timeout = limits.requestTimeoutSeconds
@@ -467,6 +475,7 @@ public final class AppToolStore {
                     return Self.numberedLines(try files.read(path), startLine: startLine, lineCount: lineCount)
                 case .writeFile(let path, let content): try files.write(path, content: content); return "Wrote \(path)."
                 case .editFile(let path, let old, let new): try files.edit(path, old: old, new: new); return "Edited \(path)."
+                case .deleteFile(let path): try files.delete(path); return "Deleted \(path)."
                 case .runCommand(let command):
                     guard workspace != "/" else { throw AppToolValidationError("Commands require a specific workspace folder.") }
                     return try await AppWorkspaceCommand(root: workspace, allowWrite: workspaceWrite,
@@ -476,7 +485,7 @@ public final class AppToolStore {
                 #else
                 throw AppToolValidationError("Workspace tools require macOS.")
                 #endif
-            })
+            }, crossChat: crossChat, mcpTools: mcpTools, callMCP: callMCP)
     }
 
     nonisolated private static let sandboxUnavailable = AppHTTPError.sandbox("The web sandbox is not available.")

@@ -7,6 +7,17 @@ public struct AppWorkspaceEdit: Identifiable, Sendable {
     public let path: String
     let original: String?
     let proposed: String
+    public let isDeletion: Bool
+
+    public init(id: UUID = UUID(), root: String, path: String,
+                original: String?, proposed: String, isDeletion: Bool = false) {
+        self.id = id
+        self.root = root
+        self.path = path
+        self.original = original
+        self.proposed = proposed
+        self.isDeletion = isDeletion
+    }
 
     public struct Line: Sendable {
         public enum Kind: Sendable, Equatable { case unchanged, added, removed, omitted }
@@ -16,6 +27,10 @@ public struct AppWorkspaceEdit: Identifiable, Sendable {
 
     public func diff() -> [Line] {
         let before = original.map { $0.components(separatedBy: "\n") } ?? []
+        if isDeletion {
+            return before.prefix(200).map { Line(kind: .removed, text: $0) }
+                + (before.count > 200 ? [Line(kind: .omitted, text: "Later lines")] : [])
+        }
         let after = proposed.components(separatedBy: "\n")
         let prefix = zip(before, after).prefix { $0.utf8.elementsEqual($1.utf8) }.count
         let suffix = zip(before.dropFirst(prefix).reversed(), after.dropFirst(prefix).reversed())
@@ -72,7 +87,32 @@ struct AppWorkspaceReview {
 
     func proposedText(root: String, path: String) -> String? {
         let path = AppWorkspaceFiles(root: root).relativePath(path)
-        return edits.first { $0.root == root && $0.path == path }?.proposed
+        guard let edit = edits.first(where: { $0.root == root && $0.path == path }), !edit.isDeletion else { return nil }
+        return edit.proposed
+    }
+
+    mutating func proposeDelete(root: String, path requestedPath: String) throws -> String {
+        let workspace = AppWorkspaceFiles(root: root)
+        let path = workspace.relativePath(requestedPath)
+        guard !path.hasPrefix("/") else { throw AppWorkspaceFiles.Failure("Use a valid workspace path.") }
+        let index = edits.firstIndex { $0.root == root && $0.path == path }
+        let existing = index.map { edits[$0] }
+        let original: String?
+        if let existing { original = existing.original }
+        else { original = try workspace.editBase(path) }
+        guard let original else {
+            if let index { edits.remove(at: index); return "Removed pending creation for \(path)." }
+            throw AppWorkspaceFiles.Failure("The file does not exist.")
+        }
+        let edit = AppWorkspaceEdit(root: root, path: path, original: original, proposed: "", isDeletion: true)
+        if let index { edits[index] = edit }
+        else {
+            guard edits.count < 32 else {
+                throw AppWorkspaceFiles.Failure("Review or discard pending edits before proposing more files.")
+            }
+            edits.append(edit)
+        }
+        return "Proposed deleting \(path). Pending user review."
     }
 
     mutating func propose(root: String, path requestedPath: String, replacing old: String? = nil,
@@ -87,7 +127,7 @@ struct AppWorkspaceReview {
         else { original = try AppWorkspaceFiles(root: root).editBase(path) }
         var proposed = new
         if let old {
-            guard let current = existing?.proposed ?? original else {
+            guard let current = (existing?.isDeletion == true ? nil : existing?.proposed) ?? original else {
                 throw AppWorkspaceFiles.Failure("The file does not exist.")
             }
             proposed = try AppWorkspaceFiles.replacing(old, with: new, in: current)
@@ -116,8 +156,13 @@ struct AppWorkspaceReview {
         }
         let edit = edits[index]
         if apply {
-            try AppWorkspaceFiles(root: edit.root).write(edit.path, content: edit.proposed,
-                                                        condition: .matching(edit.original))
+            let files = AppWorkspaceFiles(root: edit.root)
+            if edit.isDeletion {
+                try files.delete(edit.path, matching: edit.original)
+            } else {
+                try files.write(edit.path, content: edit.proposed,
+                                condition: .matching(edit.original))
+            }
         }
         edits.remove(at: index)
     }

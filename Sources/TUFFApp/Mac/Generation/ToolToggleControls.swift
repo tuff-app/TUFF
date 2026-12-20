@@ -7,27 +7,31 @@ import SwiftUI
 struct ToolToggleControls: View {
     @Bindable var model: AppModel
     @State private var showingFolders = false
+    @State private var showingToolsPopover = false
     @State private var isWorkspaceHovered = false
+    @State private var isToolsHovered = false
+
+    private var isWebPaused: Bool { model.webSearchEnabled && model.isWebSearchPaused && model.toolSupport.allowsTools }
+
+    private var activeSecondaryToolCount: Int {
+        var count = 0
+        if webOn { count += 1 }
+        if mcpOn { count += 1 }
+        if subagentOn { count += 1 }
+        if crossChatOn { count += 1 }
+        return count
+    }
 
     var body: some View {
         HStack(spacing: 6) {
             Button {
-                model.webSearchEnabled.toggle()
-            } label: {
-                ComposerIcon(systemImage: "globe", isOn: webOn,
-                             badge: model.webSearchEnabled && model.isWebSearchPaused ? TUFFMacTheme.accentTextColor : nil)
-            }
-            .buttonStyle(.plain)
-            .help(webHelp)
-            .accessibilityLabel("Web search")
-            .accessibilityValue(model.isWebSearchPaused && model.webSearchEnabled
-                                ? "Paused while offline" : (webOn ? "On" : "Off"))
-
-            Button {
                 showingFolders.toggle()
             } label: {
                 if filesOn, let workspaceName {
-                    workspaceCapsule(workspaceName)
+                    ViewThatFits(in: .horizontal) {
+                        workspaceCapsule(workspaceName)
+                        ComposerIcon(systemImage: wholeMac ? "desktopcomputer" : "folder", isOn: true)
+                    }
                 } else {
                     ComposerIcon(systemImage: "folder", isOn: filesOn)
                 }
@@ -43,9 +47,108 @@ struct ToolToggleControls: View {
                     .frame(width: 360)
                     .padding(16)
             }
+
+            Button {
+                showingToolsPopover.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "slider.horizontal.3")
+                        .appFont(.callout.weight(.medium))
+                        .foregroundStyle(activeSecondaryToolCount > 0 ? TUFFMacTheme.accentTextColor : .secondary)
+                    if activeSecondaryToolCount > 0 {
+                        Text("\(activeSecondaryToolCount)")
+                            .appFont(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(TUFFMacTheme.accentTextColor)
+                    }
+                    if isWebPaused {
+                        Circle()
+                            .fill(TUFFMacTheme.accentTextColor)
+                            .frame(width: 5, height: 5)
+                    }
+                }
+                .padding(.horizontal, (activeSecondaryToolCount > 0 || isWebPaused) ? 10 : 8)
+                .frame(height: 32)
+                .fixedSize(horizontal: true, vertical: false)
+                .tuffGlass(Capsule(),
+                           tint: activeSecondaryToolCount > 0 ? TUFFMacTheme.accentColor.opacity(0.16) : .clear,
+                           highlighted: showingToolsPopover || isToolsHovered)
+                .contentShape(Capsule())
+                .onHover { isToolsHovered = $0 }
+                .animation(TUFFMotion.hover, value: isToolsHovered)
+            }
+            .buttonStyle(.plain)
+            .help(toolsSummaryHelp)
+            .accessibilityLabel("Tools")
+            .accessibilityValue(activeSecondaryToolCount > 0 ? "\(activeSecondaryToolCount) active" : "All off")
+            .popover(isPresented: $showingToolsPopover, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Tools")
+                        .appFont(.headline)
+                    Toggle(isOn: $model.webSearchEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("Web search", systemImage: "globe")
+                                .appFont(.callout.weight(.medium))
+                            Text(model.isWebSearchPaused && model.webSearchEnabled
+                                 ? "Paused while offline"
+                                 : model.searchProvider.privacyNote)
+                                .appFont(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(TUFFRowToggleStyle())
+
+                    if !model.mcpSnapshot.servers.isEmpty || model.mcpEnabled {
+                        Toggle(isOn: $model.mcpEnabled) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Label("MCP tools", systemImage: "hammer")
+                                    .appFont(.callout.weight(.medium))
+                                Text("\(model.mcpSnapshot.enabledToolCount) enabled tool\(model.mcpSnapshot.enabledToolCount == 1 ? "" : "s") · asks before running")
+                                    .appFont(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(TUFFRowToggleStyle())
+                    }
+
+                    Toggle(isOn: $model.subagentEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("Sub-agents", systemImage: "point.3.connected.trianglepath.dotted")
+                                .appFont(.callout.weight(.medium))
+                            Text("Spawn nested child chats for focused subtasks")
+                                .appFont(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(TUFFRowToggleStyle())
+
+                    Toggle(isOn: $model.crossChatContextEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("Other chats", systemImage: "bubble.left.and.bubble.right")
+                                .appFont(.callout.weight(.medium))
+                            Text("List, search, and read your saved chats")
+                                .appFont(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(TUFFRowToggleStyle())
+                }
+                .frame(width: 280)
+                .padding(16)
+            }
         }
         .appFont(.callout)
         .disabled(!model.toolSupport.allowsTools || model.isRunning)
+    }
+
+    private var toolsSummaryHelp: String {
+        if let note = unavailableNote { return note }
+        var active: [String] = []
+        if webOn { active.append("Web") }
+        else if isWebPaused { active.append("Web (paused offline)") }
+        if mcpOn { active.append("MCP") }
+        if subagentOn { active.append("Sub-agents") }
+        if crossChatOn { active.append("Other chats") }
+        return active.isEmpty ? "Tools: all off" : "Active tools: " + active.joined(separator: ", ")
     }
 
     private func workspaceCapsule(_ name: String) -> some View {
@@ -75,21 +178,14 @@ struct ToolToggleControls: View {
     }
 
     private var webOn: Bool { model.webSearchEnabled && !model.isWebSearchPaused && model.toolSupport.allowsTools }
+    private var mcpOn: Bool { model.effectiveChatCapabilities.mcp }
+    private var subagentOn: Bool { model.effectiveChatCapabilities.subagent }
+    private var crossChatOn: Bool { model.effectiveChatCapabilities.crossChatContext }
 
     private var wholeMac: Bool { model.codingFolderID == AppModel.wholeMacWorkspaceID }
     private var filesOn: Bool { model.effectiveChatCapabilities.files }
     private var workspaceName: String? {
         wholeMac ? "Whole Mac" : model.selectedCodingFolder?.displayName
-    }
-
-    private var webHelp: String {
-        if let note = unavailableNote { return note }
-        if model.isWebSearchPaused && model.webSearchEnabled {
-            return "Web: paused while offline. It resumes when your connection returns."
-        }
-        return (webOn ? "Web: on. " : "Web: off. ")
-            + model.searchProvider.privacyNote
-            + (model.toolSupport.note.map { " " + $0 } ?? "")
     }
 
     private var filesHelp: String {
@@ -158,6 +254,12 @@ struct FolderAccessPanel: View {
             } else if model.selectedCodingFolder != nil {
                 Toggle("Run commands", isOn: $model.codingCommandEnabled)
                     .disabled(!model.fileSearchEnabled)
+                if model.codingCommandEnabled && model.fileSearchEnabled {
+                    Text("Sandboxed to this folder (30s limit). Writes follow your edit mode.")
+                        .appFont(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Toggle("Allow command network access", isOn: $model.codingNetworkEnabled)
                     .disabled(!model.fileSearchEnabled || !model.codingCommandEnabled)
             }
@@ -260,7 +362,9 @@ struct FolderAccessPanel: View {
             + "may read the folder; allow it."
         guard panel.runModal() == .OK else { return }
         model.toolStore.addFolders(panel.urls)
-        if !model.toolStore.folders.isEmpty { model.fileSearchEnabled = true }
+        if !model.toolStore.folders.isEmpty {
+            model.fileSearchEnabled = true
+        }
     }
 }
 

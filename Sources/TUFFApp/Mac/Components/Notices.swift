@@ -18,6 +18,9 @@ struct TUFFNoticeCard: View {
     var actions: [TUFFNoticeAction]
     var close: (() -> Void)?
     var help: String?
+    /// Long tool arguments need to stay readable without growing the sheet
+    /// past the window.
+    var scrollableMessage = false
     @FocusState private var fieldFocused: Bool
 
     var body: some View {
@@ -33,10 +36,16 @@ struct TUFFNoticeCard: View {
                         .appFont(.headline)
                         .fixedSize(horizontal: false, vertical: true)
                     if let message {
-                        Text(message)
+                        let text = Text(message)
                             .appFont(.callout)
                             .foregroundStyle(TUFFDesign.secondaryTextColor)
                             .fixedSize(horizontal: false, vertical: true)
+                        if scrollableMessage {
+                            ScrollView { text.frame(maxWidth: .infinity, alignment: .leading) }
+                                .frame(maxHeight: 300)
+                        } else {
+                            text
+                        }
                     }
                 }
                 .help(help ?? "")

@@ -162,6 +162,22 @@ public struct AppModelSettingsProfile: Codable, Equatable, Sendable {
 
 typealias MacModelSettings = AppModelSettingsProfile
 
+public enum AppTitleGenerationTiming: String, CaseIterable, Codable, Identifiable, Sendable {
+    case afterFirstReply
+    case beforeFirstReply
+    case keepFirstMessage
+
+    public var id: String { rawValue }
+
+    public var settingsLabel: String {
+        switch self {
+        case .afterFirstReply: "After first reply"
+        case .beforeFirstReply: "Before first reply"
+        case .keepFirstMessage: "Keep start of message"
+        }
+    }
+}
+
 struct MacAppSettings: Codable, Equatable, Sendable {
     static let fileName = "mac-app-settings.json"
     static let currentVersion = 7
@@ -214,7 +230,13 @@ struct MacAppSettings: Codable, Equatable, Sendable {
     var codingCommandEnabled: Bool = false
     var codingNetworkEnabled: Bool = false
     var codingFolderID: String? = nil
+    var mcpEnabled: Bool = false
+    var subagentEnabled: Bool = false
+    var crossChatContextEnabled: Bool = false
     var searchProvider: AppSearchProviderKind = .duckDuckGo
+    var titleGenerationTiming: AppTitleGenerationTiming = .afterFirstReply
+    /// Empty means use the same model as the chat.
+    var titleGenerationModelID: String = ""
 
     static func normalizedWindowTransparency(_ value: Double) -> Double {
         guard value.isFinite else { return 0.7 }
@@ -243,7 +265,9 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         case runFilesInSandbox
         case fileSearchEnabled
         case codingWriteEnabled, codingReviewEnabled, codingCommandEnabled, codingNetworkEnabled, codingFolderID
+        case mcpEnabled, subagentEnabled, crossChatContextEnabled
         case searchProvider
+        case titleGenerationTiming, titleGenerationModelID
     }
 
     init(version: Int = currentVersion,
@@ -341,8 +365,15 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         codingCommandEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingCommandEnabled) ?? false
         codingNetworkEnabled = try container.decodeIfPresent(Bool.self, forKey: .codingNetworkEnabled) ?? false
         codingFolderID = try container.decodeIfPresent(String.self, forKey: .codingFolderID)
+        mcpEnabled = try container.decodeIfPresent(Bool.self, forKey: .mcpEnabled) ?? false
+        subagentEnabled = try container.decodeIfPresent(Bool.self, forKey: .subagentEnabled) ?? false
+        crossChatContextEnabled = try container.decodeIfPresent(Bool.self, forKey: .crossChatContextEnabled) ?? false
         searchProvider = (try? container.decodeIfPresent(
             AppSearchProviderKind.self, forKey: .searchProvider)) ?? .duckDuckGo
+        titleGenerationTiming = (try? container.decodeIfPresent(
+            AppTitleGenerationTiming.self, forKey: .titleGenerationTiming)) ?? .afterFirstReply
+        titleGenerationModelID = try container.decodeIfPresent(
+            String.self, forKey: .titleGenerationModelID) ?? ""
     }
 
     func profile(for key: String) -> AppModelSettingsProfile {

@@ -11,9 +11,24 @@ struct ToolActivityEntry: Identifiable, Equatable {
     let summary: String
     let resultText: String
     let state: AppToolActivity.State
+    var subagentRounds: [AppToolRound]? = nil
+    var subagentConversationID: UUID? = nil
+    var referencedConversationIDs: [UUID] = []
 
     var title: String {
         let running = state == .running
+        if name == AppToolCatalog.delegateTaskName || name == "subagent" {
+            if state == .failed { return "Sub-agent failed" }
+            if state == .refused { return "Sub-agent not run" }
+            if state == .cancelled { return "Sub-agent stopped" }
+            return running ? "Running sub-agent" : "Sub-agent finished"
+        }
+        if AppMCPConfigurationSnapshot.isMCPToolName(name) {
+            if state == .failed { return "MCP tool failed" }
+            if state == .refused { return "MCP tool not run" }
+            if state == .cancelled { return "MCP tool stopped" }
+            return running ? "Calling MCP tool" : "Called MCP tool"
+        }
         if state == .failed || state == .refused || state == .cancelled {
             let action: String
             switch AppToolName(rawValue: name) {
@@ -24,7 +39,11 @@ struct ToolActivityEntry: Identifiable, Equatable {
             case .readFile?: action = "File read"
             case .writeFile?: action = "File write"
             case .editFile?: action = "File edit"
+            case .deleteFile?: action = "File delete"
             case .runCommand?: action = "Command"
+            case .listChats?: action = "Chat listing"
+            case .searchChats?: action = "Chat search"
+            case .readChat?: action = "Chat read"
             case nil: action = "Tool call"
             }
             let suffix = state == .failed ? "failed" : (state == .refused ? "not run" : "stopped")
@@ -38,7 +57,11 @@ struct ToolActivityEntry: Identifiable, Equatable {
         case .readFile?: return running ? "Reading a file" : "Read a file"
         case .writeFile?: return running ? "Writing a file" : "Wrote a file"
         case .editFile?: return running ? "Editing a file" : "Edited a file"
+        case .deleteFile?: return running ? "Deleting a file" : "Deleted a file"
         case .runCommand?: return running ? "Running a command" : "Ran a command"
+        case .listChats?: return running ? "Listing other chats" : "Listed other chats"
+        case .searchChats?: return running ? "Searching other chats" : "Searched other chats"
+        case .readChat?: return running ? "Reading another chat" : "Read another chat"
         case nil: return running ? "Using a tool" : (name.isEmpty ? "Retried a tool call" : "Tool call")
         }
     }
@@ -56,7 +79,9 @@ struct ToolActivityEntry: Identifiable, Equatable {
     static func entries(from activities: [AppToolActivity]) -> [ToolActivityEntry] {
         activities.map {
             ToolActivityEntry(id: $0.id, name: $0.name, detail: $0.detail,
-                              summary: $0.summary, resultText: $0.resultText, state: $0.state)
+                              summary: $0.summary, resultText: $0.resultText, state: $0.state,
+                              subagentConversationID: $0.subagentConversationID,
+                              referencedConversationIDs: $0.referencedConversationIDs)
         }
     }
 
@@ -76,7 +101,10 @@ struct ToolActivityEntry: Identifiable, Equatable {
             return ToolActivityEntry(
                 id: call.id, name: call.name,
                 detail: AppToolAnswerSession.detail(for: call), summary: result.summary,
-                resultText: result.modelText, state: state)
+                resultText: result.modelText, state: state,
+                subagentRounds: result.subagentRounds,
+                subagentConversationID: result.subagentConversationID,
+                referencedConversationIDs: result.referencedConversationIDs ?? [])
         }
     }
 
@@ -90,10 +118,18 @@ struct ToolActivityEntry: Identifiable, Equatable {
         let usedWeb = kinds.contains(.webSearch) || kinds.contains(.readWebpage)
         let usedFiles = kinds.contains(.searchFiles)
         let usedWorkspace = kinds.contains(.listFiles) || kinds.contains(.readFile)
-            || kinds.contains(.writeFile) || kinds.contains(.editFile)
+            || kinds.contains(.writeFile) || kinds.contains(.editFile) || kinds.contains(.deleteFile)
         let usedCommand = kinds.contains(.runCommand)
+        let usedSubagent = entries.contains { $0.name == AppToolCatalog.delegateTaskName || $0.name == "subagent" }
+        let usedMCP = entries.contains { AppMCPConfigurationSnapshot.isMCPToolName($0.name) }
+        let usedChats = kinds.contains(.listChats) || kinds.contains(.searchChats) || kinds.contains(.readChat)
         let done: String
-        if entries.count > 1 && (usedWorkspace || usedCommand) {
+        if usedSubagent && entries.count == 1 { done = "Ran a sub-agent" }
+        else if usedSubagent { done = "Used sub-agents and tools" }
+        else if usedMCP && entries.count == 1 { done = "Called an MCP tool" }
+        else if usedMCP { done = "Used MCP and tools" }
+        else if usedChats && !usedWorkspace && !usedCommand && !usedWeb && !usedFiles { done = "Referenced other chats" }
+        else if entries.count > 1 && (usedWorkspace || usedCommand) {
             if usedWeb || usedFiles { done = "Used search and workspace tools" }
             else if usedWorkspace && usedCommand { done = "Worked with files and ran commands" }
             else if usedCommand { done = "Ran commands" }
@@ -110,9 +146,13 @@ struct ToolActivityEntry: Identifiable, Equatable {
 
     static func symbol(_ entries: [ToolActivityEntry]) -> String {
         entries.contains { $0.state == .failed } ? "exclamationmark.triangle.fill"
+            : entries.contains { $0.name == AppToolCatalog.delegateTaskName || $0.name == "subagent" } ? "point.3.connected.trianglepath.dotted"
+            : entries.contains { AppMCPConfigurationSnapshot.isMCPToolName($0.name) } ? "hammer.circle"
+            : entries.contains { [AppToolName.listChats.rawValue, AppToolName.searchChats.rawValue, AppToolName.readChat.rawValue].contains($0.name) } ? "bubble.left.and.bubble.right"
             : entries.contains { $0.name == AppToolName.runCommand.rawValue } ? "terminal"
             : entries.contains { [AppToolName.listFiles.rawValue, AppToolName.readFile.rawValue,
-                                   AppToolName.writeFile.rawValue, AppToolName.editFile.rawValue].contains($0.name) } ? "folder"
+                                   AppToolName.writeFile.rawValue, AppToolName.editFile.rawValue,
+                                   AppToolName.deleteFile.rawValue].contains($0.name) } ? "folder"
             : entries.contains { $0.name == AppToolName.searchFiles.rawValue }
                 && !entries.contains { $0.name == AppToolName.webSearch.rawValue }
                 ? "doc.text.magnifyingglass" : "globe"
@@ -129,6 +169,7 @@ struct ActivityBlockView: View {
     /// The model is still working in this box.
     let isRunning: Bool
     @State private var isExpanded: Bool
+    @Environment(\.openConversationAction) private var openConversation
 
     init(steps: [TranscriptStep], sources: [AppSource] = [], isRunning: Bool,
          initiallyExpanded: Bool = false) {
@@ -264,6 +305,31 @@ struct ActivityBlockView: View {
                     Text(entry.summary)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                if let childID = entry.subagentConversationID, let openConversation,
+                   entry.name == AppToolCatalog.delegateTaskName || entry.name == "subagent" {
+                    Button {
+                        openConversation(childID)
+                    } label: {
+                        Label("Open sub-agent chat", systemImage: "arrow.up.right.square")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(TUFFMacTheme.accentTextColor)
+                    .padding(.top, 2)
+                }
+                if !entry.referencedConversationIDs.isEmpty, let openConversation {
+                    HStack(spacing: 6) {
+                        ForEach(entry.referencedConversationIDs.prefix(4), id: \.self) { refID in
+                            Button {
+                                openConversation(refID)
+                            } label: {
+                                Label("Open chat", systemImage: "bubble.left")
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(TUFFMacTheme.accentTextColor)
+                        }
+                    }
+                    .padding(.top, 2)
                 }
                 if !entry.resultText.isEmpty {
                     ToolResultDisclosure(text: entry.resultText)

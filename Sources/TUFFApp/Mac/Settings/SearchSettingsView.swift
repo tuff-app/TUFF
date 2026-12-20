@@ -8,6 +8,9 @@ struct SearchSettingsView: View {
     @Bindable var model: AppModel
     @State private var keyDrafts: [AppSearchProviderKind: String] = [:]
     @State private var confirmingRemoval = false
+    @State private var mcpBusy = false
+    @State private var searchTestResult: String?
+    @State private var testingSearch = false
 
     var body: some View {
         Form {
@@ -26,7 +29,31 @@ struct SearchSettingsView: View {
                 .help(model.searchProvider.privacyNote)
                 if model.searchProvider.requiresKey {
                     keyRow(model.searchProvider)
-                    if model.runWebInSandbox {
+                }
+                HStack(spacing: 8) {
+                    Button(testingSearch ? "Testing…" : "Test search") {
+                        testingSearch = true
+                        searchTestResult = nil
+                        Task {
+                            let toolbox = model.toolStore.makeToolbox(
+                                provider: model.searchProvider,
+                                webInSandbox: model.runWebInSandbox)
+                            do {
+                                let res = try await toolbox.webSearch("TUFF macOS local LLM", 1)
+                                searchTestResult = "OK (\(res.results.count) result\(res.results.count == 1 ? "" : "s") via \(res.provider.displayName))"
+                            } catch {
+                                searchTestResult = "\(error)"
+                            }
+                            testingSearch = false
+                        }
+                    }
+                    .disabled(testingSearch)
+                    .controlSize(.small)
+                    if let searchTestResult {
+                        Text(searchTestResult)
+                            .appFont(.caption)
+                            .foregroundStyle(searchTestResult.hasPrefix("OK") ? TUFFDesign.secondaryTextColor : TUFFMacTheme.accentTextColor)
+                            .lineLimit(2)
                     }
                 }
                 Text("Only the search query is sent, never your files.")
@@ -46,12 +73,47 @@ struct SearchSettingsView: View {
                     .disabled(model.isRunning)
                 }
             }
+            Section("MCP servers") {
+                if let error = model.mcpSnapshot.configError {
+                    Text(error)
+                        .appFont(.caption)
+                        .foregroundStyle(TUFFMacTheme.accentTextColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if model.mcpSnapshot.servers.isEmpty {
+                    Text("No MCP servers configured. Add servers to mcp.json in Application Support/TUFF to connect external tools.")
+                        .settingsNote()
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ForEach(model.mcpSnapshot.servers) { server in
+                        mcpServerSection(server)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Button("Refresh MCP") {
+                        mcpBusy = true
+                        Task {
+                            await model.refreshMCPServers()
+                            mcpBusy = false
+                        }
+                    }
+                    .disabled(mcpBusy)
+                    if !model.mcpSnapshot.servers.isEmpty {
+                        Button("Revoke all MCP approvals", role: .destructive) {
+                            model.revokeMCPPermissions()
+                        }
+                    }
+                }
+                .controlSize(.small)
+            }
             Section("Limits") {
                 let limits = AppToolLimits.standard
+                let caps = model.effectiveChatCapabilities
+                let rounds = (caps.fileWrite || caps.command || caps.mcp || caps.subagent) ? 12 : limits.maximumToolRounds
                 LabeledContent("Per answer") {
-                    Text("\(limits.maximumToolRounds) tool rounds, \(limits.maximumWebRequests) web requests")
+                    Text("\(rounds) tool rounds, \(limits.maximumWebRequests) web requests")
                 }
-                .help("Each answer may use up to \(limits.maximumToolRounds) rounds of tools (12 with write or command access), \(limits.maximumWebRequests) web requests and \(limits.maximumFileSearches) file searches, within \(Int(limits.maximumToolSeconds)) seconds. Pages are read up to \(AppWebPageReader.maximumBytes / 1_048_576) MB. Results are shortened to fit the model's context.")
+                .help("Each answer may use up to \(limits.maximumToolRounds) rounds of tools (12 with write, command, MCP, or sub-agent access), \(limits.maximumWebRequests) web requests and \(limits.maximumFileSearches) file searches, within \(Int(limits.maximumToolSeconds)) seconds. Pages are read up to \(AppWebPageReader.maximumBytes / 1_048_576) MB. Results are shortened to fit the model's context.")
                 if let note = model.toolSupport.note {
                     Label(note, systemImage: "info.circle")
                         .settingsNote()
@@ -63,7 +125,10 @@ struct SearchSettingsView: View {
         // A switch that shows rows under it, a folder added or removed, a
         // key saved: the page eases to its new layout.
         .animation(TUFFMotion.standard, value: rowsKey)
-        .onAppear { model.toolStore.refreshKeyPresence() }
+        .onAppear {
+            model.toolStore.refreshKeyPresence()
+            Task { await model.refreshMCPServers() }
+        }
         .tuffConfirm("Remove every folder and delete the search index?",
                      isPresented: $confirmingRemoval,
                      message: "Your files are not touched. TUFF stops reading the folders "
@@ -156,6 +221,44 @@ struct SearchSettingsView: View {
         case .failed(let message):
             (message, false, true, message.hasPrefix(SandboxError.containerNotInstalled.description)
                 || message.hasPrefix(SandboxError.containerNotTrusted.description))
+        }
+    }
+
+    private func mcpServerSection(_ server: AppMCPServerSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(server.name, isOn: Binding(
+                get: { server.isEnabled },
+                set: { enabled in
+                    mcpBusy = true
+                    Task {
+                        await model.setMCPServerEnabled(server.name, enabled: enabled)
+                        mcpBusy = false
+                    }
+                }))
+            .disabled(mcpBusy)
+            let statusText: String = switch server.status {
+            case .disabled: "Disabled"
+            case .ready: "Ready (\(server.tools.count) tool\(server.tools.count == 1 ? "" : "s"))"
+            case .failed(let message): message
+            }
+            Text(statusText)
+                .appFont(.caption)
+                .foregroundStyle({
+                    if case .failed = server.status { return TUFFMacTheme.accentTextColor }
+                    return TUFFDesign.secondaryTextColor
+                }())
+                .fixedSize(horizontal: false, vertical: true)
+            if server.isEnabled, !server.tools.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(server.tools) { entry in
+                        Toggle(entry.tool.originalName, isOn: Binding(
+                            get: { entry.isEnabled },
+                            set: { model.setMCPToolEnabled(entry.tool.exposedName, enabled: $0) }))
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.leading, 14)
+            }
         }
     }
 

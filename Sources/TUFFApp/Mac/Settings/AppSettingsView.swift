@@ -67,6 +67,7 @@ struct AppSettingsView: View {
     private var rowsKey: String {
         let profile = selectedProfile
         return "\(model.accentColorMode)\(model.bypassModelRestrictions)\(updateController.isAvailable)"
+            + "\(model.titleGenerationTiming)"
             + "\(profile.automaticMemory)\(profile.topKEnabled)\(profile.topPEnabled)"
             + "\(autoLearningMessage ?? "")\(selectedProfileInstall.id)"
     }
@@ -90,6 +91,18 @@ struct AppSettingsView: View {
                          + "Download a model's Faster replies add-on in Models for the biggest gain.")
                         .appFont(.caption)
                         .foregroundStyle(TUFFDesign.secondaryTextColor)
+                }
+                GlassMenuPicker("Auto-title chats", selection: $model.titleGenerationTiming,
+                                options: AppTitleGenerationTiming.allCases,
+                                label: { $0.settingsLabel })
+                if model.titleGenerationTiming != .keepFirstMessage {
+                    GlassMenuPicker("Title model", selection: $model.titleGenerationModelID,
+                                    options: model.titleGenerationModelOptions.map(\.id),
+                                    label: { id in
+                        model.titleGenerationModelOptions.first { $0.id == id }?.label ?? "Same as chat"
+                    })
+                    .help("Runs a short hidden prompt outside the chat history. "
+                        + "Same as chat avoids unloading your active model.")
                 }
             }
             Section("Appearance") {

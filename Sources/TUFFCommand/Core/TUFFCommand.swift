@@ -4,6 +4,7 @@ import TUFFModelCatalog
 public enum TUFFCommandPlan: Equatable, Sendable {
     case help
     case version
+    case mcp(endpoint: URL, apiKey: String?)
     case run(executableURL: URL, arguments: [String])
     case load(
         launcherURL: URL,
@@ -74,6 +75,7 @@ public enum TUFFCommand {
       tuff load [model]
       tuff serve [--default-model <name>] [--unload-after <seconds>]
                  [--host <address>] [--port <port>]
+      tuff mcp [--url <http://127.0.0.1:PORT/mcp>]
       tuff bench (--models <name,...> | --all) [--quick] [--share]
       tuff --version
 
@@ -85,6 +87,8 @@ public enum TUFFCommand {
                `default` means the selected app model, or --default-model.
                (The app's Background API has its own default, set on the
                Server screen.)
+      mcp      Expose TUFF's local server as a stdio MCP server for Claude,
+               bots, and other MCP clients.
       bench    Benchmark installed models and optionally share the result on
                GitHub Discussions.
 
@@ -147,6 +151,27 @@ public enum TUFFCommand {
                 applicationSupportURL: applicationSupportURL,
                 selectedModel: selectedModel,
                 fileExists: fileExists)
+        case "mcp":
+            var rawURL = environment["TUFF_MCP_URL"] ?? "http://127.0.0.1:8080/mcp"
+            var index = 0
+            while index < remaining.count {
+                switch remaining[index] {
+                case "--help", "-h":
+                    return .help
+                case "--url":
+                    guard index + 1 < remaining.count else { throw TUFFCommandError.missingValue("--url") }
+                    rawURL = remaining[index + 1]
+                    index += 2
+                default:
+                    throw TUFFCommandError.unexpectedArgument(remaining[index])
+                }
+            }
+            guard let endpoint = URL(string: rawURL),
+                  let scheme = endpoint.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                throw TUFFCommandError.unexpectedArgument(rawURL)
+            }
+            return .mcp(endpoint: endpoint, apiKey: environment["TUFF_API_KEY"])
         default:
             throw TUFFCommandError.unknownCommand(command)
         }

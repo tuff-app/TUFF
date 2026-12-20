@@ -13,6 +13,9 @@ extension EnvironmentValues {
     /// True for a page shown as a tab of Settings: the Settings header is
     /// already above it, so it drops its own title and top margin.
     @Entry var workspaceEmbedded = false
+
+    /// Jumps straight to another saved chat (e.g. a sub-agent or cross-chat reference).
+    @Entry var openConversationAction: ((UUID) -> Void)? = nil
 }
 
 /// Identity for `.task(id:)` below: re-runs the sync into
@@ -42,13 +45,17 @@ struct RootView: View {
     @State private var deletionTarget: AppConversationRecord?
     @State private var sidebarIsHidden = false
     @State private var footerHovered = false
-    /// Each chat row's frame in the list, for the one glass pill that marks
-    /// the open chat and slides between rows.
-    @State private var chatRowFrames: [UUID: CGRect] = [:]
-    /// The row under the pointer while the pill is being dragged.
-    @State private var draggedChatID: UUID?
-    /// The pointer's y while dragging; the glass follows it directly.
-    @State private var chatDragY: CGFloat?
+    @State private var chatSearchText = ""
+    @State private var expandedGroups: Set<AppConversationSidebarState> = Self.loadExpandedGroups()
+    private static let expandedGroupsKey = "TUFFSidebarExpandedGroups"
+
+    private static func loadExpandedGroups() -> Set<AppConversationSidebarState> {
+        guard let raw = UserDefaults.standard.array(forKey: expandedGroupsKey) as? [String] else {
+            return [.done, .working]
+        }
+        return Set(raw.compactMap(AppConversationSidebarState.init(rawValue:)))
+    }
+    @State private var expandedSubagentParents: Set<UUID> = []
     /// The Settings tab last shown among the app's own settings, kept while
     /// the person goes back to Chat.
     /// `TUFF_OPEN_SECTION=search` (general, models, search, advanced) picks
@@ -126,6 +133,67 @@ struct RootView: View {
             if let renameTarget { model.renameConversation(renameTarget, to: renameText) }
             renameTarget = nil
         }
+        .sheet(isPresented: Binding(
+            get: { model.mcpApprovalRequest != nil },
+            set: { presented in if !presented, model.mcpApprovalRequest != nil {
+                model.answerMCPApproval(.deny)
+            } })) {
+            if let request = model.mcpApprovalRequest {
+                TUFFNoticeCard(
+                    symbol: "hammer.circle",
+                    title: "Allow MCP tool?",
+                    message: "\(request.server) wants to run \(request.originalName) with arguments:\n\(request.displayArgumentsText)",
+                    actions: [
+                        // Deny is the default, as it was in the alert.
+                        .primary("Deny") { model.answerMCPApproval(.deny) },
+                        .secondary("Allow once") { model.answerMCPApproval(.allowOnce) },
+                        .secondary("Always allow this tool") { model.answerMCPApproval(.alwaysAllow) },
+                    ],
+                    scrollableMessage: true)
+                .presentationBackground(TUFFDesign.cardColor)
+            }
+        }
+        .onChange(of: model.conversationStore.selectedConversationID) { _, newID in
+            guard let newID else { return }
+            if let parentID = model.conversationStore.parent(of: newID)?.id {
+                expandedSubagentParents.insert(parentID)
+                if let parent = model.conversationStore.conversations.first(where: { $0.id == parentID }) {
+                    expandedGroups.insert(model.sidebarSection(for: parent))
+                }
+            } else if let record = model.conversationStore.conversations.first(where: { $0.id == newID }) {
+                expandedGroups.insert(model.sidebarSection(for: record))
+            }
+        }
+        .onChange(of: chatSearchText) { _, newValue in
+            let query = newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !query.isEmpty else { return }
+            expandedGroups.formUnion(AppConversationSidebarState.allCases)
+            for chat in model.conversationStore.conversations where chat.isSubagent {
+                if chat.title.lowercased().contains(query), let parentID = chat.parentConversationID {
+                    expandedSubagentParents.insert(parentID)
+                }
+            }
+        }
+        .onChange(of: expandedGroups) { _, newValue in
+            UserDefaults.standard.set(newValue.map(\.rawValue), forKey: Self.expandedGroupsKey)
+        }
+        .onAppear {
+            let topLevel = model.conversationStore.topLevelConversations
+            if UserDefaults.standard.object(forKey: Self.expandedGroupsKey) == nil,
+               !topLevel.contains(where: { model.sidebarSection(for: $0) == .done }) {
+                expandedGroups.insert(.settled)
+            }
+            if let selectedID = model.conversationStore.selectedConversationID {
+                if let parentID = model.conversationStore.parent(of: selectedID)?.id {
+                    expandedSubagentParents.insert(parentID)
+                    if let parent = model.conversationStore.conversations.first(where: { $0.id == parentID }) {
+                        expandedGroups.insert(model.sidebarSection(for: parent))
+                    }
+                } else if let record = model.conversationStore.conversations.first(where: { $0.id == selectedID }) {
+                    expandedGroups.insert(model.sidebarSection(for: record))
+                }
+            }
+        }
         .tuffConfirm("Delete \u{201C}\(deletionTarget?.title ?? "")\u{201D}?",
                      isPresented: deletionDialogIsPresented,
                      message: "This chat is removed from this Mac and can't be restored.",
@@ -193,7 +261,7 @@ struct RootView: View {
     /// own labels.
     private var zoom: CGFloat { model.zoomLevel.scale }
 
-    private let sidebarOuterInset = SidebarToggleButton.panelInset
+    private let sidebarOuterInset = SidebarHeaderButtons.panelInset
     private let sidebarCornerStyle: RoundedCornerStyle = .continuous
 
     private var sidebarColumnWidth: CGFloat {
@@ -218,10 +286,16 @@ struct RootView: View {
         .ignoresSafeArea(.container, edges: .top)
         .background { windowSurface }
         .overlay(alignment: .topLeading) {
-            SidebarToggleButton(collapsed: sidebarIsHidden,
-                                besideStrip: navigation.destination == .chat,
-                                sidebarWidth: AppWindowLayout.sidebarIdealWidth * zoom,
-                                action: toggleSidebar)
+            SidebarHeaderButtons(
+                collapsed: sidebarIsHidden,
+                besideStrip: navigation.destination == .chat,
+                sidebarWidth: AppWindowLayout.sidebarIdealWidth * zoom,
+                settingsActive: navigation.destination != .chat,
+                settingsBusy: benchmarks.isRunning,
+                toggleSidebar: toggleSidebar,
+                toggleSettings: {
+                    navigation.select(navigation.destination == .chat ? .settings : .chat)
+                })
                 .ignoresSafeArea()
         }
         .environment(\.controlActiveState, .active)
@@ -248,107 +322,86 @@ struct RootView: View {
             // content, just below the status strip.
             .overlay { TUFFNoticeOverlay(center: TUFFNoticeCenter.shared) }
             .disclosureGroupStyle(.tuff)
+            .environment(\.openConversationAction) { id in
+                navigation.select(.chat)
+                model.openConversation(id: id)
+            }
     }
 
-    /// A plain scrolling stack rather than a `List`: every row already draws
-    /// its own selection and hover, and a sidebar list drew the right-click
-    /// outline in the system accent whatever accent the app was set to.
+    /// T3 Code-style sidebar: unified search + new-chat toolbar row, Done anchored
+    /// at the top (expanded), Working (expanded) above Settled at the bottom, and
+    /// clean indented sub-agent trees joined by a subtle hairline connector.
     private var sidebar: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 4) {
-                // The sidebar is for chats. Settings, which holds Models,
-                // Server and Benchmarks as tabs, is the cog in the header.
-                newChatButton
-                    .padding(.bottom, 4)
-                if model.conversationStore.conversations.isEmpty {
-                    chatsEmptyState
-                        .transition(.opacity)
-                } else {
-                    ForEach(AppConversationDateGroup.grouped(
-                        model.conversationStore.conversations), id: \.group) { section in
-                        Text(section.group.rawValue.uppercased())
-                            .appFont(.caption2.weight(.semibold))
-                            .tracking(0.6)
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, SidebarMetrics.rowInset)
-                            .padding(.top, 12)
-                            .padding(.bottom, 4)
-                            .accessibilityAddTraits(.isHeader)
-                            .transition(.opacity)
-                        ForEach(section.conversations) { conversation in
-                            conversationRow(conversation)
+        let grouped = sidebarGroups
+        let byParent = grouped.childrenByParent
+        let doneSection = grouped.done
+        let workingSection = grouped.working
+        let settledSection = grouped.settled
+        let hasAnyChats = grouped.hasAnyChats
+        let hasAnyMatch = !doneSection.isEmpty || !workingSection.isEmpty || !settledSection.isEmpty
+        return VStack(spacing: 0) {
+            VStack(spacing: 8) {
+                brandHeader.padding(.top, sidebarOuterInset + 44)
+                sidebarTopBar
+                    .padding(.horizontal, SidebarMetrics.edgeInset)
+                    .padding(.bottom, 6)
+            }
+            GeometryReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if !hasAnyChats {
+                            chatsEmptyState
                                 .transition(.opacity)
-                        }
-                    }
-                }
-            }
-            // One glass pill marks the open chat. It glides to another chat
-            // when one is opened, and can be dragged down the list to open
-            // the chat it is let go on.
-            .background(alignment: .topLeading) {
-                if let frame = chatPillFrame {
-                    TUFFGlassPill(cornerRadius: SidebarMetrics.rowRadius,
-                                  isHovered: draggedChatID != nil)
-                        .frame(width: frame.width, height: frame.height)
-                        .offset(x: frame.minX, y: frame.minY)
-                }
-            }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 6, coordinateSpace: .named(Self.chatListSpace))
-                    .onChanged { value in
-                        guard openChatID != nil else { return }
-                        var follow = Transaction()
-                        follow.animation = .interactiveSpring(response: 0.12, dampingFraction: 0.9)
-                        withTransaction(follow) {
-                            chatDragY = value.location.y
-                            if let hit = chatRowFrames.first(where: {
-                                $0.value.minY <= value.location.y && value.location.y <= $0.value.maxY
-                            })?.key {
-                                draggedChatID = hit
+                            Spacer(minLength: 0)
+                        } else if !hasAnyMatch {
+                            Text("No matching chats")
+                                .appFont(.caption)
+                                .foregroundStyle(.tertiary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 20)
+                            Spacer(minLength: 0)
+                        } else {
+                            // Top: Done (open by default)
+                            if !doneSection.isEmpty {
+                                sidebarSection(.done, conversations: doneSection, childrenByParent: byParent)
+                            }
+                            Spacer(minLength: 16)
+                            // Bottom stack: Working (open by default) above Settled (far bottom)
+                            VStack(alignment: .leading, spacing: 2) {
+                                sidebarSection(.working, conversations: workingSection, childrenByParent: byParent)
+                                if !settledSection.isEmpty {
+                                    sidebarSection(.settled, conversations: settledSection, childrenByParent: byParent)
+                                }
                             }
                         }
                     }
-                    .onEnded { _ in
-                        let id = draggedChatID
-                        withAnimation(TUFFMotion.standard) {
-                            draggedChatID = nil
-                            chatDragY = nil
-                            if let id, id != openChatID,
-                               let target = model.conversationStore.conversations.first(where: { $0.id == id }),
-                               canOpen(target) {
-                                model.selectConversation(target)
-                            }
-                        }
-                    })
-            .coordinateSpace(name: Self.chatListSpace)
-            .animation(chatDragY == nil ? TUFFMotion.standard : nil, value: openChatID)
-            // A chat added or deleted: the rest, and the pill, slide to
-            // their places.
-            .animation(TUFFMotion.standard, value: model.conversationStore.conversations.map(\.id))
-            .padding(.horizontal, SidebarMetrics.edgeInset)
-            .padding(.bottom, 8)
-        }
-        .scrollIndicators(.automatic)
-        // Keep labels, accents and controls at their focused appearance when
-        // another window becomes key; focus must not restyle navigation.
-        .environment(\.controlActiveState, .active)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            brandHeader.padding(.top, sidebarOuterInset + 44)
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+                    .frame(minHeight: max(0, proxy.size.height - 24), alignment: .top)
+                    .animation(TUFFMotion.standard, value: model.conversationStore.conversations.map(\.id))
+                    .animation(TUFFMotion.standard, value: expandedGroups)
+                    .animation(TUFFMotion.standard, value: expandedSubagentParents)
+                    .padding(.horizontal, SidebarMetrics.edgeInset)
+                    .padding(.bottom, 24)
+                }
+                .scrollIndicators(.automatic)
+                .mask {
+                    VStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 36)
+                        Color.clear.frame(height: 4)
+                    }
+                }
+                .clipped()
+            }
             selectedModelFooter.padding(.bottom, sidebarOuterInset)
         }
+        .environment(\.controlActiveState, .active)
         .background {
-            // The floating panel's tone. Opaque on purpose: a blurred,
-            // see-through panel took on the wallpaper's color (blue over a
-            // blue desktop).
             RoundedRectangle(cornerRadius: AppWindowLayout.sidebarCornerRadius, style: sidebarCornerStyle)
                 .fill(TUFFDesign.sidebarColor)
                 .padding(.vertical, sidebarOuterInset)
                 .ignoresSafeArea(.container, edges: [.top, .bottom])
         }
-        // A quiet edge on the floating panel, drawn by us so it stays when
-        // the window is not key.
         .overlay {
             RoundedRectangle(cornerRadius: AppWindowLayout.sidebarCornerRadius, style: sidebarCornerStyle)
                 .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
@@ -359,16 +412,272 @@ struct RootView: View {
         .navigationTitle("TUFF")
     }
 
-    /// Starting a chat is the main thing the sidebar does, so it is a full
-    /// button with its shortcut rather than an icon beside a heading.
-    private var newChatButton: some View {
-        SidebarNewChatButton(isEnabled: canStartNewChat) {
-            navigation.select(.chat)
-            model.clearOutput()
+    /// Search field and compact New Chat icon button side by side, matching height
+    /// and horizontal margins cleanly.
+    private var sidebarTopBar: some View {
+        let barHeight = max(30, 30 * zoom)
+        return HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .appFont(.caption)
+                    .foregroundStyle(.tertiary)
+                TextField("Search chats", text: $chatSearchText)
+                    .textFieldStyle(.plain)
+                    .appFont(.callout)
+                if !chatSearchText.isEmpty {
+                    Button {
+                        chatSearchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .appFont(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search")
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(minHeight: barHeight)
+            .frame(maxWidth: .infinity)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: SidebarMetrics.rowRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: SidebarMetrics.rowRadius, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+
+            Button {
+                navigation.select(.chat)
+                model.clearOutput()
+            } label: {
+                Image(systemName: "square.and.pencil")
+                    .appFont(.callout.weight(.semibold))
+                    .foregroundStyle(TUFFMacTheme.onAccentColor)
+                    .frame(minWidth: barHeight, minHeight: barHeight)
+                    .background(TUFFMacTheme.accentColor,
+                                in: RoundedRectangle(cornerRadius: SidebarMetrics.rowRadius, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(!canStartNewChat)
+            .help("New Chat (⌘N)")
+            .accessibilityLabel("New Chat")
         }
     }
 
-    /// Where the chats will be. The New Chat button sits just above it.
+    private struct SidebarGroupsSnapshot {
+        var done: [AppConversationRecord] = []
+        var working: [AppConversationRecord] = []
+        var settled: [AppConversationRecord] = []
+        var childrenByParent: [UUID: [AppConversationRecord]] = [:]
+        var hasAnyChats = false
+    }
+
+    private var sidebarGroups: SidebarGroupsSnapshot {
+        let query = chatSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let all = model.conversationStore.conversations
+        var childrenByParent: [UUID: [AppConversationRecord]] = [:]
+        var topLevelAll: [AppConversationRecord] = []
+        for chat in all {
+            if let parentID = chat.parentConversationID {
+                childrenByParent[parentID, default: []].append(chat)
+            } else {
+                topLevelAll.append(chat)
+            }
+        }
+        for key in childrenByParent.keys {
+            childrenByParent[key]?.sort { $0.createdAt < $1.createdAt }
+        }
+        topLevelAll.sort { $0.updatedAt > $1.updatedAt }
+        var result = SidebarGroupsSnapshot(childrenByParent: childrenByParent, hasAnyChats: !topLevelAll.isEmpty)
+        for chat in topLevelAll {
+            let children = childrenByParent[chat.id] ?? []
+            if !query.isEmpty {
+                let matchesParent = chat.title.lowercased().contains(query)
+                    || modelName(for: chat.modelID).lowercased().contains(query)
+                let matchesChild = children.contains { $0.title.lowercased().contains(query) }
+                guard matchesParent || matchesChild else { continue }
+            }
+            let hasActiveChild = children.contains {
+                model.isConversationRunningDirectly($0.id) || $0.subagentStatus == .running || $0.subagentStatus == .queued
+            }
+            let isWorking = model.isConversationRunningDirectly(chat.id) || hasActiveChild
+            if isWorking {
+                result.working.append(chat)
+            } else if chat.sidebarState == .done {
+                result.done.append(chat)
+            } else {
+                result.settled.append(chat)
+            }
+        }
+        return result
+    }
+
+    private func sectionTitle(_ state: AppConversationSidebarState) -> String {
+        switch state {
+        case .working: "Working"
+        case .settled: "Settled"
+        case .done: "Done"
+        }
+    }
+
+    private func sidebarSection(
+        _ state: AppConversationSidebarState,
+        conversations: [AppConversationRecord],
+        childrenByParent: [UUID: [AppConversationRecord]]
+    ) -> some View {
+        let isExpanded = expandedGroups.contains(state)
+        return VStack(alignment: .leading, spacing: 2) {
+            Button {
+                if expandedGroups.contains(state) { expandedGroups.remove(state) }
+                else { expandedGroups.insert(state) }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.right")
+                        .appFont(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 10)
+                    Text(sectionTitle(state))
+                        .appFont(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Text("\(conversations.count)")
+                        .appFont(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.05), in: Capsule())
+                }
+                .padding(.horizontal, SidebarMetrics.rowInset - 2)
+                .padding(.top, 10)
+                .padding(.bottom, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+
+            if isExpanded {
+                if conversations.isEmpty {
+                    Text(state == .working ? "No active chats" : "None")
+                        .appFont(.caption2)
+                        .foregroundStyle(.quaternary)
+                        .padding(.horizontal, SidebarMetrics.rowInset + 10)
+                        .padding(.vertical, 4)
+                } else {
+                    ForEach(conversations) { conversation in
+                        conversationTree(conversation, children: childrenByParent[conversation.id] ?? [])
+                            .transition(.opacity)
+                    }
+                }
+            }
+        }
+    }
+
+    private func conversationTree(_ conversation: AppConversationRecord, children: [AppConversationRecord]) -> some View {
+        let childSelected = children.contains { isOpen($0) }
+        let parentSelected = isOpen(conversation)
+        let isSubagentExpanded = !children.isEmpty && expandedSubagentParents.contains(conversation.id)
+        let showsToggle = !children.isEmpty && (parentSelected || childSelected || isSubagentExpanded)
+        let hasActiveChild = children.contains {
+            $0.subagentStatus == .running || $0.subagentStatus == .queued || $0.subagentStatus == .waiting
+        }
+        let isWorking = model.isConversationRunningDirectly(conversation.id) || children.contains {
+            model.isConversationRunningDirectly($0.id) || $0.subagentStatus == .running || $0.subagentStatus == .queued
+        }
+        let isWaiting = model.isConversationWaitingForApproval(conversation.id)
+            || children.contains { $0.subagentStatus == .waiting }
+        let wrapInGroupPill = isSubagentExpanded || (parentSelected && showsToggle)
+        let baseSubtitle = isWaiting ? "Waiting for approval"
+            : (isWorking ? "Working…" : modelName(for: conversation.modelID))
+        let subtitle = (!children.isEmpty && !showsToggle)
+            ? "\(baseSubtitle) · \(children.count) sub-agent\(children.count == 1 ? "" : "s")"
+            : baseSubtitle
+
+        return VStack(alignment: .leading, spacing: 0) {
+            SidebarChatRow(
+                title: conversation.title,
+                subtitle: subtitle,
+                timestamp: AppConversationDateGroup.shortTimestamp(for: conversation.updatedAt),
+                isSelected: parentSelected,
+                isWorking: isWorking,
+                isWaiting: isWaiting,
+                isRowEnabled: canOpen(conversation),
+                highlightsRowDirectly: !wrapInGroupPill,
+                subagentCount: showsToggle ? children.count : 0,
+                subagentsExpanded: isSubagentExpanded,
+                subagentsActive: hasActiveChild,
+                toggleSubagents: showsToggle ? {
+                    if expandedSubagentParents.contains(conversation.id) {
+                        expandedSubagentParents.remove(conversation.id)
+                    } else {
+                        expandedSubagentParents.insert(conversation.id)
+                    }
+                } : nil,
+                onRename: {
+                    renameText = conversation.title
+                    renameTarget = conversation
+                },
+                onDelete: model.canDeleteConversation(conversation) ? {
+                    deletionTarget = conversation
+                } : nil,
+                contextMenuContent: {
+                    if conversation.sidebarState == .done {
+                        Button("Move to Settled") {
+                            model.setSidebarState(.settled, for: conversation)
+                        }
+                    } else {
+                        Button("Mark as Done") {
+                            model.setSidebarState(.done, for: conversation)
+                        }
+                    }
+                    Button("Rename…") {
+                        renameText = conversation.title
+                        renameTarget = conversation
+                    }
+                    Divider()
+                    Button("Delete…", role: .destructive) {
+                        deletionTarget = conversation
+                    }
+                    .disabled(!model.canDeleteConversation(conversation))
+                }
+            ) {
+                navigation.select(.chat)
+                model.selectConversation(conversation)
+            }
+
+            if isSubagentExpanded {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(children) { child in
+                        subagentChildRow(child)
+                    }
+                }
+                .padding(.leading, 14)
+                .padding(.trailing, 5)
+                .overlay(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.12))
+                        .frame(width: 1)
+                        .padding(.leading, 10)
+                        .padding(.vertical, 5)
+                }
+                .padding(.top, 1)
+                .padding(.bottom, 5)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .background {
+            if wrapInGroupPill {
+                RoundedRectangle(cornerRadius: SidebarMetrics.rowRadius + 2, style: .continuous)
+                    .fill(Color.primary.opacity((parentSelected || childSelected) ? 0.08 : 0.05))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: SidebarMetrics.rowRadius + 2, style: .continuous)
+                            .strokeBorder(Color.primary.opacity((parentSelected || childSelected) ? 0.11 : 0.07), lineWidth: 1)
+                    )
+            }
+        }
+    }
+
+    /// Shown when no saved chats exist yet.
     private var chatsEmptyState: some View {
         VStack(spacing: 6) {
             Image(systemName: "bubble.left.and.bubble.right")
@@ -424,69 +733,50 @@ struct RootView: View {
         isOpen(conversation) || model.canSelectConversation(conversation)
     }
 
-    private nonisolated static let chatListSpace = "TUFFChatList"
-
     private func toggleSidebar() {
         sidebarIsHidden.toggle()
     }
 
-    /// The glass pill's frame: the open (or dragged-over) chat's row, or
-    /// while dragging, that row's size centred on the pointer, kept within
-    /// the list.
-    private var chatPillFrame: CGRect? {
-        guard let id = draggedChatID ?? openChatID, var frame = chatRowFrames[id] else { return nil }
-        if let y = chatDragY {
-            let tops = chatRowFrames.values.map(\.minY)
-            let bottoms = chatRowFrames.values.map(\.maxY)
-            frame.origin.y = min(max(y - frame.height / 2, tops.min() ?? 0),
-                                 (bottoms.max() ?? frame.maxY) - frame.height)
+    private func subagentChildRow(_ child: AppConversationRecord) -> some View {
+        let status = child.subagentStatus ?? .finished
+        let statusLabel: String = switch status {
+        case .queued: "Queued"
+        case .running: "Running"
+        case .waiting: "Waiting"
+        case .finished: "Finished"
+        case .failed: "Failed"
+        case .cancelled: "Stopped"
         }
-        return frame
-    }
-
-    /// The open chat, when Chat is the screen showing.
-    private var openChatID: UUID? {
-        navigation.destination == .chat ? model.conversationStore.selectedConversationID : nil
-    }
-
-    private func conversationRow(_ conversation: AppConversationRecord) -> some View {
-        SidebarChatRow(
-            title: conversation.title,
-            subtitle: modelName(for: conversation.modelID),
-            timestamp: AppConversationDateGroup.shortTimestamp(for: conversation.updatedAt),
-            isSelected: isOpen(conversation)
+        return SidebarSubagentRow(
+            title: child.title,
+            status: status,
+            statusLabel: statusLabel,
+            timestamp: AppConversationDateGroup.shortTimestamp(for: child.updatedAt),
+            isSelected: isOpen(child)
         ) {
-            // Opening a chat means showing it. Selecting one from Models or
-            // Settings used to load it silently behind whatever screen was up,
-            // so the click looked like it had done nothing.
             navigation.select(.chat)
-            model.selectConversation(conversation)
+            model.selectConversation(child)
         }
-        .disabled(!canOpen(conversation))
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.chatListSpace)) } action: {
-            chatRowFrames[conversation.id] = $0
-        }
+        .disabled(!canOpen(child))
         .contextMenu {
             Button("Rename…") {
-                renameText = conversation.title
-                renameTarget = conversation
+                renameText = child.title
+                renameTarget = child
             }
             Divider()
             Button("Delete…", role: .destructive) {
-                deletionTarget = conversation
+                deletionTarget = child
             }
-            .disabled(!model.canDeleteConversation(conversation))
+            .disabled(!model.canDeleteConversation(child))
         }
-        .accessibilityLabel("\(conversation.title), \(modelName(for: conversation.modelID))")
-        .accessibilityValue(isOpen(conversation) ? "Selected" : "")
-        .accessibilityHint("Opens this saved chat")
-        .accessibilityAddTraits(isOpen(conversation) ? .isSelected : [])
+        .accessibilityLabel("Sub-agent \(child.title), \(statusLabel)")
+        .accessibilityAddTraits(isOpen(child) ? .isSelected : [])
         .accessibilityAction(named: "Rename chat") {
-            renameText = conversation.title
-            renameTarget = conversation
+            renameText = child.title
+            renameTarget = child
         }
         .accessibilityAction(named: "Delete chat") {
-            deletionTarget = conversation
+            if model.canDeleteConversation(child) { deletionTarget = child }
         }
     }
 
@@ -518,11 +808,6 @@ struct RootView: View {
                 .lineLimit(1)
                 .fixedSize()
             Spacer(minLength: 0)
-            SidebarSettingsButton(
-                isActive: navigation.destination != .chat,
-                isBusy: benchmarks.isRunning) {
-                navigation.select(navigation.destination == .chat ? .settings : .chat)
-            }
         }
         .padding(.horizontal, SidebarMetrics.edgeInset + SidebarMetrics.rowInset - 3)
         .padding(.top, 10)
@@ -579,13 +864,139 @@ struct RootView: View {
 
 }
 
-/// The selected-row highlight: an inset rounded pill, as in Finder and
-/// Mail, rather than a band running edge to edge.
-/// One saved chat: its title, the model it was with, and when it was last
-/// used, with a hover highlight so the list reads as clickable.
-private struct SidebarChatRow: View {
+/// One saved chat row styled after T3 Code: compact single-line title, quiet
+/// secondary line, right-aligned time (with status indicator only while active),
+/// and an optional nested sub-agents toggle shown when selected or expanded.
+private struct SidebarChatRow<MenuContent: View>: View {
     let title: String
     let subtitle: String
+    let timestamp: String
+    let isSelected: Bool
+    var isWorking = false
+    var isWaiting = false
+    var isRowEnabled = true
+    var highlightsRowDirectly = true
+    var subagentCount = 0
+    var subagentsExpanded = false
+    var subagentsActive = false
+    var toggleSubagents: (() -> Void)? = nil
+    var onRename: (() -> Void)? = nil
+    var onDelete: (() -> Void)? = nil
+    @ViewBuilder let contextMenuContent: () -> MenuContent
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            primaryRowButton
+            if subagentCount > 0, let toggleSubagents {
+                subagentToggleButton(toggleSubagents)
+            }
+        }
+        .background { rowBackground }
+        .onHover { isHovered = $0 }
+        .animation(TUFFMotion.hover, value: isHovered)
+        .help(title)
+    }
+
+    private var primaryRowButton: some View {
+        let a11yLabel = "\(title), \(subtitle)"
+        let a11yValue = isSelected ? "Selected" : ""
+        return Button(action: action) {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .appFont(isSelected ? .callout.weight(.semibold) : .callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(subtitle)
+                        .appFont(.caption2)
+                        .foregroundStyle(isWaiting ? AnyShapeStyle(TUFFMacTheme.accentTextColor)
+                                                   : AnyShapeStyle(TUFFDesign.secondaryTextColor))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                trailingMeta
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, SidebarMetrics.rowInset)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.primary)
+        .disabled(!isRowEnabled)
+        .contextMenu(menuItems: contextMenuContent)
+        .accessibilityLabel(a11yLabel)
+        .accessibilityValue(a11yValue)
+        .accessibilityHint("Opens this saved chat")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityAction(named: "Rename chat") { onRename?() }
+        .accessibilityAction(named: "Delete chat") { onDelete?() }
+    }
+
+    private func subagentToggleButton(_ toggle: @escaping () -> Void) -> some View {
+        Button(action: toggle) {
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.right")
+                    .appFont(.caption2.weight(.semibold))
+                    .rotationEffect(.degrees(subagentsExpanded ? 90 : 0))
+                    .frame(width: 8)
+                Text("\(subagentsExpanded ? "Hide" : "View") \(subagentCount) sub-agent\(subagentCount == 1 ? "" : "s")")
+                    .appFont(.caption2.weight(.medium))
+                if subagentsActive {
+                    Circle()
+                        .fill(TUFFMacTheme.accentColor)
+                        .frame(width: 5, height: 5)
+                }
+            }
+            .foregroundStyle(subagentsActive ? AnyShapeStyle(TUFFMacTheme.accentTextColor) : AnyShapeStyle(.tertiary))
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, SidebarMetrics.rowInset)
+        .padding(.bottom, 5)
+        .accessibilityLabel("\(subagentCount) sub-agent\(subagentCount == 1 ? "" : "s")")
+        .accessibilityValue(subagentsExpanded ? "Expanded" : "Collapsed")
+    }
+
+    @ViewBuilder
+    private var rowBackground: some View {
+        if highlightsRowDirectly {
+            RoundedRectangle(cornerRadius: SidebarMetrics.rowRadius, style: .continuous)
+                .fill(isSelected ? Color.primary.opacity(0.09)
+                      : (isHovered ? Color.primary.opacity(0.045) : .clear))
+        } else if isHovered && !isSelected {
+            RoundedRectangle(cornerRadius: SidebarMetrics.rowRadius, style: .continuous)
+                .fill(Color.primary.opacity(0.03))
+        }
+    }
+
+    private var trailingMeta: some View {
+        HStack(spacing: 4) {
+            if isWaiting {
+                Circle()
+                    .fill(Color.orange)
+                    .frame(width: 6, height: 6)
+            } else if isWorking {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.75)
+            }
+            Text(timestamp)
+                .appFont(.caption2.monospacedDigit())
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+        }
+    }
+}
+
+/// A smaller, indented child sub-agent row nested under its parent chat.
+private struct SidebarSubagentRow: View {
+    let title: String
+    let status: AppSubagentStatus
+    let statusLabel: String
     let timestamp: String
     let isSelected: Bool
     let action: () -> Void
@@ -593,83 +1004,52 @@ private struct SidebarChatRow: View {
 
     var body: some View {
         Button(action: action) {
-            // The time sits under the title, beside the model, so a narrow
-            // sidebar gives the title the whole width.
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .appFont(isSelected ? .body.weight(.semibold) : .body)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                HStack(spacing: 4) {
-                    Text(subtitle)
-                        .lineLimit(1)
-                    Text("·")
-                    Text(timestamp)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .layoutPriority(1)
+            HStack(spacing: 6) {
+                Group {
+                    switch status {
+                    case .running:
+                        ProgressView().controlSize(.mini).scaleEffect(0.65)
+                    case .queued:
+                        Image(systemName: "clock").foregroundStyle(.tertiary)
+                    case .waiting:
+                        Circle().fill(Color.orange).frame(width: 5, height: 5)
+                    case .finished:
+                        Image(systemName: "checkmark.circle").foregroundStyle(.secondary)
+                    case .failed:
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                    case .cancelled:
+                        Image(systemName: "stop.circle").foregroundStyle(.tertiary)
+                    }
                 }
                 .appFont(.caption2)
-                // Grey in the selected row as well: the accent at secondary
-                // strength was too faint to read on the accent tint.
-                .foregroundStyle(TUFFDesign.secondaryTextColor)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, SidebarMetrics.rowInset)
-            .padding(.vertical, 7)
-            // The open chat's glass is drawn once for the whole list, so it
-            // can slide between rows; each row only shows hover.
-            .background(SidebarSelection(isSelected: false, isHovered: isHovered && !isSelected))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.primary)
-        .onHover { isHovered = $0 }
-        .animation(TUFFMotion.hover, value: isHovered)
-        .help(title)
-    }
-}
-
-/// The sidebar's New Chat control: an accent tile with the icon, the label,
-/// and the shortcut, across the sidebar's width.
-private struct SidebarNewChatButton: View {
-    let isEnabled: Bool
-    let action: () -> Void
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: "plus")
-                    .appFont(.callout.weight(.bold))
-                    .foregroundStyle(TUFFMacTheme.onAccentColor)
-                    .frame(width: 24, height: 24)
-                    .background(TUFFMacTheme.accentColor,
-                                in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                Text("New Chat")
-                    .appFont(.body.weight(.medium))
-                    .foregroundStyle(.primary)
+                .frame(width: 12)
+                Text(title)
+                    .appFont(isSelected ? .caption.weight(.semibold) : .caption)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Spacer(minLength: 4)
-                Text("⌘N")
-                    .appFont(.caption)
-                    .foregroundStyle(.tertiary)
+                if status != .finished {
+                    Text(statusLabel)
+                        .appFont(.caption2)
+                        .foregroundStyle(status == .failed ? AnyShapeStyle(.red) : AnyShapeStyle(.tertiary))
+                        .lineLimit(1)
+                }
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 7)
-            .tuffGlass(RoundedRectangle(cornerRadius: 14, style: .continuous),
-                       tint: TUFFMacTheme.accentColor.opacity(0.18),
-                       highlighted: isHovered && isEnabled)
-            .scaleEffect(isHovered && isEnabled ? 1.02 : 1)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? Color.primary.opacity(0.09)
+                          : (isHovered ? Color.primary.opacity(0.045) : .clear))
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        // Not dimmed when the open chat is already empty: a faded button
-        // read as broken. It just does nothing then.
-        .disabled(!isEnabled)
+        .foregroundStyle(isSelected ? .primary : .secondary)
         .onHover { isHovered = $0 }
         .animation(TUFFMotion.hover, value: isHovered)
-        .help("New Chat (⌘N)")
-        .accessibilityLabel("New Chat")
+        .help("\(title) (\(statusLabel))")
     }
 }
 
@@ -689,40 +1069,6 @@ private struct SidebarSelection: View {
     }
 }
 
-/// Settings, from the sidebar header: a bare cog, accent-colored while
-/// Settings is open, with a spinner while a benchmark runs there.
-private struct SidebarSettingsButton: View {
-    let isActive: Bool
-    let isBusy: Bool
-    let action: () -> Void
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: action) {
-            ZStack {
-                if isBusy {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Image(systemName: "gearshape")
-                        .appFont(.body.weight(.medium))
-                }
-            }
-            .foregroundStyle(isActive ? AnyShapeStyle(TUFFMacTheme.accentTextColor)
-                                      : AnyShapeStyle(TUFFDesign.secondaryTextColor))
-            .frame(width: 32, height: 32)
-            // Just the icon: tinted while Settings is open, brighter on hover.
-            .opacity(isHovered || isActive ? 1 : 0.8)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .animation(TUFFMotion.hover, value: isHovered)
-        .help(isActive ? "Back to Chat" : "Settings (⌘,)")
-        .accessibilityLabel("Settings")
-        .accessibilityAddTraits(isActive ? .isSelected : [])
-    }
-}
-
 /// Spacing shared by every sidebar element, so the brand mark, the row icons,
 /// the chat titles and the footer all start on one line.
 private enum SidebarMetrics {
@@ -730,7 +1076,7 @@ private enum SidebarMetrics {
     static let edgeInset: CGFloat = 10
     /// From a row's highlight to its content.
     static let rowInset: CGFloat = 10
-    static let rowRadius: CGFloat = 14
+    static let rowRadius: CGFloat = 10
 }
 
 private struct SidebarDestinationRow: View {
@@ -892,14 +1238,13 @@ private struct ChatWorkspaceView: View {
                     // While the sidebar slides, held at the width it had so
                     // the text re-wraps once at the end, not on every frame.
                     OutputPaneView(model: model, bottomInset: conversationChromeHeight)
-                        // The transcript passes under the floating strip and
-                        // fades out behind it, so nothing shows above the
-                        // strip or beside the traffic lights.
+                        // The transcript fades smoothly before reaching the
+                        // floating status strip, so no text peeks behind it.
                         .mask(alignment: .top) {
                             VStack(spacing: 0) {
-                                Color.clear.frame(height: StatusHUDView.top(collapsed: sidebarIsHidden) + 6)
+                                Color.clear.frame(height: StatusHUDView.top(collapsed: sidebarIsHidden) + StatusHUDView.stripHeight)
                                 LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                                    .frame(height: StatusHUDView.stripHeight * 0.6)
+                                    .frame(height: 56)
                                 Color.black
                             }
                             .animation(TUFFMotion.sidebar, value: sidebarIsHidden)
@@ -1220,51 +1565,74 @@ private struct InvisibleToolbarItem: ToolbarContent {
     }
 }
 
-/// Shows or hides the sidebar. Open, a small glass circle at the sidebar's
-/// top right. Collapsed, the same small button is centred beside the chat
-/// strip, or stays beside the window controls in Settings. One view moves
-/// between those positions without changing its size.
-struct SidebarToggleButton: View {
+/// Top-left / sidebar top-right controls: Settings gear beside the sidebar
+/// toggle in matching glass circle style.
+struct SidebarHeaderButtons: View {
     let collapsed: Bool
-    /// In Chat, collapsed, it joins the status strip; elsewhere there is no
-    /// strip and it stays small in the title bar row.
     let besideStrip: Bool
     let sidebarWidth: CGFloat
-    let action: () -> Void
-    @State private var isHovered = false
+    let settingsActive: Bool
+    let settingsBusy: Bool
+    let toggleSidebar: () -> Void
+    let toggleSettings: () -> Void
+    @State private var sidebarHovered = false
+    @State private var settingsHovered = false
 
-    // Keep the control aligned with the titlebar row as native window
-    // corner geometry changes between macOS releases.
     static let panelInset = AppWindowLayout.sidebarPanelInset
     private static let titlebarInset: CGFloat = 23.5
     static let openSize: CGFloat = 30
     static let collapsedSize = StatusHUDView.stripHeight
+    static let spacing: CGFloat = 6
+    static let collapsedPairWidth = collapsedSize * 2 + spacing
 
     var body: some View {
         let size = collapsed && besideStrip ? Self.collapsedSize : Self.openSize
-        let openCentre = CGPoint(x: Self.panelInset + sidebarWidth - Self.titlebarInset,
-                                 y: Self.panelInset + Self.titlebarInset)
-        Button(action: action) {
-            Image(systemName: "sidebar.left")
-                .appFont(.body.weight(.medium))
-                .foregroundStyle(isHovered ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+        let openRightEdge = Self.panelInset + sidebarWidth - Self.titlebarInset + Self.openSize / 2
+        let openY = Self.panelInset + Self.titlebarInset - Self.openSize / 2
+        let pairWidth = size * 2 + Self.spacing
+        HStack(spacing: Self.spacing) {
+            Button(action: toggleSettings) {
+                ZStack {
+                    if settingsBusy {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "gearshape")
+                            .appFont(.body.weight(.medium))
+                    }
+                }
+                .foregroundStyle((settingsActive || settingsHovered) ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                 .frame(width: size, height: size)
                 .floatingChatHeader(Circle())
                 .contentShape(Circle())
-                .scaleEffect(isHovered ? 1.05 : 1)
+                .scaleEffect(settingsHovered ? 1.05 : 1)
+            }
+            .buttonStyle(.plain)
+            .onHover { settingsHovered = $0 }
+            .animation(TUFFMotion.hover, value: settingsHovered)
+            .help(settingsActive ? "Back to Chat" : "Settings (⌘,)")
+            .accessibilityLabel("Settings")
+            .accessibilityAddTraits(settingsActive ? .isSelected : [])
+
+            Button(action: toggleSidebar) {
+                Image(systemName: "sidebar.left")
+                    .appFont(.body.weight(.medium))
+                    .foregroundStyle(sidebarHovered ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                    .frame(width: size, height: size)
+                    .floatingChatHeader(Circle())
+                    .contentShape(Circle())
+                    .scaleEffect(sidebarHovered ? 1.05 : 1)
+            }
+            .buttonStyle(.plain)
+            .onHover { sidebarHovered = $0 }
+            .keyboardShortcut("s", modifiers: [.control, .command])
+            .animation(TUFFMotion.hover, value: sidebarHovered)
+            .help("Show or Hide Sidebar (⌃⌘S)")
+            .accessibilityLabel("Toggle sidebar")
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        // In Chat it joins the strip below the window controls. In Settings
-        // the small control sits beside them. One view handles every state.
         .padding(.top, collapsed && besideStrip
                   ? StatusHUDView.collapsedTop + (StatusHUDView.stripHeight - size) / 2
-                  : openCentre.y - size / 2)
+                  : openY)
         .padding(.leading, collapsed ? (besideStrip ? StatusHUDView.contentInset : 110)
-                  : openCentre.x - Self.openSize / 2)
-        .keyboardShortcut("s", modifiers: [.control, .command])
-        .animation(TUFFMotion.hover, value: isHovered)
-        .help("Show or Hide Sidebar (⌃⌘S)")
-        .accessibilityLabel("Toggle sidebar")
+                  : openRightEdge - pairWidth)
     }
 }

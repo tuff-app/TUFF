@@ -173,18 +173,23 @@ struct PromptComposerView: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             attachMenu
+                .fixedSize(horizontal: true, vertical: false)
             // Model and reasoning belong with the prompt they apply to, rather
             // than in a separate strip above the composer.
             ChatControlsView(model: model)
+                .fixedSize(horizontal: true, vertical: false)
             ToolToggleControls(model: model)
-            Spacer(minLength: 8)
+                .layoutPriority(-1)
+            Spacer(minLength: 4)
             contextMeter
                 .transition(.opacity)
             clearAction
                 .transition(.tuffArrival(scale: 0.8))
             GenerateControl(model: model)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
         }
         .animation(TUFFMotion.standard, value: model.contextUsage.isTight)
         .animation(TUFFMotion.standard, value: showsClearAction)

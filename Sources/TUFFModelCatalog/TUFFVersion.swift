@@ -6,5 +6,5 @@
 /// and `Scripts/check_app_version.rb` fails CI when it falls behind the newest
 /// published release.
 public enum TUFFVersion {
-    public static let current = "13.8.0"
+    public static let current = "14.0.0"
 }

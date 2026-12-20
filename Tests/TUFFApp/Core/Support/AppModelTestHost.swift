@@ -48,7 +48,8 @@ func makeAppModel(
     deletionCleanup: AppModelDeletionCleanup = .none,
     providerStore: AppRemoteProviderStore? = nil,
     // Never the real head installer: it would download from Hugging Face.
-    mtpInstaller: any AppMTPHeadInstallerClient = MockMTPHeadInstallerClient()
+    mtpInstaller: any AppMTPHeadInstallerClient = MockMTPHeadInstallerClient(),
+    mcpServers: AppMCPServers? = nil
 ) -> AppModel {
     AppModel(
         modelDirectory: modelDirectory,
@@ -65,5 +66,6 @@ func makeAppModel(
         toolStore: toolStore,
         providerStore: providerStore,
         deletionCleanup: deletionCleanup,
-        mtpInstaller: mtpInstaller)
+        mtpInstaller: mtpInstaller,
+        mcpServers: mcpServers)
 }

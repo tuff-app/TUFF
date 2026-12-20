@@ -41,6 +41,29 @@ struct ModelActionBanner: View {
                 Spacer(minLength: 8)
             }
             .transition(.tuffArrival(offsetY: 6))
+        } else if let offer = model.autoTuneOffer, model.canTuneAutomaticMemory {
+            banner(tint: TUFFMacTheme.accentTextColor) {
+                Image(systemName: offer.onBattery ? "battery.75" : "gauge.with.dots.needle.67percent")
+                    .foregroundStyle(TUFFMacTheme.accentTextColor)
+                    .accessibilityHidden(true)
+                Text(offer.onBattery
+                     ? "On battery, so TUFF skipped the 15-second Auto tune. Run it now?"
+                     : "Tune Auto (~15s) for this model and engine?")
+                    .appFont(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button("Not Now") {
+                    model.dismissAutoTuneOffer()
+                }
+                .buttonStyle(.tuffSecondary)
+                .controlSize(.regular)
+                Button("Run Tune") {
+                    model.runAutoTuneOffer()
+                }
+                .buttonStyle(.tuffSecondary)
+                .controlSize(.regular)
+            }
+            .transition(.tuffArrival(offsetY: 6))
         }
     }
 

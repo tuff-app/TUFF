@@ -61,6 +61,10 @@ struct OutputPaneView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
+                    if let selected = model.conversationStore.selectedConversation,
+                       let parent = model.conversationStore.parent(of: selected.id) {
+                        subagentBreadcrumb(child: selected, parent: parent)
+                    }
                     ForEach(model.conversation) { turn in
                         recordedMessage(turn)
                     }
@@ -131,6 +135,37 @@ struct OutputPaneView: View {
         withTransaction(transaction) {
             proxy.scrollTo(Self.bottomID, anchor: .bottom)
         }
+    }
+
+    private func subagentBreadcrumb(child: AppConversationRecord, parent: AppConversationRecord) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                model.openParent(of: child)
+            } label: {
+                Label(parent.title, systemImage: "chevron.left")
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(TUFFMacTheme.accentTextColor)
+            Text("·")
+                .foregroundStyle(.tertiary)
+            Text("Sub-agent")
+                .foregroundStyle(.secondary)
+            if let status = child.subagentStatus {
+                Text(status.rawValue.capitalized)
+                    .appFont(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+                    .foregroundStyle(status == .failed ? .red : .secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .appFont(.caption)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .tuffPanel(radius: 10)
     }
 
     private func recordedMessage(_ turn: AppChatTurn) -> some View {
