@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import TUFFDecodeProtocol
 @testable import TUFFEngine
 @testable import TUFFServerCore
 
@@ -23,6 +24,40 @@ struct OpenAIRequestFieldTests {
         }
         Issue.record("expected \(extra) to be refused")
         return ("", nil, "")
+    }
+
+
+    @Test func presencePenaltyIsAcceptedInRangeAndReachesTheEngineConfig() throws {
+        let validated = try OpenAIRequestValidator.validate(
+            try Self.decode(#""presence_penalty":1.5"#), modelID: "m", dialect: .chatml)
+        #expect(validated.generationConfig.presencePenalty == 1.5)
+        for value in ["-2", "0", "2"] {
+            let request = try Self.decode(#""presence_penalty":\#(value)"#)
+            let valid = try OpenAIRequestValidator.validate(request, modelID: "m", dialect: .chatml)
+            #expect(valid.generationConfig.presencePenalty == (value == "0" ? nil : Float(value)))
+        }
+        for value in ["2.1", "-2.1"] {
+            #expect(throws: ServerRequestError.self) {
+                try OpenAIRequestValidator.validate(
+                    try Self.decode(#""presence_penalty":\#(value)"#), modelID: "m", dialect: .chatml)
+            }
+        }
+        let translated = try HostServingTranslation.decodeRequest(
+            validated, generationID: UUID(), maxContextTokens: 4096,
+            runtimeOptions: DecodeRuntimeOptions(), images: [:])
+        #expect(translated.presencePenalty == 1.5)
+
+        #expect(throws: ServerRequestError.self) {
+            try OpenAIRequestValidator.validate(
+                try Self.decode(#""presence_penalty":1"#), modelID: "m", dialect: .chatml,
+                preStagedImages: [:], attachmentLease: nil, appleModel: true)
+        }
+        let remote = try OpenAIRequestValidator.validate(
+            try Self.decode(#""presence_penalty":1"#), modelID: "m",
+            dialect: .chatml, preStagedImages: [:], attachmentLease: nil, remoteModel: true)
+        #expect(throws: ServerRequestError.self) {
+            _ = try RemoteServerInferenceBackend.request(remote)
+        }
     }
 
     @Test func aMisspelledOptionIsRefusedWithTheFieldItMeant() throws {

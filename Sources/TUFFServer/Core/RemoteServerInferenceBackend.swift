@@ -23,6 +23,11 @@ struct RemoteServerInferenceBackend: ServerInferenceBackend {
             throw ServerRequestError.invalid(message: "repetition_penalty is not supported for provider models",
                                              param: "repetition_penalty", code: "unsupported_parameter")
         }
+        guard request.generationConfig.presencePenalty == nil
+                || request.generationConfig.presencePenalty == 0 else {
+            throw ServerRequestError.invalid(message: "presence_penalty is not supported for provider models",
+                                             param: "presence_penalty", code: "unsupported_parameter")
+        }
         var messages: [RemoteMessage] = []
         if let multimodal = request.multimodalMessages {
             for message in multimodal {

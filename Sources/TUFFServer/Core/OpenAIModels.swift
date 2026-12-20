@@ -819,8 +819,11 @@ public enum OpenAIRequestValidator {
         guard request.logprobs != true else {
             throw invalid("logprobs are not supported", "logprobs", "unsupported_value")
         }
-        guard request.presencePenalty == nil || request.presencePenalty == 0 else {
-            throw invalid("presence_penalty must be zero", "presence_penalty", "unsupported_value")
+        if let presencePenalty = request.presencePenalty {
+            guard presencePenalty.isFinite, (-2...2).contains(presencePenalty) else {
+                throw invalid("presence_penalty must be between -2 and 2",
+                              "presence_penalty", "invalid_value")
+            }
         }
         guard request.frequencyPenalty == nil || request.frequencyPenalty == 0 else {
             throw invalid("frequency_penalty must be zero", "frequency_penalty", "unsupported_value")
@@ -848,7 +851,8 @@ public enum OpenAIRequestValidator {
         if isApple, request.topK != nil || request.topP != nil || request.seed != nil
             || !(request.stop?.values.isEmpty ?? true) || request.enableThinking == true
             || (request.reasoningEffort.map { $0 != OpenAIReasoningEffort.none } == true) || !(request.tools?.isEmpty ?? true)
-            || (request.repetitionPenalty ?? 1) != 1 {
+            || (request.repetitionPenalty ?? 1) != 1
+            || (request.presencePenalty ?? 0) != 0 {
             throw invalid("Apple supports text, temperature and output limits; sampling filters, seeds, stops, reasoning, tools and penalties are unsupported", "model", "unsupported_parameter")
         }
         let temperature = request.temperature ?? 0.2
@@ -937,7 +941,7 @@ public enum OpenAIRequestValidator {
             throw invalid("ignore_eos requires a request without tools or tool history",
                           "ignore_eos", "unsupported_parameter")
         }
-        let config = GenerationConfig(maxNewTokens: maximum,
+        var config = GenerationConfig(maxNewTokens: maximum,
                                       temperature: temperature,
                                       topK: isApple ? nil : topK,
                                       topP: isApple ? nil : topP,
@@ -945,6 +949,7 @@ public enum OpenAIRequestValidator {
                                       seed: request.seed,
                                       stopStrings: request.stop?.values ?? [],
                                       ignoreEOS: request.ignoreEOS == true ? true : nil)
+        config.presencePenalty = request.presencePenalty == 0 ? nil : request.presencePenalty
         var validated = ValidatedChatRequest(messages: validatedMessages.messages,
                                     multimodalMessages: validatedMessages.multimodal,
                                     imageFiles: validatedMessages.imageFiles,

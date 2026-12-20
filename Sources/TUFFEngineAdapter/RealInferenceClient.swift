@@ -533,13 +533,15 @@ actor RealInferenceSession {
 
     static func generationConfig(for request: AppGenerationRequest,
                                  maxNewTokens: Int? = nil) -> GenerationConfig {
-        GenerationConfig(maxNewTokens: maxNewTokens ?? request.maxNewTokens,
-                         temperature: request.temperature,
-                         topK: request.topK,
-                         topP: request.topP,
-                         repetitionPenalty: request.repetitionPenalty,
-                         seed: request.seed,
-                         ignoreEOS: request.ignoreEOS ? true : nil)
+        var config = GenerationConfig(maxNewTokens: maxNewTokens ?? request.maxNewTokens,
+                                      temperature: request.temperature,
+                                      topK: request.topK,
+                                      topP: request.topP,
+                                      repetitionPenalty: request.repetitionPenalty,
+                                      seed: request.seed,
+                                      ignoreEOS: request.ignoreEOS ? true : nil)
+        config.presencePenalty = request.presencePenalty == 0 ? nil : request.presencePenalty
+        return config
     }
 
     /// The config a request decodes with. "Faster replies" off sends plain

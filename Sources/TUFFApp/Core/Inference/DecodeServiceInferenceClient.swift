@@ -25,6 +25,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         var socketPath: String?
         var directProcess: Process?
         var engineInstallation: InferenceEngineInstallation?
+        var capabilities: DecodeEngineCapabilities?
     }
 
     private let connection = Mutex(Connection())
@@ -117,6 +118,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                   capabilities.accepts(hello) else {
                 throw AppInferenceError.modelLoadFailed(reply.error ?? "inference engine handshake failed")
             }
+            connection.withLock { $0.capabilities = capabilities }
         }
         let request = DecodeLoadRequest(
             modelPath: modelDirectory.path, maxContextTokens: maxContextTokens,
@@ -198,6 +200,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         AsyncThrowingStream { continuation in
             Task.detached(priority: .userInitiated) { [self] in
                 do {
+                    try requirePresencePenaltySupport(request.presencePenalty)
                     guard let handles = currentHandles() else {
                         throw AppInferenceError.modelNotLoaded
                     }
@@ -214,7 +217,13 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                         }
                     }
                 } catch {
-                    continuation.finish(throwing: error)
+                    if case AppInferenceError.invalidRequest = error {
+                        continuation.yield(DecodeServiceEvent(kind: .failed,
+                            generationID: request.generationID, error: error.localizedDescription))
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: error)
+                    }
                 }
             }
             continuation.onTermination = { [weak self] termination in
@@ -234,6 +243,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
             let task = Task.detached(priority: .userInitiated) { [self] in
                 do {
                     try request.validate()
+                    try requirePresencePenaltySupport(request.presencePenalty)
                     guard let handles = currentHandles() else {
                         throw AppInferenceError.modelNotLoaded
                     }
@@ -286,6 +296,20 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                     else { task.cancel(); self?.cancel() }
                 }
             }
+        }
+    }
+
+    static func supportsPresencePenalty(capabilities: DecodeEngineCapabilities?) -> Bool {
+        capabilities?.features?.contains("presence-penalty") == true
+    }
+
+    private func requirePresencePenaltySupport(_ penalty: Float?) throws {
+        guard let penalty, penalty != 0 else { return }
+        guard requiresHandshake else { return }
+        let capabilities = connection.withLock { $0.capabilities }
+        guard Self.supportsPresencePenalty(capabilities: capabilities) else {
+            throw AppInferenceError.invalidRequest(
+                "This engine version does not support presence_penalty; update the engine or set it to 0.")
         }
     }
 

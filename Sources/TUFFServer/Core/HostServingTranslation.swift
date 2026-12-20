@@ -169,6 +169,7 @@ enum HostServingTranslation {
             topK: config.topK,
             topP: config.topP,
             repetitionPenalty: config.repetitionPenalty,
+            presencePenalty: config.presencePenalty,
             seed: config.seed,
             runtimeOptions: runtimeOptions,
             generationID: generationID,

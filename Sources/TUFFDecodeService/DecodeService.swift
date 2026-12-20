@@ -406,6 +406,7 @@ final class DecodeService: @unchecked Sendable {
             conversationKey: request.conversationKey,
             preservesFullHistory: request.preservesFullHistory,
             ignoreEOS: request.ignoreEOS)
+        generation.presencePenalty = request.presencePenalty ?? 0
         generation.automaticSpeculation = request.automaticSpeculation ?? true
         return generation
     }
