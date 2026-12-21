@@ -27,6 +27,12 @@ struct SearchSettingsView: View {
                                 options: AppSearchProviderKind.allCases,
                                 label: { $0.displayName })
                 .help(model.searchProvider.privacyNote)
+                if model.searchProvider == .duckDuckGo {
+                    Toggle("Fall back to Wikipedia when DuckDuckGo is blocked", isOn: $model.webSearchWikipediaFallback)
+                    Text("Uses DuckDuckGo Instant Answer and Wikipedia's public search API when DuckDuckGo blocks automated requests.")
+                        .settingsNote()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if model.searchProvider.requiresKey {
                     keyRow(model.searchProvider)
                 }
@@ -37,9 +43,11 @@ struct SearchSettingsView: View {
                         Task {
                             let toolbox = model.toolStore.makeToolbox(
                                 provider: model.searchProvider,
-                                webInSandbox: model.runWebInSandbox)
+                                webInSandbox: model.runWebInSandbox,
+                                wikipediaFallback: model.webSearchWikipediaFallback)
                             do {
-                                let res = try await toolbox.webSearch("TUFF macOS local LLM", 1)
+                                let res = try await toolbox.webSearch(
+                                    model.searchProvider == .wikipedia ? "Swift programming language" : "TUFF macOS local LLM", 1)
                                 searchTestResult = "OK (\(res.results.count) result\(res.results.count == 1 ? "" : "s") via \(res.provider.displayName))"
                             } catch {
                                 searchTestResult = "\(error)"
@@ -142,7 +150,7 @@ struct SearchSettingsView: View {
     /// The settings whose value decides which rows the page has.
     private var rowsKey: String {
         "\(model.runWebInSandbox)\(sandboxFailed)\(model.runFilesInSandbox)\(filesSandboxFailed)"
-            + "\(model.searchProvider)\(model.toolStore.folders.map(\.id))"
+            + "\(model.searchProvider)\(model.webSearchWikipediaFallback)\(model.toolStore.folders.map(\.id))"
             + "\(model.toolStore.keyPresence[model.searchProvider] == true)\(model.toolStore.isIndexing)"
     }
 

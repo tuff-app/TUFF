@@ -18,6 +18,17 @@ extension EnvironmentValues {
     @Entry var openConversationAction: ((UUID) -> Void)? = nil
 }
 
+private struct SidebarToggleTransactionKey: TransactionKey {
+    static let defaultValue = false
+}
+
+extension Transaction {
+    var isSidebarToggle: Bool {
+        get { self[SidebarToggleTransactionKey.self] }
+        set { self[SidebarToggleTransactionKey.self] = newValue }
+    }
+}
+
 /// Identity for `.task(id:)` below: re-runs the sync into
 /// `TUFFAccentThemeStore` whenever either persisted accent setting changes.
 private struct AccentSettingsKey: Equatable {
@@ -122,7 +133,9 @@ struct RootView: View {
         .animation(TUFFMotion.standard, value: model.requiresModelInstallation)
         .animation(TUFFMotion.standard, value: model.error)
         .transaction { transaction in
-            if model.isRunning { transaction.animation = nil }
+            if model.isRunning && !transaction.isSidebarToggle {
+                transaction.animation = nil
+            }
         }
         // App sheets rather than system alerts: an alert draws Delete in red
         // and its default button in the system accent, whatever accent TUFF
@@ -275,7 +288,8 @@ struct RootView: View {
             sidebar
                 .frame(width: AppWindowLayout.sidebarIdealWidth * zoom)
                 .padding(.horizontal, sidebarOuterInset)
-                .frame(width: sidebarIsHidden ? 0 : sidebarColumnWidth, alignment: .leading)
+                .opacity(sidebarIsHidden ? 0 : 1)
+                .frame(width: sidebarIsHidden ? 0 : sidebarColumnWidth, alignment: .trailing)
                 .clipped()
                 .allowsHitTesting(!sidebarIsHidden)
                 .accessibilityHidden(sidebarIsHidden)
@@ -622,11 +636,11 @@ struct RootView: View {
                 } : nil,
                 contextMenuContent: {
                     if conversation.sidebarState == .done {
-                        Button("Move to Settled") {
+                        Button("Settle") {
                             model.setSidebarState(.settled, for: conversation)
                         }
                     } else {
-                        Button("Mark as Done") {
+                        Button("Unsettle") {
                             model.setSidebarState(.done, for: conversation)
                         }
                     }
@@ -734,7 +748,11 @@ struct RootView: View {
     }
 
     private func toggleSidebar() {
-        sidebarIsHidden.toggle()
+        var transaction = Transaction(animation: reduceMotion ? nil : TUFFMotion.sidebar)
+        transaction.isSidebarToggle = true
+        withTransaction(transaction) {
+            sidebarIsHidden.toggle()
+        }
     }
 
     private func subagentChildRow(_ child: AppConversationRecord) -> some View {

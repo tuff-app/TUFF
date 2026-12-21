@@ -194,13 +194,15 @@ struct OutputPaneView: View {
     }
 
     private var liveMessage: some View {
-        TranscriptMessageView(
+        let liveTextIsEmpty = model.outputResponsePlainText
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return TranscriptMessageView(
             prompt: model.outputPromptText,
             response: model.outputResponsePlainText,
             segments: TranscriptSegment.live(
                 rounds: model.outputToolRounds,
                 thinking: model.outputThinkingText,
-                liveTextIsEmpty: model.outputResponsePlainText.isEmpty,
+                liveTextIsEmpty: liveTextIsEmpty,
                 currentActivities: ToolActivityEntry.entries(from: model.outputCurrentToolActivities)),
             images: model.outputImageAttachments,
             documents: model.outputDocumentAttachments,
@@ -213,7 +215,7 @@ struct OutputPaneView: View {
                 // Only until something comes back: once the model is
                 // thinking or running tools, the activity box says so.
                 showsPrefillPlaceholder: model.isRunning
-                    && model.outputResponsePlainText.isEmpty
+                    && liveTextIsEmpty
                     && model.outputThinkingText.isEmpty
                     && model.phase != .tools
                     && model.outputToolRounds.isEmpty

@@ -318,6 +318,109 @@ enum DuckDuckGoLiteFixtures {
             _ = try await TavilySearchProvider(transport: transport, key: "k").search("x", count: 5)
         }
     }
+
+    @Test func duckDuckGoFallsBackToInstantAnswerWhenEnabledAndPagesAreBlocked() async throws {
+        let transport = FixtureHTTPTransport { request in
+            if request.url.host == DuckDuckGoSearchProvider.instantAnswerEndpoint.host {
+                return .json([
+                    "Heading": "Swift (programming language)",
+                    "AbstractText": "Swift is a compiled programming language.",
+                    "AbstractURL": "https://en.wikipedia.org/wiki/Swift_(programming_language)",
+                    "Results": [
+                        ["Text": "Official site - Swift", "FirstURL": "https://www.swift.org/"],
+                    ],
+                    "RelatedTopics": [
+                        ["Text": "Skipped DDG topic", "FirstURL": "https://duckduckgo.com/Objective-C"],
+                    ],
+                ])
+            }
+            return .html("", status: 202)
+        }
+        let response = try await DuckDuckGoSearchProvider(
+            transport: transport, usesInstantAnswerFallback: true
+        ).search("swift programming language", count: 5)
+        #expect(response.provider == .duckDuckGo)
+        #expect(response.results.map(\.url.absoluteString) == [
+            "https://en.wikipedia.org/wiki/Swift_(programming_language)",
+            "https://www.swift.org/",
+        ])
+        #expect(transport.requests.map(\.url.host) == [
+            DuckDuckGoSearchProvider.endpoint.host,
+            DuckDuckGoSearchProvider.liteEndpoint.host,
+            DuckDuckGoSearchProvider.instantAnswerEndpoint.host,
+        ])
+    }
+
+    @Test func wikipediaParsesResultsAndStripsMarkup() async throws {
+        let transport = FixtureHTTPTransport { _ in .json([
+            "query": ["search": [
+                ["title": "Swift (programming language)", "pageid": 42946389,
+                 "snippet": "A <span class=\"searchmatch\">Swift</span> programming guide."],
+            ]],
+        ]) }
+        let response = try await WikipediaSearchProvider(transport: transport)
+            .search("swift", count: 3)
+        #expect(response.provider == .wikipedia)
+        #expect(response.results == [AppWebResult(
+            title: "Swift (programming language)",
+            url: URL(string: "https://en.wikipedia.org/?curid=42946389")!,
+            excerpt: "A Swift programming guide.")])
+        let request = try #require(transport.requests.first)
+        #expect(request.url.host == WikipediaSearchProvider.endpoint.host)
+        #expect(request.url.query?.contains("srsearch=swift") == true)
+    }
+
+    @Test(arguments: [(429, AppWebSearchError.rateLimited(.wikipedia)),
+                      (500, AppWebSearchError.http(.wikipedia, status: 500))])
+    func wikipediaErrors(status: Int, expected: AppWebSearchError) async throws {
+        let transport = FixtureHTTPTransport { _ in .json([:], status: status) }
+        await #expect(throws: expected) {
+            _ = try await WikipediaSearchProvider(transport: transport).search("x", count: 3)
+        }
+    }
+
+    @Test func fallbackProviderUsesWikipediaOnBlockAndPreservesOriginalErrorIfBackupFails() async throws {
+        let okTransport = FixtureHTTPTransport { request in
+            if request.url.host == WikipediaSearchProvider.endpoint.host {
+                return .json(["query": ["search": [
+                    ["title": "Actors", "pageid": 123, "snippet": "Actor model."],
+                ]]])
+            }
+            return .html("", status: 202)
+        }
+        let fallback = FallbackWebSearchProvider(
+            primary: DuckDuckGoSearchProvider(transport: okTransport, usesInstantAnswerFallback: true),
+            backup: WikipediaSearchProvider(transport: okTransport))
+        let response = try await fallback.search("actors", count: 2)
+        #expect(response.provider == .wikipedia)
+        #expect(response.results.first?.title == "Actors")
+
+        let failTransport = FixtureHTTPTransport { request in
+            if request.url.host == WikipediaSearchProvider.endpoint.host {
+                return .json(["query": ["search": []]])
+            }
+            return .html("", status: 202)
+        }
+        let failingFallback = FallbackWebSearchProvider(
+            primary: DuckDuckGoSearchProvider(transport: failTransport, usesInstantAnswerFallback: true),
+            backup: WikipediaSearchProvider(transport: failTransport))
+        await #expect(throws: AppWebSearchError.blocked(.duckDuckGo, status: 202)) {
+            _ = try await failingFallback.search("actors", count: 2)
+        }
+    }
+
+    @Test func fallbackProviderDoesNotFallbackOnNoResults() async {
+        let transport = FixtureHTTPTransport { _ in
+            .html(DuckDuckGoFixtures.page([]) + #"<div class="no-results">No results.</div>"#)
+        }
+        let fallback = FallbackWebSearchProvider(
+            primary: DuckDuckGoSearchProvider(transport: transport, usesInstantAnswerFallback: true),
+            backup: WikipediaSearchProvider(transport: transport))
+        await #expect(throws: AppWebSearchError.noResults(.duckDuckGo)) {
+            _ = try await fallback.search("nothing", count: 2)
+        }
+        #expect(transport.requests.count == 1)
+    }
 }
 
 @Suite struct WebPageReaderTests {

@@ -5,6 +5,7 @@ import SwiftUI
 struct StatusHUDView: View {
     let model: AppModel
     @Environment(\.windowSidebarIsHidden) private var sidebarIsHidden
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var ejectTaps = 0
     private let noticeCenter = TUFFNoticeCenter.shared
 
@@ -33,7 +34,7 @@ struct StatusHUDView: View {
                      ? Self.contentInset + SidebarHeaderButtons.collapsedPairWidth + 10
                      : Self.contentInset)
             .padding(.trailing, Self.contentInset)
-            .animation(TUFFMotion.sidebar, value: collapsed)
+            .animation(reduceMotion ? nil : TUFFMotion.sidebar, value: collapsed)
             // No surface behind the strip: the transcript scrolls under it,
             // and the glass blurs it.
     }

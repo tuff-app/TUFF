@@ -2,6 +2,7 @@ import Foundation
 
 public enum AppSearchProviderKind: String, Codable, CaseIterable, Sendable, Identifiable {
     case duckDuckGo = "duckduckgo"
+    case wikipedia
     case brave
     case tavily
 
@@ -10,18 +11,26 @@ public enum AppSearchProviderKind: String, Codable, CaseIterable, Sendable, Iden
     public var displayName: String {
         switch self {
         case .duckDuckGo: "DuckDuckGo"
+        case .wikipedia: "Wikipedia"
         case .brave: "Brave Search"
         case .tavily: "Tavily"
         }
     }
 
-    public var requiresKey: Bool { self != .duckDuckGo }
+    public var requiresKey: Bool {
+        switch self {
+        case .duckDuckGo, .wikipedia: false
+        case .brave, .tavily: true
+        }
+    }
 
     /// Where the query goes, in the words the composer and Settings use.
     public var privacyNote: String {
         switch self {
         case .duckDuckGo:
-            "Searches send the query to DuckDuckGo. No key is needed. When DuckDuckGo challenges a search, TUFF tries its lite page once and otherwise reports the block."
+            "Searches send the query to DuckDuckGo. No key is needed. When DuckDuckGo blocks a search, TUFF tries its lite and Instant Answer endpoints, and can fall back to Wikipedia if enabled."
+        case .wikipedia:
+            "Searches send the query to Wikipedia's public search API. No key is needed. Best for factual and encyclopedic topics, not live news."
         case .brave:
             "Searches send the query to Brave Search with your API key."
         case .tavily:
@@ -69,9 +78,13 @@ public enum AppWebSearchError: Error, Equatable, Sendable, CustomStringConvertib
         case .rateLimited(let provider):
             "\(provider.displayName) is limiting requests or the plan's quota is used up. Try again later."
         case .blocked(let provider, let status):
-            "\(provider.displayName) refused the search (HTTP \(status)). It may be blocking automated requests."
+            provider == .duckDuckGo
+                ? "DuckDuckGo refused the search (HTTP \(status)). It often blocks automated requests; add a Brave Search or Tavily API key in Settings > Tools for reliable search."
+                : "\(provider.displayName) refused the search (HTTP \(status)). It may be blocking automated requests."
         case .challenge(let provider):
-            "\(provider.displayName) asked for a verification step that TUFF does not complete. No results were retrieved."
+            provider == .duckDuckGo
+                ? "DuckDuckGo asked for a verification step that TUFF does not complete. No results were retrieved. Add a Brave Search or Tavily API key in Settings > Tools for reliable search."
+                : "\(provider.displayName) asked for a verification step that TUFF does not complete. No results were retrieved."
         case .markupChanged(let provider):
             "\(provider.displayName) returned a page TUFF could not read. Its format may have changed."
         case .noResults(let provider):
@@ -117,12 +130,16 @@ public struct DuckDuckGoSearchProvider: AppWebSearchProvider {
     public let kind = AppSearchProviderKind.duckDuckGo
     public static let endpoint = URL(string: "https://html.duckduckgo.com/html/")!
     public static let liteEndpoint = URL(string: "https://lite.duckduckgo.com/lite/")!
+    public static let instantAnswerEndpoint = URL(string: "https://api.duckduckgo.com/")!
     private let transport: any AppHTTPTransport
     private let timeoutSeconds: Double
+    private let usesInstantAnswerFallback: Bool
 
-    public init(transport: any AppHTTPTransport, timeoutSeconds: Double = 15) {
+    public init(transport: any AppHTTPTransport, timeoutSeconds: Double = 15,
+                usesInstantAnswerFallback: Bool = false) {
         self.transport = transport
         self.timeoutSeconds = timeoutSeconds
+        self.usesInstantAnswerFallback = usesInstantAnswerFallback
     }
 
     public func search(_ query: String, count: Int) async throws -> AppWebSearchResponse {
@@ -138,18 +155,111 @@ public struct DuckDuckGoSearchProvider: AppWebSearchProvider {
             case .challenge, .blocked: break
             default: throw block
             }
-            let response: AppHTTPResponse
+            let liteResponse: AppHTTPResponse
             do {
-                response = try await post(body, to: Self.liteEndpoint)
-            } catch AppWebSearchError.transport {
-                // The lite page could not be reached at all; the web sandbox,
-                // for one, does not allow it. The block is what happened.
-                throw block
+                liteResponse = try await post(body, to: Self.liteEndpoint)
+                return AppWebSearchResponse(
+                    provider: kind,
+                    results: try Self.parse(liteResponse, count: count, results: Self.parseLiteResults))
+            } catch let liteError as AppWebSearchError {
+                if case .transport(_, .cancelled) = liteError { throw liteError }
+                if usesInstantAnswerFallback {
+                    do {
+                        let instant = try await instantAnswerSearch(query, count: count)
+                        if !instant.isEmpty {
+                            return AppWebSearchResponse(provider: kind, results: instant)
+                        }
+                    } catch AppWebSearchError.transport(_, .cancelled) {
+                        throw AppWebSearchError.transport(kind, .cancelled)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        // Fall through to report the lite/original block error.
+                    }
+                }
+                if case .transport = liteError {
+                    // The lite page could not be reached at all; the web sandbox,
+                    // for one, may not allow it. The block is what happened.
+                    throw block
+                }
+                throw liteError
             }
-            return AppWebSearchResponse(
-                provider: kind,
-                results: try Self.parse(response, count: count, results: Self.parseLiteResults))
         }
+    }
+
+    private func instantAnswerSearch(_ query: String, count: Int) async throws -> [AppWebResult] {
+        var components = URLComponents(url: Self.instantAnswerEndpoint, resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "no_html", value: "1"),
+            URLQueryItem(name: "skip_disambig", value: "1"),
+        ]
+        let response: AppHTTPResponse
+        do {
+            response = try await transport.perform(AppHTTPRequest(
+                url: components.url!,
+                headers: ["Accept": "application/json"],
+                maximumBytes: AppWebSearchLimits.maximumResponseBytes,
+                timeoutSeconds: min(timeoutSeconds, 8)))
+        } catch let error as AppHTTPError {
+            throw AppWebSearchError.transport(kind, error)
+        }
+        guard response.statusCode == 200 else { return [] }
+        return Self.parseInstantAnswer(response, count: count, query: query)
+    }
+
+    static func parseInstantAnswer(_ response: AppHTTPResponse, count: Int,
+                                   query: String = "") -> [AppWebResult] {
+        struct Topic: Decodable {
+            let FirstURL: String?
+            let Text: String?
+            let Topics: [Topic]?
+        }
+        struct Body: Decodable {
+            let Heading: String?
+            let AbstractText: String?
+            let AbstractURL: String?
+            let AbstractSource: String?
+            let Definition: String?
+            let DefinitionURL: String?
+            let Results: [Topic]?
+            let RelatedTopics: [Topic]?
+        }
+        guard let body = try? JSONDecoder().decode(Body.self, from: response.body) else { return [] }
+        var results: [AppWebResult] = []
+        func append(title rawTitle: String?, url rawURL: String?, excerpt rawExcerpt: String?) {
+            guard results.count < count,
+                  let rawURL, let url = resolve(rawURL) else { return }
+            let excerpt = boundedSearchText(AppHTMLDocumentText.extract(rawExcerpt ?? "").text,
+                                            limit: AppWebSearchLimits.maximumExcerptCharacters)
+            let titleCandidate = (rawTitle?.isEmpty == false ? rawTitle! : (excerpt.isEmpty ? query : excerpt))
+            let title = boundedSearchText(AppHTMLDocumentText.extract(titleCandidate).text,
+                                          limit: AppWebSearchLimits.maximumTitleCharacters)
+            guard !title.isEmpty, !results.contains(where: { $0.url == url }) else { return }
+            results.append(AppWebResult(title: title, url: url, excerpt: excerpt))
+        }
+        if let abstract = body.AbstractText, !abstract.isEmpty {
+            let heading = body.Heading?.isEmpty == false ? body.Heading : body.AbstractSource
+            append(title: heading, url: body.AbstractURL, excerpt: abstract)
+        }
+        for item in body.Results ?? [] {
+            append(title: item.Text, url: item.FirstURL, excerpt: item.Text)
+        }
+        if let definition = body.Definition, !definition.isEmpty {
+            append(title: body.Heading, url: body.DefinitionURL, excerpt: definition)
+        }
+        func walk(_ topics: [Topic]?) {
+            for topic in topics ?? [] {
+                if let nested = topic.Topics {
+                    walk(nested)
+                } else {
+                    append(title: topic.Text, url: topic.FirstURL, excerpt: topic.Text)
+                }
+            }
+        }
+        walk(body.RelatedTopics)
+        return Array(results.prefix(count))
     }
 
     private func post(_ body: Data, to url: URL) async throws -> AppHTTPResponse {
@@ -459,5 +569,106 @@ public struct TavilySearchProvider: AppWebSearchProvider {
         }
         guard !results.isEmpty else { throw AppWebSearchError.noResults(.tavily) }
         return Array(results.prefix(count))
+    }
+}
+
+/// Wikipedia's public MediaWiki search API. Needs no API key and returns
+/// structured JSON results for factual and encyclopedic queries.
+public struct WikipediaSearchProvider: AppWebSearchProvider {
+    public let kind = AppSearchProviderKind.wikipedia
+    public static let endpoint = URL(string: "https://en.wikipedia.org/w/api.php")!
+    private let transport: any AppHTTPTransport
+    private let timeoutSeconds: Double
+
+    public init(transport: any AppHTTPTransport, timeoutSeconds: Double = 15) {
+        self.transport = transport
+        self.timeoutSeconds = timeoutSeconds
+    }
+
+    public func search(_ query: String, count: Int) async throws -> AppWebSearchResponse {
+        var components = URLComponents(url: Self.endpoint, resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "action", value: "query"),
+            URLQueryItem(name: "list", value: "search"),
+            URLQueryItem(name: "srsearch", value: query),
+            URLQueryItem(name: "srprop", value: "snippet"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "utf8", value: "1"),
+            URLQueryItem(name: "srlimit", value: String(max(1, min(count, 10)))),
+        ]
+        let response: AppHTTPResponse
+        do {
+            response = try await transport.perform(AppHTTPRequest(
+                url: components.url!,
+                headers: ["Accept": "application/json"],
+                maximumBytes: AppWebSearchLimits.maximumResponseBytes,
+                timeoutSeconds: timeoutSeconds))
+        } catch let error as AppHTTPError {
+            throw AppWebSearchError.transport(kind, error)
+        }
+        return AppWebSearchResponse(provider: kind, results: try Self.parse(response, count: count))
+    }
+
+    static func parse(_ response: AppHTTPResponse, count: Int) throws -> [AppWebResult] {
+        switch response.statusCode {
+        case 200: break
+        case 429: throw AppWebSearchError.rateLimited(.wikipedia)
+        default: throw AppWebSearchError.http(.wikipedia, status: response.statusCode)
+        }
+        struct Body: Decodable {
+            struct Query: Decodable { let search: [Item]? }
+            struct Item: Decodable { let title: String?; let pageid: Int?; let snippet: String? }
+            let query: Query?
+        }
+        guard let body = try? JSONDecoder().decode(Body.self, from: response.body),
+              let items = body.query?.search else {
+            throw AppWebSearchError.markupChanged(.wikipedia)
+        }
+        let results = items.compactMap { item -> AppWebResult? in
+            guard let pageID = item.pageid,
+                  let url = URL(string: "https://en.wikipedia.org/?curid=\(pageID)"),
+                  let title = item.title.map({ boundedSearchText($0, limit: AppWebSearchLimits.maximumTitleCharacters) }),
+                  !title.isEmpty else { return nil }
+            let excerpt = AppHTMLDocumentText.extract(item.snippet ?? "").text
+            return AppWebResult(title: title, url: url,
+                                excerpt: boundedSearchText(excerpt, limit: AppWebSearchLimits.maximumExcerptCharacters))
+        }
+        guard !results.isEmpty else { throw AppWebSearchError.noResults(.wikipedia) }
+        return Array(results.prefix(count))
+    }
+}
+
+/// Tries `backup` only when `primary` is challenged, blocked, or rate-limited.
+/// The returned response carries `backup`'s provider so the UI and model stay
+/// honest about where the results came from.
+public struct FallbackWebSearchProvider: AppWebSearchProvider {
+    public let primary: any AppWebSearchProvider
+    public let backup: any AppWebSearchProvider
+    public var kind: AppSearchProviderKind { primary.kind }
+
+    public init(primary: any AppWebSearchProvider, backup: any AppWebSearchProvider) {
+        self.primary = primary
+        self.backup = backup
+    }
+
+    public func search(_ query: String, count: Int) async throws -> AppWebSearchResponse {
+        do {
+            return try await primary.search(query, count: count)
+        } catch let primaryError as AppWebSearchError {
+            switch primaryError {
+            case .challenge, .blocked, .rateLimited: break
+            default: throw primaryError
+            }
+            do {
+                return try await backup.search(query, count: count)
+            } catch AppWebSearchError.transport(_, .cancelled) {
+                throw AppWebSearchError.transport(backup.kind, .cancelled)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Report the original block if the backup cannot help.
+                throw primaryError
+            }
+        }
     }
 }

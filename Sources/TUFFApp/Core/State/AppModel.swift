@@ -724,6 +724,7 @@ public final class AppModel {
         self.settingsStore.codingNetworkEnabled = settings.codingNetworkEnabled
         self.settingsStore.codingFolderID = settings.codingFolderID
         self.settingsStore.searchProvider = settings.searchProvider
+        self.settingsStore.webSearchWikipediaFallback = settings.webSearchWikipediaFallback
         self.visionInstallationStatus = AppVisionPackInstallationProbe.status(at: directory)
 
         // The injected installer owns the passed-in directory and becomes the
@@ -3162,6 +3163,7 @@ public final class AppModel {
             settingsStore.codingNetworkEnabled = settings.codingNetworkEnabled
             settingsStore.codingFolderID = settings.codingFolderID
             settingsStore.searchProvider = settings.searchProvider
+            settingsStore.webSearchWikipediaFallback = settings.webSearchWikipediaFallback
         }
         applySettingsProfile(storedSettingsProfile(for: selectedInstall))
     }
@@ -3317,6 +3319,7 @@ public final class AppModel {
         settings.codingNetworkEnabled = settingsStore.codingNetworkEnabled
         settings.codingFolderID = settingsStore.codingFolderID
         settings.searchProvider = settingsStore.searchProvider
+        settings.webSearchWikipediaFallback = settingsStore.webSearchWikipediaFallback
         if (try? MacAppSettingsFileStore.save(
             settings,
             forModelDirectory: modelDirectory)) != nil {
@@ -3775,6 +3778,7 @@ public final class AppModel {
                                        webInSandbox: webInSandbox, workspace: workspace,
                                        workspaceWrite: capabilities.fileWrite && !reviewEdits, commandNetwork: capabilities.commandNetwork,
                                        wholeMacSearch: workspace == "/",
+                                       wikipediaFallback: settingsStore.webSearchWikipediaFallback,
                                        crossChat: { [weak self] call in
                 guard capabilities.crossChatContext else {
                     throw AppToolValidationError("Cross-chat context is disabled for this chat.")
@@ -4939,6 +4943,15 @@ public final class AppModel {
         set {
             guard settingsStore.searchProvider != newValue else { return }
             settingsStore.searchProvider = newValue
+            persistSettings()
+        }
+    }
+
+    public var webSearchWikipediaFallback: Bool {
+        get { settingsStore.webSearchWikipediaFallback }
+        set {
+            guard settingsStore.webSearchWikipediaFallback != newValue else { return }
+            settingsStore.webSearchWikipediaFallback = newValue
             persistSettings()
         }
     }

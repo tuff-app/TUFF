@@ -658,7 +658,7 @@ public extension TUFFMotion {
     /// curve without overshoot for all of it, so the toggle, the strip and
     /// the column travel together; springs on top of the split view's own
     /// animation made them drift apart and wobble.
-    static let sidebar = Animation.smooth(duration: 0.22)
+    static let sidebar = Animation.smooth(duration: 0.28)
 }
 
 /// The app's text field: a glass capsule like the dropdowns, with the text

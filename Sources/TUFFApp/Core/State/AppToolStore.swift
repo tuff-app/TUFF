@@ -401,6 +401,7 @@ public final class AppToolStore {
                             webInSandbox: Bool = false, workspace: String? = nil,
                             workspaceWrite: Bool = false, commandNetwork: Bool = false,
                             wholeMacSearch: Bool = false,
+                            wikipediaFallback: Bool = true,
                             crossChat: @escaping @Sendable (AppValidatedToolCall) async throws -> AppCrossChatResult = { _ in
                                 throw AppToolValidationError("Cross-chat context is unavailable.")
                             },
@@ -435,7 +436,18 @@ public final class AppToolStore {
         }
         let provider: any AppWebSearchProvider = switch kind {
         case .duckDuckGo:
-            DuckDuckGoSearchProvider(transport: transport, timeoutSeconds: timeout)
+            wikipediaFallback
+                ? FallbackWebSearchProvider(
+                    primary: DuckDuckGoSearchProvider(
+                        transport: transport, timeoutSeconds: timeout,
+                        usesInstantAnswerFallback: true),
+                    backup: WikipediaSearchProvider(
+                        transport: transport, timeoutSeconds: min(timeout, 8)))
+                : DuckDuckGoSearchProvider(
+                    transport: transport, timeoutSeconds: timeout,
+                    usesInstantAnswerFallback: true)
+        case .wikipedia:
+            WikipediaSearchProvider(transport: transport, timeoutSeconds: timeout)
         case .brave:
             BraveSearchProvider(transport: transport, key: keyStore.key(for: .brave) ?? "",
                                 timeoutSeconds: timeout)

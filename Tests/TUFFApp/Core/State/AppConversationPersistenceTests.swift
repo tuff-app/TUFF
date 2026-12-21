@@ -391,4 +391,11 @@ private final class SessionCleanupClient: AppSessionInferenceClient, Sendable {
             FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("unmanaged-image.png")))
     }
+
+    @MainActor
+    @Test func newChatsStartInDoneSection() {
+        let store = AppConversationStore()
+        store.startNewConversation(modelID: "test")
+        #expect(store.selectedConversation?.sidebarState == .done)
+    }
 }

@@ -377,7 +377,8 @@ public final class AppConversationStore {
     }
 
     public func startNewConversation(modelID: String, now: Date = Date()) {
-        let record = AppConversationRecord(modelID: modelID, createdAt: now, updatedAt: now)
+        let record = AppConversationRecord(
+            modelID: modelID, createdAt: now, updatedAt: now, sidebarState: .done)
         if selectedConversationID == nil, !unscopedDraft.isEmpty {
             draftByConversation[record.id] = unscopedDraft
             unscopedDraft = DraftState()
@@ -536,7 +537,7 @@ public final class AppConversationStore {
             index = selected
         } else {
             let record = AppConversationRecord(
-                modelID: modelID, createdAt: now, updatedAt: now)
+                modelID: modelID, createdAt: now, updatedAt: now, sidebarState: .done)
             // The caller filled the output slot before the chat existed.
             // Carry that slot to the new chat instead of dropping it with the
             // slot of whichever chat was selected.
@@ -868,6 +869,7 @@ public final class AppSettingsStore {
     public var subagentEnabled = false
     public var crossChatContextEnabled = false
     public var searchProvider: AppSearchProviderKind = .duckDuckGo
+    public var webSearchWikipediaFallback: Bool = true
     public var titleGenerationTiming: AppTitleGenerationTiming = .afterFirstReply
     public var titleGenerationModelID = ""
     /// App-wide escape hatch from the hardware and memory gates.

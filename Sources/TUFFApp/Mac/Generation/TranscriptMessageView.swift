@@ -247,7 +247,11 @@ struct TranscriptMessageView: View {
         guard live?.isTerminal == false,
               let index = segments.firstIndex(where: { $0.id == id }) else { return false }
         return segments[(index + 1)...].allSatisfy {
-            if case .liveText = $0 { response.isEmpty } else { false }
+            if case .liveText = $0 {
+                response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            } else {
+                false
+            }
         }
     }
 

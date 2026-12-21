@@ -204,8 +204,7 @@ public struct AppConversationArchive: Codable, Equatable, Sendable {
     /// The oldest schema that holds everything in this archive.
     public var requiredSchemaVersion: Int {
         let usesAgentTree = conversations.contains { conversation in
-            conversation.sidebarState != .settled
-                || conversation.parentConversationID != nil
+            conversation.parentConversationID != nil
                 || conversation.subagentStatus != nil
                 || conversation.turns.contains { turn in
                     turn.capabilities.mcp || turn.capabilities.subagent || turn.capabilities.crossChatContext

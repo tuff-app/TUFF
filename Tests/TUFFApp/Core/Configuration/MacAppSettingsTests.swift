@@ -67,6 +67,17 @@ import TUFFModelCatalog
         #expect(decoded == updated)
     }
 
+    @Test func wikipediaFallbackDefaultsOnForFreshInstallsAndOffWhenMigrating() throws {
+        let fresh = MacAppSettings()
+        #expect(fresh.webSearchWikipediaFallback)
+        let data = try JSONEncoder().encode(fresh)
+        var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        legacy.removeValue(forKey: "webSearchWikipediaFallback")
+        let migrated = try JSONDecoder().decode(MacAppSettings.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        #expect(!migrated.webSearchWikipediaFallback)
+    }
+
     /// `tuff serve` reads the app's memory settings without ever writing the
     /// file, so the Background API uses the Context chosen in Settings (#55).
     @Test func serverReadsSavedProfileWithoutTouchingTheFile() throws {

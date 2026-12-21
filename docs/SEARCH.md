@@ -30,10 +30,13 @@ can only use words you typed in your current message. That keeps private
 material out of search queries.
 
 DuckDuckGo sometimes blocks automated searches. TUFF then sends the same
-query once to DuckDuckGo's lite page, and tells you if that is blocked too.
-The query never goes anywhere else. With the web sandbox on, only the main
-page is reachable, so a block is reported straight away. **Settings > Tools**
-can pause web search automatically while you're offline.
+query once to DuckDuckGo's lite page and, if enabled, tries DuckDuckGo's
+Instant Answer API. **Wikipedia** is also available as a no-key provider, and
+fresh installs default to falling back to Wikipedia when DuckDuckGo is blocked
+(upgraded installs keep fallback off until you turn it on in **Settings >
+Tools**). With the web sandbox on, the fallback endpoints require an updated
+sandbox image (`sandbox-v5` or newer). **Settings > Tools** can pause web
+search automatically while you're offline.
 
 ## Files
 

@@ -234,6 +234,7 @@ struct MacAppSettings: Codable, Equatable, Sendable {
     var subagentEnabled: Bool = false
     var crossChatContextEnabled: Bool = false
     var searchProvider: AppSearchProviderKind = .duckDuckGo
+    var webSearchWikipediaFallback: Bool = true
     var titleGenerationTiming: AppTitleGenerationTiming = .afterFirstReply
     /// Empty means use the same model as the chat.
     var titleGenerationModelID: String = ""
@@ -267,6 +268,7 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         case codingWriteEnabled, codingReviewEnabled, codingCommandEnabled, codingNetworkEnabled, codingFolderID
         case mcpEnabled, subagentEnabled, crossChatContextEnabled
         case searchProvider
+        case webSearchWikipediaFallback
         case titleGenerationTiming, titleGenerationModelID
     }
 
@@ -370,6 +372,8 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         crossChatContextEnabled = try container.decodeIfPresent(Bool.self, forKey: .crossChatContextEnabled) ?? false
         searchProvider = (try? container.decodeIfPresent(
             AppSearchProviderKind.self, forKey: .searchProvider)) ?? .duckDuckGo
+        webSearchWikipediaFallback = try container.decodeIfPresent(
+            Bool.self, forKey: .webSearchWikipediaFallback) ?? false
         titleGenerationTiming = (try? container.decodeIfPresent(
             AppTitleGenerationTiming.self, forKey: .titleGenerationTiming)) ?? .afterFirstReply
         titleGenerationModelID = try container.decodeIfPresent(
