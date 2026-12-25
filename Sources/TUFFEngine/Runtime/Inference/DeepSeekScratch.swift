@@ -10,7 +10,7 @@ final class DeepSeekScratch {
     // FP32, `rows` rows each.
     let stream, mixes, attentionMix, mlpMix, input, normed, rounded, output: MTLBuffer
     let queryLow, query, attended, keyValue, outputLow, pooledRow, pooledScore: MTLBuffer
-    let indexQuery, indexWeight, routerScores, guessScores: MTLBuffer
+    let indexQuery, indexWeight, scoreTotals, routerScores, guessScores: MTLBuffer
     let gathered, gate, up, activation, down: MTLBuffer
     let engramRows: [MTLBuffer]
     let windowTable, pooledTable, groupTable: MTLBuffer
@@ -52,6 +52,7 @@ final class DeepSeekScratch {
         pooledScore = try buffer(rows * headDim, "pooledScore")
         indexQuery = try buffer(rows * deepseek.indexHeads * deepseek.indexHeadDim, "indexQuery")
         indexWeight = try buffer(rows * max(deepseek.indexHeads, deepseek.indexHeadDim), "indexWeight")
+        scoreTotals = try buffer(rows * heads, "scoreTotals")
         routerScores = try buffer(rows * config.numExperts, "routerScores")
         guessScores = try buffer(config.numExperts, "guessScores")
         gathered = try buffer(rows * hidden, "gathered")

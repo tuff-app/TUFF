@@ -76,6 +76,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     private let deepseek: DeepSeekConfig
     private let kernels: DeepSeekKernels
     private let batched: DeepSeekBatchedProducts?
+    /// Whether the geometry fits the kernels that share a block's loads.
+    private let blockKernels: Bool
     private let layers: [LayerViews]
     private let offsets: ExpertOffsets
     private let state: DeepSeekSequenceState
@@ -116,6 +118,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     private var pooledScore: MTLBuffer { scratch.pooledScore }
     private var indexQuery: MTLBuffer { scratch.indexQuery }
     private var indexWeight: MTLBuffer { scratch.indexWeight }
+    private var scoreTotals: MTLBuffer { scratch.scoreTotals }
     private var routerScores: MTLBuffer { scratch.routerScores }
     private var gathered: MTLBuffer { scratch.gathered }
     private var gate: MTLBuffer { scratch.gate }
@@ -141,6 +144,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     private var finishedLayer = -1
     /// The command buffer that scores a layer's experts ahead of its attention.
     private var guess: (commandBuffer: MTLCommandBuffer, layer: Int)?
+    private var expertStream: DeepSeekExpertPool.Stream?
     /// The blocks the candidate layer left for the index layers after it, by row.
     private var candidates: [[Bool]?] = []
     /// Pooled slots of the current index, and whether an index chose them.
@@ -200,6 +204,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         let tiles = [hidden, intermediate, deepseek.queryRank, engramWidth, lowWidth, groupWidth]
             .allSatisfy { $0 % DeepSeekBatchedProducts.tileColumns == 0 }
         batched = batchedProducts && tiles && rowCapacity > 1 ? DeepSeekBatchedProducts(context: context) : nil
+
+        blockKernels = heads % 8 == 0 && heads <= 64 && headDim % 32 == 0 && deepseek.indexHeads % 4 == 0
 
         state = try DeepSeekSequenceState(device: context.device, config: config, blockRows: rowCapacity,
                                           maxContext: maxContext)
@@ -455,6 +461,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         inFlight.removeAll()
         for batch in held { pool?.release(batch) }
         held.removeAll()
+        if let expertStream { pool?.finish(expertStream) }
+        expertStream = nil
         if let failure { throw failure }
         return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start
     }
@@ -490,6 +498,12 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
 
     private func dense(_ pass: InklingPass, _ weights: InklingArgument, input: MTLBuffer, output: MTLBuffer,
                        outRows: Int, columns: Int, rows: Int) {
+        if rows > 1, blockKernels {
+            kernels.groups(pass, "ds_bf16_block",
+                           [weights, .buffer(input), .buffer(output), .u32(columns), .u32(outRows), .u32(rows)],
+                           grid: ((outRows + 3) / 4, (rows + 7) / 8), threads: 32)
+            return
+        }
         kernels.groups(pass, "ds_bf16_gemv",
                        [weights, .buffer(input), .buffer(output), .u32(columns), .u32(outRows)],
                        grid: (outRows, rows), threads: 32)
@@ -528,10 +542,17 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
 
     /// The coefficients of one block, from the streams as they are now.
     private func mix(_ pass: InklingPass, _ mixer: Mixer, into coefficients: MTLBuffer, rows: Int) {
-        let streams = deepseek.streams, outputs = streams * (streams + 2)
-        kernels.groups(pass, "ds_hc_project",
-                       [.buffer(stream), mixer.projection, .buffer(mixes), .u32(streams * config.hiddenSize),
-                        .u32(outputs)], grid: (outputs + 1, rows), threads: 32)
+        let streams = deepseek.streams, outputs = streams * (streams + 2), width = streams * config.hiddenSize
+        let arguments: [InklingArgument] = [
+            .buffer(stream), mixer.projection, .buffer(mixes), .u32(width), .u32(outputs)]
+        if rows > 1, blockKernels {
+            kernels.groups(pass, "ds_hc_project_block", arguments + [.u32(rows)],
+                           grid: ((outputs + 3) / 4, (rows + 7) / 8), threads: 32)
+            kernels.groups(pass, "ds_hc_square", [.buffer(stream), .buffer(mixes), .u32(width), .u32(outputs)],
+                           grid: (rows, 1), threads: 32)
+        } else {
+            kernels.groups(pass, "ds_hc_project", arguments, grid: (outputs + 1, rows), threads: 32)
+        }
         kernels.threads(pass, "ds_hc_split",
                         [.buffer(mixes), mixer.scale, mixer.base, .buffer(coefficients), .u32(streams),
                          .u32(deepseek.sinkhornIterations), .f32(Float(deepseek.hyperEpsilon)),
@@ -735,7 +756,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         var pass = start
         let hidden = config.hiddenSize, headDim = config.headDim, heads = config.numHeads
         let rank = deepseek.queryRank, window = config.slidingWindow, ring = state.ringCapacity
-        let table = views.ratio == 0 ? windowTable : pooledTable
+        let table: MTLBuffer = views.ratio == 0 ? windowTable : pooledTable
         round(pass, normed, into: rounded, width: hidden, rows: rows)
 
         project(pass, views.queryDown, input: rounded, output: queryLow, outRows: rank, columns: hidden, rows: rows)
@@ -773,6 +794,23 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         while first < rows {
             let count = min(perDispatch, rows - first)
             let queryOffset = first * heads * headDim * 4, slotOffset = first * slotCount * 4
+            if rows > 1, blockKernels {
+                kernels.groups(pass, "ds_attention_scores_block",
+                               [.buffer(query, queryOffset), .buffer(state.window[layer]), .buffer(pooledRows),
+                                .buffer(slots, slotOffset), .buffer(scores), .u32(headDim), .u32(heads),
+                                .u32(slotCount), .u32(ring), .f32(Float(config.attentionScale))],
+                               grid: ((slotCount + 31) / 32, count), threads: heads)
+                kernels.groups(pass, "ds_attention_softmax",
+                               [.buffer(scores), .buffer(slots, slotOffset), views.sinks, .buffer(scoreTotals),
+                                .u32(heads), .u32(slotCount)], grid: (heads, count), threads: 256)
+                kernels.threads(pass, "ds_attention_mix_block",
+                                [.buffer(scores), .buffer(state.window[layer]), .buffer(pooledRows),
+                                 .buffer(slots, slotOffset), .buffer(scoreTotals), .buffer(attended, queryOffset),
+                                 .u32(headDim), .u32(heads), .u32(slotCount), .u32(ring)],
+                                grid: (headDim / 8, heads / 8, count))
+                first += count
+                continue
+            }
             kernels.threads(pass, "ds_attention_scores",
                             [.buffer(query, queryOffset), .buffer(state.window[layer]), .buffer(pooledRows),
                              .buffer(slots, slotOffset), .buffer(scores), .u32(headDim), .u32(heads),
@@ -839,7 +877,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                             [.buffer(pooling.values), .buffer(pooling.scores), .buffer(pooledRow), .u32(headDim),
                              .u32(ratio), .u32(first), .u32(ring)], grid: (headDim, count, 1))
         }
-        let table = ratio == 1 ? pooledTable : groupTable
+        let table: MTLBuffer = ratio == 1 ? pooledTable : groupTable
         norm(pass, pooledRow, weight: views.norm, width: headDim, rows: count)
         // The key comes from the row before it is rotated.
         dense(pass, views.key, input: pooledRow, output: indexWeight, outRows: keyDim, columns: headDim, rows: count)
@@ -881,11 +919,15 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         var first = 0
         while first < rows {
             let batch = min(perDispatch, rows - first), start = first
-            kernels.threads(pass, "ds_index_scores",
-                            [.buffer(indexQuery, first * heads * dim * 4), .buffer(indexWeight, first * heads * 4),
-                             .buffer(source.keys), .buffer(scores), .u32(heads), .u32(dim), .u32(count),
-                             .u32(startPosition + first), .u32(source.ratio), .f32(scale)],
-                            grid: (count, batch, 1))
+            let arguments: [InklingArgument] = [
+                .buffer(indexQuery, first * heads * dim * 4), .buffer(indexWeight, first * heads * 4),
+                .buffer(source.keys), .buffer(scores), .u32(heads), .u32(dim), .u32(count),
+                .u32(startPosition + first), .u32(source.ratio), .f32(scale)]
+            if rows > 1, blockKernels {
+                kernels.threads(pass, "ds_index_scores_block", arguments, grid: ((count + 3) / 4, batch, 1))
+            } else {
+                kernels.threads(pass, "ds_index_scores", arguments, grid: (count, batch, 1))
+            }
             totalCb1Nanos &+= try commitAndWait(pass)
             pass = try InklingPass(context.queue)
             let (ratio, blockSize, blockLimit) = (source.ratio, deepseek.candidateBlockSize, deepseek.candidateTopBlocks)
@@ -1029,31 +1071,25 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             return pass
         }
         if let pool {
-            // One batch is read while the one before it is computed.
-            let size = pool.capacity / 2
-            let batches = stride(from: 0, to: groups.count, by: size).map { groups[$0..<min(groups.count, $0 + size)] }
-            var reading = try pool.begin(layer: layer, experts: batches[0].map(\.expert))
-            for (index, batch) in batches.enumerated() {
+            // A block's experts are computed as they arrive, a few to a command buffer,
+            // and their buffers go back to the pool as each one completes.
+            let reading = try pool.start(layer: layer, experts: groups.map(\.expert))
+            expertStream = reading
+            var done = 0
+            while done < groups.count {
+                try Task.checkCancellation()
                 let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-                let blobs = try pool.wait(reading)
+                let (range, blobs) = try pool.next(reading, limit: max(1, pool.capacity / 4))
                 noteRead(since: start)
-                let arrived = reading
-                do { totalCb2Nanos &+= try settle() } catch {
-                    pool.release(arrived)
-                    throw error
-                }
-                held.append(arrived)
-                finishDenseLayer(layer)
-                if index + 1 < batches.count {
-                    try Task.checkCancellation()
-                    reading = try pool.begin(layer: layer, experts: batches[index + 1].map(\.expert))
-                }
-                encode(batch, blobs.map { ($0, 0) })
-                if index + 1 < batches.count {
+                encode(groups[range], blobs.map { ($0, 0) })
+                pass.commandBuffer.addCompletedHandler { _ in pool.release(reading, range) }
+                done = range.upperBound
+                if done < groups.count {
                     commit(pass)
                     pass = try InklingPass(context.queue)
                 }
             }
+            if model.stagesDenseLayers { finishDenseLayer(layer, after: shared) }
             noteReads(pool)
             return pass
         }

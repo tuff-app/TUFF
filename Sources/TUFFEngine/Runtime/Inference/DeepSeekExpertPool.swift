@@ -16,7 +16,10 @@ import TUFFInferenceTypes
 ///
 /// A batch's buffers are pinned from `begin` to `release`. A batch can be
 /// started while the one before it is still in use, up to `capacity` experts
-/// between them.
+/// between them. A prompt block, which wants more experts than there are
+/// buffers, reads them as a stream instead: each buffer the GPU is done with
+/// starts the next read at once, so the SSD waits for neither the CPU nor the
+/// other experts.
 final class DeepSeekExpertPool: @unchecked Sendable {
     /// Experts being read or in use.
     final class Batch: @unchecked Sendable {
@@ -40,6 +43,22 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         let state = Mutex<(failure: Error?, dropped: Bool)>((nil, false))
         var isRunning: Bool { group.wait(timeout: .now()) == .timedOut }
         init(order: Int) { self.order = order }
+    }
+
+    /// The experts of one layer, read in order as buffers come free.
+    final class Stream: @unchecked Sendable {
+        fileprivate let layer: Int
+        fileprivate let experts: [Int]
+        /// The buffer of each expert started, nil once it is let go.
+        fileprivate var slots: [Int?] = []
+        fileprivate var partsLeft: [Int] = []
+        fileprivate var taken = 0
+        fileprivate var stopped = false
+        fileprivate var failure: Error?
+        fileprivate init(layer: Int, experts: [Int]) {
+            self.layer = layer
+            self.experts = experts
+        }
     }
 
     private struct Slot {
@@ -73,6 +92,10 @@ final class DeepSeekExpertPool: @unchecked Sendable {
     private var guessed: [Int] = []
     private var clock = 0
     private var started = 0
+    /// Guards the slots and the stream, which the GPU's completion handlers
+    /// and the reads also change.
+    private let state = NSCondition()
+    private var stream: Stream?
     private let queue = OperationQueue()
     private let metricsLock = NSLock()
     private var metrics = ExpertReadMetrics()
@@ -130,6 +153,7 @@ final class DeepSeekExpertPool: @unchecked Sendable {
     /// guess costs SSD time and nothing else. Called from the runner only.
     func guess(layer: Int, experts: [Int]) throws {
         let file = try file(layer)
+        state.lock(); defer { state.unlock() }
         dropGuesses(except: nil)
         clock += 1
         for expert in experts where slot(layer: layer, expert: expert) == nil {
@@ -140,13 +164,15 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         }
     }
 
+    /// `state` is held.
     private func dropGuesses(except wanted: (layer: Int, experts: [Int])?) {
         for slot in guessed {
             slots[slot].pins -= 1
             if let wanted, slots[slot].layer == wanted.layer, wanted.experts.contains(slots[slot].expert) { continue }
-            guard let read = slots[slot].read, read.isRunning else { continue }
+            guard let read = slots[slot].read else { continue }
+            // A read that failed must not be taken for an expert either.
+            if read.isRunning || read.state.withLock({ $0.failure != nil }) { slots[slot].layer = -1 }
             read.state.withLock { $0.dropped = true }
-            slots[slot].layer = -1
         }
         guessed.removeAll()
     }
@@ -193,6 +219,7 @@ final class DeepSeekExpertPool: @unchecked Sendable {
     /// Called from the runner only; never more than `capacity` pinned at once.
     func begin(layer: Int, experts: [Int]) throws -> Batch {
         let file = try file(layer)
+        state.lock(); defer { state.unlock() }
         dropGuesses(except: (layer, experts))
         clock += 1
         var chosen: [Int] = [], misses: [Int] = []
@@ -234,23 +261,117 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         for read in batch.reads { read.group.wait() }
         guard let failure = batch.reads.lazy.compactMap({ $0.state.withLock { $0.failure } }).first else { return }
         // What the failed read left behind must not be taken for an expert.
+        state.lock(); defer { state.unlock() }
         for slot in batch.slots { slots[slot].layer = -1 }
         throw failure
-    }
-
-    /// Waits for a batch's reads and returns its experts in the order asked for.
-    func wait(_ batch: Batch) throws -> [MTLBuffer] {
-        do { try check(batch) } catch {
-            release(batch)
-            throw error
-        }
-        return batch.slots.map { slots[$0].buffer }
     }
 
     /// Lets a batch's buffers be overwritten. Only once the GPU is done with them.
     func release(_ batch: Batch) {
         for read in batch.reads { read.group.wait() }
+        state.lock(); defer { state.unlock() }
         for slot in batch.slots { slots[slot].pins -= 1 }
+    }
+
+    // MARK: Streams
+
+    /// Starts reading a layer's experts, as many as there are buffers for.
+    /// The stream before it must have been finished.
+    func start(layer: Int, experts: [Int]) throws -> Stream {
+        _ = try file(layer)
+        let stream = Stream(layer: layer, experts: experts)
+        state.lock(); defer { state.unlock() }
+        dropGuesses(except: nil)
+        // Dropped guesses may still be writing. They do not need `state`.
+        for slot in slots { slot.read?.group.wait() }
+        self.stream = stream
+        metricsLock.lock()
+        metrics.demandRequests += UInt64(experts.count)
+        metricsLock.unlock()
+        fill(stream)
+        return stream
+    }
+
+    /// Waits for the next expert, and returns it with those after it that have
+    /// also arrived, up to `limit`.
+    func next(_ stream: Stream, limit: Int) throws -> (range: Range<Int>, buffers: [MTLBuffer]) {
+        state.lock(); defer { state.unlock() }
+        let first = stream.taken
+        func arrived(_ index: Int) -> Bool { index < stream.partsLeft.count && stream.partsLeft[index] == 0 }
+        while stream.failure == nil, !arrived(first) { state.wait() }
+        if let failure = stream.failure { throw failure }
+        while stream.taken < first + limit, arrived(stream.taken) { stream.taken += 1 }
+        let range = first..<stream.taken
+        return (range, range.map { slots[stream.slots[$0]!].buffer })
+    }
+
+    /// Hands the buffers of `range` to the next experts. Only once the GPU is
+    /// done with them.
+    func release(_ stream: Stream, _ range: Range<Int>) {
+        state.lock(); defer { state.unlock() }
+        letGo(stream, range)
+        fill(stream)
+    }
+
+    /// Ends a stream, whether or not it was read to its end. The GPU must be
+    /// done with every buffer it gave out.
+    func finish(_ stream: Stream) {
+        state.lock(); defer { state.unlock() }
+        stream.stopped = true
+        while stream.partsLeft.contains(where: { $0 > 0 }) { state.wait() }
+        letGo(stream, stream.slots.indices)
+        if self.stream === stream { self.stream = nil }
+    }
+
+    /// `state` is held.
+    private func letGo(_ stream: Stream, _ range: Range<Int>) {
+        for index in range {
+            guard let slot = stream.slots[index] else { continue }
+            slots[slot].pins -= 1
+            stream.slots[index] = nil
+        }
+    }
+
+    /// Starts the reads there are buffers for. `state` is held.
+    private func fill(_ stream: Stream) {
+        guard !stream.stopped, stream.failure == nil, let file = files[stream.layer] else { return }
+        while stream.slots.count < stream.experts.count {
+            let index = stream.slots.count, expert = stream.experts[index]
+            let hit = slot(layer: stream.layer, expert: expert)
+            guard let slot = hit ?? freeSlot() else { return }
+            clock += 1
+            slots[slot].pins += 1
+            slots[slot].lastUse = clock
+            slots[slot].layer = stream.layer
+            slots[slot].expert = expert
+            stream.slots.append(slot)
+            stream.partsLeft.append(hit == nil ? (file.bytes + Self.readBytes - 1) / Self.readBytes : 0)
+            guard hit == nil else { continue }
+            // The stream keeps track of its own reads. `begin` may find the
+            // expert here later, and must not take over an older read's failure.
+            slots[slot].read = Read(order: started)
+            started += 1
+            nonisolated(unsafe) let target = slots[slot].pointer
+            for at in Swift.stride(from: 0, to: file.bytes, by: Self.readBytes) {
+                let count = min(Self.readBytes, file.bytes - at)
+                queue.addOperation { [self] in
+                    var failure: Error?
+                    do {
+                        try Self.read(file.descriptor, into: target + at,
+                                      offset: file.offsets[expert] + UInt64(at), count: count)
+                        record(reads: at == 0 ? 1 : 0, bytes: count, guess: false)
+                    } catch { failure = error }
+                    state.lock(); defer { state.unlock() }
+                    stream.partsLeft[index] -= 1
+                    if let failure {
+                        // What a failed read left behind must not be taken for an expert.
+                        slots[slot].layer = -1
+                        if stream.failure == nil { stream.failure = failure }
+                    }
+                    if failure != nil || stream.partsLeft[index] == 0 { state.broadcast() }
+                }
+            }
+        }
     }
 
     private func record(reads: Int, bytes: Int, guess: Bool) {
