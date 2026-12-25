@@ -208,7 +208,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         self.maxContext = maxContext
         kernels = try DeepSeekKernels(context: context)
         rowCapacity = runtimeConfiguration.prefillPolicy == .chunked
-            ? min(DeepSeekConfig.maximumBlockRows, max(1, runtimeConfiguration.prefillChunkTokens)) : 1
+            ? DeepSeekConfig.effectiveBlockRows(for: runtimeConfiguration.prefillChunkTokens) : 1
         tileCapacity = max(1, maxTileRows)
 
         let hidden = config.hiddenSize, headDim = config.headDim, heads = config.numHeads
@@ -536,6 +536,10 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                 // has now completed, so free those slots before guessing needs them.
                 for batch in held { pool?.release(batch) }
                 held.removeAll()
+                if let expertStream {
+                    pool?.finish(expertStream)
+                    self.expertStream = nil
+                }
                 if failure == nil {
                     let scores = scratch.guessScores.contents().assumingMemoryBound(to: Float.self)
                     let routed = (0..<guess.rows).map {
@@ -632,10 +636,11 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
 
     private enum Rounding: Int { case fp8 = 0, fp4 = 1, fp4Fine = 2 }
 
-    private func round(_ pass: InklingPass, _ input: MTLBuffer, into output: MTLBuffer? = nil,
+    private func round(_ pass: InklingPass, _ input: MTLBuffer, offset: Int = 0, into output: MTLBuffer? = nil,
                        width: Int, rows: Int, as mode: Rounding = .fp8) {
         kernels.groups(pass, "ds_act_quant",
-                       [.buffer(input), .buffer(output ?? input), .u32(width), .u32(mode.rawValue)],
+                       [.buffer(input, offset), .buffer(output ?? input, output == nil ? offset : 0),
+                        .u32(width), .u32(mode.rawValue)],
                        grid: (width / 32, rows), threads: 32)
     }
 
@@ -844,8 +849,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             try model.prepareDenseLayer(layer)
             totalIoNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began
         }
-        if let pool, rows >= 128 {
-            // A prompt block of 128+ rows activates almost all 384 experts, so
+        if let pool, rows >= 512 {
+            // A prompt block of 512+ rows activates almost all 384 experts, so
             // commit the previous layer's tail and start filling free pool
             // slots with this layer's first experts while attention runs.
             if layer > 0 {
@@ -878,15 +883,16 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         mix(pass, views.attentionMixer, into: attentionMix, rows: rows)
         collapse(pass, mlpMix, rows: rows)
         let mappedLookahead = pool == nil && (try? model.routedExpertsAreMapped(layer: layer)) == true
-        if likeDecode, guessesExperts, pool != nil || mappedLookahead {
+        let guessRows = likeDecode ? rows : (rows < 512 && pool != nil ? min(rows, DeepSeekScratch.checkedRows, scratch.tileRows) : 0)
+        if guessRows > 0, guessesExperts, pool != nil || mappedLookahead {
             // Attention seldom changes which experts score best, so reading
             // those can start now instead of leaving the SSD idle until the
             // router has run. The router still decides what is used.
-            norm(pass, input, weight: views.mlpNorm, into: gathered, width: hidden, rows: rows)
+            norm(pass, input, weight: views.mlpNorm, into: gathered, width: hidden, rows: guessRows)
             dense(pass, views.router, input: gathered, output: scratch.guessScores, outRows: config.numExperts,
-                  columns: hidden, rows: rows)
+                  columns: hidden, rows: guessRows)
             commit(pass)
-            guess = (pass.commandBuffer, layer, rows)
+            guess = (pass.commandBuffer, layer, guessRows)
             pass = try InklingPass(context.queue)
         }
         norm(pass, input, weight: views.attentionNorm, into: normed, width: hidden, rows: rows)
@@ -896,9 +902,9 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         mix(pass, views.mlpMixer, into: mlpMix, rows: rows)
         collapse(pass, attentionMix, rows: rows)
         norm(pass, input, weight: views.mlpNorm, into: normed, width: hidden, rows: rows)
-        round(pass, normed, into: rounded, width: hidden, rows: rows)
         dense(pass, views.router, input: normed, output: routerScores, outRows: config.numExperts,
               columns: hidden, rows: rows)
+        round(pass, normed, width: hidden, rows: rows)
         totalCb1Nanos &+= try commitAndWait(pass)
 
         pass = try await experts(layer: layer, views: views, rows: rows)
@@ -918,15 +924,20 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         let hidden = config.hiddenSize, headDim = config.headDim, heads = config.numHeads
         let rank = deepseek.queryRank, window = config.slidingWindow, ring = state.ringCapacity
         let table: MTLBuffer = views.ratio == 0 ? windowTable : pooledTable
-        round(pass, normed, into: rounded, width: hidden, rows: rows)
-
-        let preconverted = rows > 1 && !likeDecode && batched != nil
-        if preconverted {
-            kernels.threads(pass, "ds_to_half", [.buffer(rounded), .buffer(halfInput)],
-                            grid: (rows * hidden, 1, 1))
+        let singleTile = rows <= scratch.tileRows
+        let preconverted = singleTile && rows > 1 && !likeDecode && batched != nil
+        var kvStart = 0
+        while kvStart < rows {
+            let kvCount = min(scratch.tileRows, rows - kvStart)
+            round(pass, normed, offset: kvStart * hidden * 4, into: rounded, width: hidden, rows: kvCount)
+            if preconverted {
+                kernels.threads(pass, "ds_to_half", [.buffer(rounded), .buffer(halfInput)],
+                                grid: (kvCount * hidden, 1, 1))
+            }
+            project(pass, views.keyValue, input: (rounded, 0), output: (keyValue, kvStart * headDim * 4),
+                    outRows: headDim, columns: hidden, rows: kvCount, inputIsHalf: preconverted)
+            kvStart += kvCount
         }
-        project(pass, views.keyValue, input: (rounded, 0), output: (keyValue, 0), outRows: headDim,
-                columns: hidden, rows: rows, inputIsHalf: preconverted)
         norm(pass, keyValue, weight: views.keyValueNorm, width: headDim, rows: rows)
         rotate(pass, keyValue, table: table, heads: 1, headDim: headDim, rows: rows)
         round(pass, keyValue, width: headDim, rows: rows)
@@ -962,11 +973,12 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         while tileStart < rows {
             let tileCount = min(scratch.tileRows, rows - tileStart)
             let tableOffset = tileStart * deepseek.ropeHeadDim * 4
-            // Tile 0 can reuse the FP16 `rounded` already in `halfInput` when the
-            // entire block fits in one tile; otherwise convert the tile slice.
-            project(pass, views.queryDown, input: (rounded, tileStart * hidden * 4), output: (queryLow, 0),
-                    outRows: rank, columns: hidden, rows: tileCount,
-                    inputIsHalf: preconverted && tileStart == 0 && tileCount == rows)
+            // A single-tile block still has rounded (and FP16 halfInput) from Phase 1.
+            if !singleTile {
+                round(pass, normed, offset: tileStart * hidden * 4, into: rounded, width: hidden, rows: tileCount)
+            }
+            project(pass, views.queryDown, input: (rounded, 0), output: (queryLow, 0),
+                    outRows: rank, columns: hidden, rows: tileCount, inputIsHalf: preconverted)
             norm(pass, queryLow, weight: views.queryNorm, width: rank, rows: tileCount)
             round(pass, queryLow, width: rank, rows: tileCount)
             project(pass, views.queryUp, input: queryLow, output: query, outRows: heads * headDim,
@@ -1205,7 +1217,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         while sharedFirst < rows {
             let count = min(scratch.tileRows, rows - sharedFirst)
             expert(pass, fourBit: false, gate: views.sharedGate, up: views.sharedUp, down: views.sharedDown,
-                   input: (rounded, sharedFirst * hidden * 4), weights: nil,
+                   input: (normed, sharedFirst * hidden * 4), weights: nil,
                    output: (output, sharedFirst * hidden * 4), rows: count)
             sharedFirst += count
         }
@@ -1248,10 +1260,10 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         func compute(_ group: (expert: Int, start: Int, count: Int), _ blob: (MTLBuffer, Int), output: (MTLBuffer, Int)) {
             if rows > 1 {
                 kernels.threads(pass, "ds_gather_rows",
-                                [.buffer(rounded), .buffer(pairRow, group.start * 4), .buffer(gathered), .u32(hidden)],
+                                [.buffer(normed), .buffer(pairRow, group.start * 4), .buffer(gathered), .u32(hidden)],
                                 grid: (hidden, group.count, 1))
             }
-            routedExpert(blob, input: (rows > 1 ? gathered : rounded, 0), start: group.start, output: output,
+            routedExpert(blob, input: (rows > 1 ? gathered : normed, 0), start: group.start, output: output,
                          rows: group.count)
         }
         func add(_ group: (expert: Int, start: Int, count: Int), from output: (MTLBuffer, Int)) {
@@ -1269,18 +1281,18 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                     if rows > 1 {
                         if sub > 1, !likeDecode, batched != nil {
                             kernels.threads(pass, "ds_gather_rows_half",
-                                            [.buffer(rounded), index, .buffer(halfInput), .u32(hidden)],
+                                            [.buffer(normed), index, .buffer(halfInput), .u32(hidden)],
                                             grid: (hidden, sub, 1))
                             routedExpert(blob, input: (gathered, 0), start: start, output: (down, 0),
                                          rows: sub, inputIsHalf: true)
                         } else {
                             kernels.threads(pass, "ds_gather_rows",
-                                            [.buffer(rounded), index, .buffer(gathered), .u32(hidden)],
+                                            [.buffer(normed), index, .buffer(gathered), .u32(hidden)],
                                             grid: (hidden, sub, 1))
                             routedExpert(blob, input: (gathered, 0), start: start, output: (down, 0), rows: sub)
                         }
                     } else {
-                        routedExpert(blob, input: (rounded, 0), start: start, output: (down, 0), rows: sub)
+                        routedExpert(blob, input: (normed, 0), start: start, output: (down, 0), rows: sub)
                     }
                     kernels.threads(pass, "ds_scatter_add", [.buffer(down), index, .buffer(output), .u32(hidden)],
                                     grid: (hidden, sub, 1))

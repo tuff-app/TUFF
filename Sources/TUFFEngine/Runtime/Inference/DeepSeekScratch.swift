@@ -19,11 +19,11 @@ final class DeepSeekScratch {
     let scoreCapacity: Int
 
     // FP32, `rows` rows each (`output` aliases `input`, which is dead before `output` is written).
-    let stream, mixes, attentionMix, mlpMix, input, normed, rounded, output: MTLBuffer
+    let stream, mixes, attentionMix, mlpMix, input, normed, output: MTLBuffer
     let keyValue, pooledRow, pooledScore: MTLBuffer
     let indexWeight, routerScores, guessScores: MTLBuffer
     // FP32, `tileRows` rows each.
-    let queryLow, query, attended, outputLow, indexQuery, scoreTotals: MTLBuffer
+    let rounded, queryLow, query, attended, outputLow, indexQuery, scoreTotals: MTLBuffer
     let gathered, gate, up, activation, down: MTLBuffer
     // FP16, `rows` rows each (converted per tile in Engram layers).
     let engramRows: [MTLBuffer]
@@ -58,7 +58,7 @@ final class DeepSeekScratch {
         mlpMix = try buffer(rows * coefficients, "mlpMix")
         input = try buffer(rows * hidden, "input")
         normed = try buffer(rows * hidden, "normed")
-        rounded = try buffer(rows * hidden, "rounded")
+        rounded = try buffer(tile * hidden, "rounded")
         output = input
         queryLow = try buffer(tile * deepseek.queryRank, "queryLow")
         // Also holds an Engram layer's keys and value, before the query is needed.
@@ -89,7 +89,7 @@ final class DeepSeekScratch {
         slots = try buffer(rows * (config.slidingWindow + pooled), "slots")
         pairRow = try buffer(rows * config.topKExperts, "pairRow")
         pairWeight = try buffer(rows * config.topKExperts, "pairWeight")
-        let halfCount = batched ? max(rows * hidden, tile * max(heads * headDim, engramWidth, hidden)) : 0
+        let halfCount = batched ? tile * max(heads * headDim, engramWidth, hidden) : 0
         halfInput = try buffer(halfCount, "halfInput", stride: 2)
         groupedOutput = try buffer((batched ? tile : 0) * lowWidth, "groupedOutput")
     }

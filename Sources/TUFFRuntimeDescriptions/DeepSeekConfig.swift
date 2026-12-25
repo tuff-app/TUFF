@@ -114,9 +114,20 @@ public struct DeepSeekConfig: Sendable, Equatable {
     public var engramRowsPerToken: Int { max(0, engramMaxNgram - 1) * engramHeads }
 
     /// Prompt rows one forward pass reads. Any block touches nearly every
-    /// expert of every layer, about 270 GB for the released checkpoint, so a
-    /// larger block spreads one read of the model over more tokens.
-    public static let maximumBlockRows = 2_048
+    /// expert of every layer, about 289 GB for the released checkpoint, so a
+    /// larger block spreads one read of the model over more tokens. Tiled
+    /// intermediate buffers keep 4,096 rows under 0.75 GB of scratch.
+    public static let maximumBlockRows = 4_096
+
+    /// Effective DeepSeek prefill block size for a requested chunk size.
+    /// Asking for the shared ceiling (`2,048`) expands to `maximumBlockRows`
+    /// (`4,096`) so 2K-4K prompts read the experts once instead of twice.
+    public static func effectiveBlockRows(for requestedChunkTokens: Int) -> Int {
+        if requestedChunkTokens >= PrefillRuntimeConfig.maxChunkTokens {
+            return maximumBlockRows
+        }
+        return min(maximumBlockRows, max(1, requestedChunkTokens))
+    }
 
     /// Slots a layer needs before a prompt block can use its own cache.
     private static let slotsPerLayer = 16

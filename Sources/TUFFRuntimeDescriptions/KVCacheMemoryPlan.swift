@@ -36,7 +36,7 @@ package struct KVCacheMemoryPlan: Sendable, Equatable {
             // One key/value row per token, held in a ring by every layer and,
             // pooled, for the whole context by the layers that share it.
             let ds = config.deepseek
-            let ring = min(maxContext, config.slidingWindow + min(maxPrefillChunkTokens, DeepSeekConfig.maximumBlockRows))
+            let ring = min(maxContext, config.slidingWindow + DeepSeekConfig.effectiveBlockRows(for: maxPrefillChunkTokens))
             capacities = Array(repeating: ring, count: config.numLayers)
             strides = Array(repeating: config.headDim * 2, count: config.numLayers)
             let rowBytes = UInt64(2 * (config.headDim + ds.indexHeadDim))
