@@ -195,18 +195,18 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         let file = try file(layer)
         dropGuesses(except: (layer, experts))
         clock += 1
-        var chosen: [Int] = [], started: [Int] = []
+        var chosen: [Int] = [], misses: [Int] = []
         for expert in experts {
             let hit = slot(layer: layer, expert: expert)
             guard let slot = hit ?? freeSlot() else {
                 for slot in chosen { slots[slot].pins -= 1 }
-                for slot in started { slots[slot].layer = -1 }
+                for slot in misses { slots[slot].layer = -1 }
                 throw ModelError.indexCorrupt(detail:
                     "DeepSeek expert pool of \(capacity) is too small for \(experts.count) more experts")
             }
             if hit == nil {
                 start(file, layer: layer, expert: expert, slot: slot, guess: false)
-                started.append(slot)
+                misses.append(slot)
             }
             chosen.append(slot)
             slots[slot].pins += 1
