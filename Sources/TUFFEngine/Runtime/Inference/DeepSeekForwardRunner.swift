@@ -546,10 +546,13 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                         route(scores + $0 * config.numExperts, bias: layers[guess.layer].routerBias)
                     }
                     // Every row's best one, then every row's second, deduplicated in order.
+                    // Prefill streams experts in ascending ID order, so sort ascending there
+                    // to hit pre-warmed slots before later experts evict them.
                     var seen: Set<Int> = []
-                    let predicted = (0..<config.topKExperts).flatMap { rank in
+                    var predicted = (0..<config.topKExperts).flatMap { rank in
                         routed.map { $0[rank].expert }
                     }.filter { seen.insert($0).inserted }
+                    if !likeDecode { predicted.sort() }
                     do {
                         if let pool {
                             try pool.guess(layer: guess.layer, experts: predicted)
@@ -1322,11 +1325,14 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                 var waiting = Array(members.indices)
                 while !waiting.isEmpty {
                     let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-                    let index = pool.waitForAny(reading[at], of: waiting)
+                    let ready = pool.waitForReady(reading[at], of: waiting)
                     noteRead(since: start)
-                    waiting.removeAll { $0 == index }
-                    let group = groups[members[index]]
-                    compute(group, (pool.buffer(reading[at], index), 0), output: (down, group.start * hidden * 4))
+                    let readySet = Set(ready)
+                    waiting.removeAll { readySet.contains($0) }
+                    for index in ready {
+                        let group = groups[members[index]]
+                        compute(group, (pool.buffer(reading[at], index), 0), output: (down, group.start * hidden * 4))
+                    }
                     if at + 1 < parts.count || !waiting.isEmpty {
                         commit(pass)
                         pass = try InklingPass(context.queue)

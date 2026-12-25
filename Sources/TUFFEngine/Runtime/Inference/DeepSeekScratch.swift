@@ -8,8 +8,8 @@ import TUFFFormat
 final class DeepSeekScratch {
     /// Sub-batch width for large intermediates. A multiple of 64 (the largest
     /// batched-matmul tile) and 8 (the block kernels), so tiled execution is
-    /// bit-identical to running all rows at once.
-    static let maxTileRows = 256
+    /// bit-identical to running all rows at once while keeping scratch lean.
+    static let maxTileRows = 128
     /// Drafted tokens one pass can check, the pending one included.
     static let checkedRows = 8
 
@@ -51,7 +51,7 @@ final class DeepSeekScratch {
         let tile = min(rows, max(1, maxTileRows))
         tileRows = tile
         let perRowScores = max(heads * (config.slidingWindow + pooled), maxContext)
-        scoreCapacity = max(perRowScores, min(rows * perRowScores, 4 << 20))
+        scoreCapacity = max(perRowScores, min(rows * perRowScores, 2 << 20))
         stream = try buffer(rows * deepseek.streams * hidden, "stream")
         mixes = try buffer(rows * (coefficients + 1), "mixes")
         attentionMix = try buffer(rows * coefficients, "attentionMix")
