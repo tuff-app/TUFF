@@ -48,7 +48,8 @@ final class NgramTableReader {
          rowWidth: Int,
          groupSize: Int,
          rowCount: UInt64,
-         shards: [Shard]) throws {
+         shards: [Shard],
+         bypassesFileCache: Bool = false) throws {
         precondition(rowWidth > 0 && groupSize > 0)
         guard rowWidth % groupSize == 0 else {
             throw ModelError.indexCorrupt(detail:
@@ -95,6 +96,27 @@ final class NgramTableReader {
         // Random access by construction: the rows a token wants are scattered
         // by a hash, so read-ahead would only evict what the next token needs.
         _ = posix_fadvise_random(fd)
+        // Each row brings a page or more into the file cache, several GB for a
+        // long prompt, and hardly ever is one of them wanted again.
+        if bypassesFileCache { _ = fcntl(fd, F_NOCACHE, 1) }
+    }
+
+    /// Reads that go to the SSD together when there are many. One per core
+    /// leaves more than half of it idle.
+    private static let readers = 32
+
+    private static func forEach(_ count: Int, _ body: (Int) -> Void) {
+        guard count > 1_024 else { return DispatchQueue.concurrentPerform(iterations: count, execute: body) }
+        withoutActuallyEscaping(body) { body in
+            nonisolated(unsafe) let body = body
+            let group = DispatchGroup()
+            for reader in 0..<readers {
+                DispatchQueue.global(qos: .userInitiated).async(group: group) {
+                    for index in stride(from: reader, to: count, by: readers) { body(index) }
+                }
+            }
+            group.wait()
+        }
     }
 
     deinit { close(descriptor) }
@@ -189,7 +211,7 @@ final class NgramTableReader {
             let offsets = offsets
             records.withUnsafeMutableBytes { raw in
                 nonisolated(unsafe) let base = raw.baseAddress!
-                DispatchQueue.concurrentPerform(iterations: missing.count * 3) { index in
+                Self.forEach(missing.count * 3) { index in
                     let record = index / 3
                     let part = index % 3
                     let target = base.advanced(by: record * recordBytes

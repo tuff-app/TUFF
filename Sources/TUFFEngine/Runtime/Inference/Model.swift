@@ -509,7 +509,8 @@ public struct Model {
                     weightOffset: $0.weightOffset,
                     scaleOffset: $0.scaleOffset,
                     biasOffset: $0.biasOffset)
-            })
+            },
+            bypassesFileCache: config.deepseek.isEnabled)
     }
 
     // MARK: - Hyper-connections (Qwen4-Exp)

@@ -47,7 +47,8 @@ import Foundation
     }
 
     private static func makeFixture(shardCount: Int = 4,
-                                    rowsPerShard: Int = 37) throws -> Fixture {
+                                    rowsPerShard: Int = 37,
+                                    bypassesFileCache: Bool = false) throws -> Fixture {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ngram-table-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir,
@@ -96,7 +97,8 @@ import Foundation
 
         let reader = try NgramTableReader(
             fileURL: url, rowWidth: rowWidth, groupSize: groupSize,
-            rowCount: UInt64(shardCount * rowsPerShard), shards: shards)
+            rowCount: UInt64(shardCount * rowsPerShard), shards: shards,
+            bypassesFileCache: bypassesFileCache)
         return Fixture(url: url, reader: reader,
                        rowsPerShard: rowsPerShard, shardCount: shardCount)
     }
@@ -126,6 +128,20 @@ import Foundation
                 .map { Float($0) }
             let want = Self.expected(row: Int(row))
             let maxDiff = zip(actual, want).map { abs($0 - $1) }.max() ?? 0
+            #expect(maxDiff < 1e-3, "row \(row) max diff \(maxDiff)")
+        }
+    }
+
+    /// A long prompt's rows are read by more threads, past the file cache.
+    @Test func readsManyRowsPastTheFileCache() throws {
+        let f = try Self.makeFixture(rowsPerShard: 200, bypassesFileCache: true)
+        defer { try? FileManager.default.removeItem(
+            at: f.url.deletingLastPathComponent()) }
+        let rows = (0..<f.totalRows).map { Int64(($0 * 7) % f.totalRows) }
+        let values = try f.reader.embedding(rows: rows)
+        for (slot, row) in rows.enumerated() {
+            let actual = values[(slot * Self.rowWidth)..<((slot + 1) * Self.rowWidth)].map { Float($0) }
+            let maxDiff = zip(actual, Self.expected(row: Int(row))).map { abs($0 - $1) }.max() ?? 0
             #expect(maxDiff < 1e-3, "row \(row) max diff \(maxDiff)")
         }
     }
