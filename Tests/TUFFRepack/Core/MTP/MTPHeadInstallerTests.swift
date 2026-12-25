@@ -73,6 +73,22 @@ extension RemotePayloadCopyTests {
             #expect(MTPHeadInstaller.status(textModelDirectory: model, source: Self.source) == .installed)
         }
 
+        /// Through the installer, from the shards an index names.
+        @Test func installsTheDeepSeekHead() async throws {
+            resetFakeHF()
+            FakeHFURLProtocol.commit = MTPHeadFixtures.commit
+            FakeHFURLProtocol.files = try MTPHeadFixtures.deepseekFiles().files
+            let (root, model) = try Self.modelFolder()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let source = TUFFMTPHeadSource(
+                repoID: "mlx-community/deepseek-test", revision: MTPHeadFixtures.commit, format: .deepseekDSpark,
+                approximateDownloadBytes: 13_000, installedBytes: 51_000)
+            let installed = try await MTPHeadInstaller(options: Self.options(model, source: source)).run()
+            #expect(MTPHeadInstaller.status(textModelDirectory: model, source: source) == .installed)
+            let head = try Data(contentsOf: installed.appendingPathComponent("head.safetensors"))
+            #expect(head.range(of: Data("tuff-deepseek-dspark".utf8)) != nil)
+        }
+
         @Test func resumesFromCompletedRanges() async throws {
             Self.serveGemma()
             let (root, model) = try Self.modelFolder()
@@ -198,7 +214,7 @@ extension RemotePayloadCopyTests {
         @Test func catalogPinsOnlyTheCurrentMTPModels() {
             let withHeads = Set(TUFFModelCatalog.all.filter { $0.mtpHead != nil }.map(\.id))
             #expect(withHeads == [.gemma4_E2B, .gemma4_E4B, .gemma4_12B_QAT, .gemma4_26B_A4B,
-                                  .gemma4_26B_Heretic, .qwen38_27B, .qwen4_35B_A3B])
+                                  .gemma4_26B_Heretic, .qwen38_27B, .qwen4_35B_A3B, .deepseekV41Flash])
             for descriptor in TUFFModelCatalog.all {
                 guard let head = descriptor.mtpHead else { continue }
                 #expect(head.revision.count == 40)

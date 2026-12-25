@@ -1689,7 +1689,7 @@ public enum TUFFModelCatalog {
 
 /// How an upstream multi-token prediction head is turned into the
 /// `head.safetensors` file the engine reads. Each case is one converter in
-/// TUFFRepack (`MTPHeadConverter`), ported from the scripts in `Scripts/`.
+/// TUFFRepack (`MTPHeadConverter`), most ported from the scripts in `Scripts/`.
 public enum TUFFMTPHeadFormat: String, Codable, Sendable, CaseIterable {
     /// A Google Gemma 4 assistant drafter (`google/gemma-4-*-it-assistant`),
     /// as `Scripts/convert_gemma_drafter.py` writes it.
@@ -1700,6 +1700,8 @@ public enum TUFFMTPHeadFormat: String, Codable, Sendable, CaseIterable {
     /// The `mtp.*` layer of Qwen 4 35B-A3B, as `Scripts/convert_qwen4_mtp.py`
     /// writes it.
     case qwen4MTP = "qwen4-mtp"
+    /// DSpark, the three `mtp.*` layers of DeepSeek V4.1 Flash. Has no script.
+    case deepseekDSpark = "deepseek-dspark"
 }
 
 /// Where a model's multi-token prediction head comes from. Like every model,
@@ -1776,6 +1778,12 @@ public extension TUFFModelDescriptor {
                 revision: "849378c8db0d4537b7c6731738147378729d8920",
                 format: .qwen4MTP,
                 approximateDownloadBytes: 1_717_249_536, installedBytes: 483_300_136)
+        case .deepseekV41Flash:
+            TUFFMTPHeadSource(
+                repoID: "mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp",
+                revision: "5e2a5e838c9ab26be3567667428da2a04256b116",
+                format: .deepseekDSpark,
+                approximateDownloadBytes: 8_047_484_808, installedBytes: 7_953_129_352)
         default:
             nil
         }

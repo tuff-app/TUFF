@@ -13,6 +13,9 @@ import TUFFModelCatalog
 // before the codes are taken, and codes rounded half to even (`np.rint`).
 // The header is the JSON `json.dumps` writes: metadata first, then tensors in
 // code point order, padded with spaces to a multiple of 8 bytes.
+//
+// DeepSeek's drafter has no script. It is published in the formats its model
+// uses, so nothing is quantized: see `PlanBuilder.deepseek`.
 
 /// One tensor in an upstream safetensors shard. `start` is absolute in the file.
 public struct MTPSourceTensor: Sendable, Equatable {
@@ -68,7 +71,7 @@ public struct MTPHeadSourceMetadata: Sendable {
     public let config: Data
     /// Tensors of every shard the converter reads, by name.
     public let tensors: [String: MTPSourceTensor]
-    /// For the Qwen 4 converter: every `mtp.*` name the index lists.
+    /// For Qwen 4 and DeepSeek: every name of the head the index lists.
     public let indexedNames: [String]
 
     public init(config: Data, tensors: [String: MTPSourceTensor], indexedNames: [String] = []) {
@@ -112,12 +115,13 @@ public enum MTPHeadConverter {
                 }
             }
             return MTPHeadSourceMetadata(config: config, tensors: tensors)
-        case .qwen4MTP:
+        case .qwen4MTP, .deepseekDSpark:
             guard let data = try await fetcher.file("model.safetensors.index.json") else {
                 throw RepackError.indexJsonInvalid(path: "model.safetensors.index.json", detail: "missing")
             }
             let map = try weightMap(data)
-            let names = map.keys.filter { $0.hasPrefix("mtp.") }.sorted(by: codePointLess)
+            let prefix = format == .qwen4MTP ? "mtp." : "language_model.mtp."
+            let names = map.keys.filter { $0.hasPrefix(prefix) }.sorted(by: codePointLess)
             var tensors: [String: MTPSourceTensor] = [:]
             for shard in Set(names.compactMap { map[$0] }).sorted() {
                 let shardTensors = try await shardTensors(shard, fetcher: fetcher)
@@ -222,8 +226,10 @@ public enum MTPHeadConverter {
         case .gemma4Drafter: fields = try builder.gemma(sourceLabel: sourceLabel)
         case .qwen35MTP: fields = try builder.qwen35(sourceLabel: sourceLabel)
         case .qwen4MTP: fields = try builder.qwen4(sourceLabel: sourceLabel)
+        case .deepseekDSpark: fields = try builder.deepseek(sourceLabel: sourceLabel)
         }
-        return try builder.finish(format: format, metadata: fields)
+        return try builder.finish(format: format, metadata: fields,
+                                  dataAlignment: format == .deepseekDSpark ? Int(Layout.pageBytes) : 8)
     }
 
     // MARK: - Convert
@@ -307,10 +313,19 @@ enum MTPConversionJob: Sendable {
     case copyBF16(MTPSourceTensor, output: Int)
     case qwen4Experts(gateUp: MTPSourceTensor, down: MTPSourceTensor,
                       experts: Int, intermediate: Int, hidden: Int, mode: MTPQuantMode, output: Int)
+    /// The bytes as they are.
+    case copy(MTPSourceTensor, output: Int)
+    /// BF16 upstream that holds MXFP8 values: E4M3 codes and one exponent per 32.
+    case mxfp8(MTPSourceTensor, weight: Int, scales: Int)
+    /// One expert after another, each the slices of `parts` in order, then
+    /// zeros up to the output's row width.
+    case packedExperts([MTPSourceTensor], output: Int)
 
     var sourceBytes: UInt64 {
         switch self {
-        case .quantize(let s, _, _, _, _), .float32(let s, _, _), .copyBF16(let s, _): s.byteCount
+        case .quantize(let s, _, _, _, _), .float32(let s, _, _), .copyBF16(let s, _), .copy(let s, _),
+             .mxfp8(let s, _, _): s.byteCount
+        case .packedExperts(let parts, _): parts.reduce(0) { $0 + $1.byteCount }
         case .qwen4Experts(let a, let b, _, _, _, _, _): a.byteCount + b.byteCount
         }
     }
@@ -565,11 +580,117 @@ private struct PlanBuilder {
         ]
     }
 
+    /// DSpark, DeepSeek V4.1's drafter: three layers of the model's own kind
+    /// with 128 experts each, in the model's own formats.
+    ///
+    /// Experts come first, one page-aligned blob each and laid out like the
+    /// model's, so they can be read past the file cache. Then every layer's
+    /// other tensors, together, so a layer can be read in one go. The BF16
+    /// output projection holds MXFP8 values and is stored as that, as in the
+    /// model. The routing bias for images is left out: drafts are text.
+    mutating func deepseek(sourceLabel: String) throws -> [(String, String)] {
+        let root = try config()
+        guard root["model_type"] as? String == "deepseek_v41", let config = root["text_config"] as? [String: Any] else {
+            throw RepackError.configJsonInvalid(path: "config.json", detail: "not a DeepSeek V4.1 configuration")
+        }
+        func int(_ key: String) throws -> Int {
+            guard let value = (config[key] as? NSNumber)?.intValue, (1...(1 << 20)).contains(value) else {
+                throw RepackError.configJsonInvalid(path: "config.json", detail: "no valid \(key)")
+            }
+            return value
+        }
+        let layers = try int("num_nextn_predict_layers"), hidden = try int("hidden_size")
+        let intermediate = try int("moe_intermediate_size"), experts = try int("dspark_n_routed_experts")
+        let vocab = try int("vocab_size"), rank = try int("dspark_markov_rank")
+        guard let targets = config["dspark_target_layer_ids"] as? [Int], !targets.isEmpty else {
+            throw RepackError.configJsonInvalid(path: "config.json", detail: "no dspark_target_layer_ids")
+        }
+        let prefix = "language_model."
+        var handled: Set<String> = []
+        func source(_ name: String, _ dtype: String, _ shape: [Int]?, elementBytes: Int) throws -> MTPSourceTensor {
+            guard let tensor = metadata.tensors[name] else { throw RepackError.missingTensor(name: name) }
+            guard tensor.dtype == dtype else {
+                throw RepackError.dtypeMismatch(name: name, detail: "\(tensor.dtype), expected \(dtype)")
+            }
+            guard shape == nil || tensor.shape == shape,
+                  tensor.byteCount == UInt64(tensor.elementCount * elementBytes) else {
+                throw RepackError.shapeMismatch(name: name, detail: "\(tensor.shape)")
+            }
+            handled.insert(name)
+            return tensor
+        }
+
+        var stride = 0
+        for layer in 0..<layers {
+            let stem = "\(prefix)mtp.\(layer).ffn.experts."
+            var parts: [MTPSourceTensor] = []
+            // Gate, up and down.
+            for (leaf, rows, columns) in [("w1", intermediate, hidden), ("w3", intermediate, hidden),
+                                          ("w2", hidden, intermediate)] {
+                guard columns % 32 == 0 else {
+                    throw RepackError.shapeMismatch(name: stem + leaf, detail: "\(columns) columns")
+                }
+                parts.append(try source(stem + leaf + ".weight", "U32", [experts, rows, columns / 8], elementBytes: 4))
+                parts.append(try source(stem + leaf + ".scales", "U8", [experts, rows, columns / 32], elementBytes: 1))
+            }
+            let page = Int(Layout.pageBytes)
+            stride = (parts.reduce(0) { $0 + Int($1.byteCount) / experts } + page - 1) / page * page
+            let output = add("experts.\(layer)", "U8", [experts, stride], elementBytes: 1)
+            jobs.append(.packedExperts(parts, output: output))
+            sources += parts
+        }
+        for name in metadata.indexedNames where !handled.contains(name) {
+            guard let tensor = metadata.tensors[name] else { throw RepackError.missingTensor(name: name) }
+            if name.hasSuffix(".ffn.gate.bias_vl") {
+                handled.insert(name)
+                continue
+            }
+            var target = String(name.dropFirst(prefix.count))
+            // Read a row at a time, so it stays out of its layer.
+            if target == "mtp.\(layers - 1).markov_head.embed.weight" { target = "markov.embed.weight" }
+            if name.hasSuffix(".attn.wo_a.weight") {
+                let weight = try source(name, "BF16", nil, elementBytes: 2)
+                guard weight.shape.count == 2, weight.shape[1] % 32 == 0,
+                      weight.shape[1] <= Self.maximumRowWidth else {
+                    throw RepackError.shapeMismatch(name: name, detail: "\(weight.shape)")
+                }
+                let codes = add(target, "U32", [weight.shape[0], weight.shape[1] / 4], elementBytes: 4)
+                let scales = add(Self.stem(target) + ".scales", "U8", [weight.shape[0], weight.shape[1] / 32],
+                                 elementBytes: 1)
+                jobs.append(.mxfp8(weight, weight: codes, scales: scales))
+                sources.append(weight)
+                continue
+            }
+            guard let bytes = ["U32": 4, "F32": 4, "BF16": 2, "U8": 1][tensor.dtype] else {
+                throw RepackError.dtypeMismatch(name: name, detail: tensor.dtype)
+            }
+            let copied = try source(name, tensor.dtype, nil, elementBytes: bytes)
+            jobs.append(.copy(copied, output: add(target, copied.dtype, copied.shape, elementBytes: bytes)))
+            sources.append(copied)
+        }
+        guard outputs.contains(where: { $0.name == "markov.embed.weight" && $0.shape == [vocab, rank] }) else {
+            throw RepackError.missingTensor(name: "\(prefix)mtp.\(layers - 1).markov_head.embed.weight")
+        }
+        return [
+            ("format", "tuff-deepseek-dspark"), ("source", sourceLabel),
+            ("architecture", "deepseek_dspark"),
+            ("num_layers", String(layers)), ("hidden_size", String(hidden)),
+            ("moe_intermediate_size", String(intermediate)), ("num_experts", String(experts)),
+            ("num_experts_per_tok", String(try int("dspark_num_experts_per_tok"))),
+            ("block_size", String(try int("dspark_block_size"))),
+            ("noise_token_id", String(try int("dspark_noise_token_id"))),
+            ("target_layer_ids", targets.map(String.init).joined(separator: ",")),
+            ("markov_rank", String(rank)), ("vocab_size", String(vocab)), ("expert_stride", String(stride)),
+        ]
+    }
+
     static func stem(_ name: String) -> String {
         name.hasSuffix(".weight") ? String(name.dropLast(".weight".count)) : name
     }
 
-    func finish(format: TUFFMTPHeadFormat, metadata fields: [(String, String)]) throws -> MTPHeadConversionPlan {
+    /// Tensor data starts at a multiple of `dataAlignment`.
+    func finish(format: TUFFMTPHeadFormat, metadata fields: [(String, String)],
+                dataAlignment: Int) throws -> MTPHeadConversionPlan {
         guard Set(outputs.map(\.name)).count == outputs.count else {
             throw RepackError.configurationInvalid(detail: "duplicate output tensor names")
         }
@@ -589,7 +710,7 @@ private struct PlanBuilder {
         }
         json += "}"
         var headerJSON = Data(json.utf8)
-        headerJSON.append(contentsOf: Array(repeating: UInt8(ascii: " "), count: (8 - headerJSON.count % 8) % 8))
+        headerJSON.append(contentsOf: Array(repeating: UInt8(ascii: " "), count: (dataAlignment - (8 + headerJSON.count) % dataAlignment) % dataAlignment))
         var header = Data()
         withUnsafeBytes(of: UInt64(headerJSON.count).littleEndian) { header.append(contentsOf: $0) }
         header.append(headerJSON)
@@ -611,6 +732,9 @@ private struct PlanBuilder {
             case .qwen4Experts(let up, let down, let e, let i, let h, let m, let o):
                 .qwen4Experts(gateUp: up, down: down, experts: e, intermediate: i, hidden: h,
                               mode: m, output: position[o])
+            case .copy(let s, let o): .copy(s, output: position[o])
+            case .mxfp8(let s, let w, let sc): .mxfp8(s, weight: position[w], scales: position[sc])
+            case .packedExperts(let parts, let o): .packedExperts(parts, output: position[o])
             }
         }
         return MTPHeadConversionPlan(format: format, header: header, outputs: laidOut, jobs: mapped,
@@ -662,7 +786,7 @@ private struct JobWriter<Reader: MTPHeadSourceReader> {
             while row < rows {
                 try Task.checkCancellation()
                 let count = min(rowsPerBlock, rows - row)
-                let input = try readBF16(source, offset: UInt64(row * cols * 2), count: count * cols * 2)
+                let input = try readBytes(source, offset: UInt64(row * cols * 2), count: count * cols * 2)
                 defer { input.deallocate() }
                 var packed = [UInt32](repeating: 0, count: count * packedPerRow)
                 var scaleBits = [UInt16](repeating: 0, count: count * groupsPerRow)
@@ -675,7 +799,7 @@ private struct JobWriter<Reader: MTPHeadSourceReader> {
                 row += count
             }
         case .float32(let source, let plusOne, let output):
-            let input = try readBF16(source, offset: 0, count: Int(source.byteCount))
+            let input = try readBytes(source, offset: 0, count: Int(source.byteCount))
             defer { input.deallocate() }
             var values = [Float](repeating: 0, count: source.elementCount)
             for i in 0..<values.count {
@@ -684,7 +808,7 @@ private struct JobWriter<Reader: MTPHeadSourceReader> {
             }
             try write(values, output: output, at: 0)
         case .copyBF16(let source, let output):
-            let input = try readBF16(source, offset: 0, count: Int(source.byteCount))
+            let input = try readBytes(source, offset: 0, count: Int(source.byteCount))
             defer { input.deallocate() }
             try Posix.pwriteAll(fd: fd, path: path, buf: input.baseAddress!, count: input.count,
                                 offset: plan.outputs[output].offset)
@@ -694,9 +818,9 @@ private struct JobWriter<Reader: MTPHeadSourceReader> {
             for e in 0..<experts {
                 try Task.checkCancellation()
                 let upBytes = 2 * inter * hidden * 2, downBytes = hidden * inter * 2
-                let gateUp = try readBF16(up, offset: UInt64(e * upBytes), count: upBytes)
+                let gateUp = try readBytes(up, offset: UInt64(e * upBytes), count: upBytes)
                 defer { gateUp.deallocate() }
-                let downSlice = try readBF16(down, offset: UInt64(e * downBytes), count: downBytes)
+                let downSlice = try readBytes(down, offset: UInt64(e * downBytes), count: downBytes)
                 defer { downSlice.deallocate() }
                 var cursor = 0
                 let parts: [(UnsafeRawPointer, Int, Int)] = [
@@ -724,10 +848,52 @@ private struct JobWriter<Reader: MTPHeadSourceReader> {
                 }
                 try write(buffer, output: output, at: UInt64(e * stride))
             }
+        case .copy(let source, let output):
+            for offset in stride(from: 0, to: Int(source.byteCount), by: Self.blockBytes) {
+                try Task.checkCancellation()
+                let count = min(Self.blockBytes, Int(source.byteCount) - offset)
+                let input = try readBytes(source, offset: UInt64(offset), count: count)
+                defer { input.deallocate() }
+                try Posix.pwriteAll(fd: fd, path: path, buf: input.baseAddress!, count: count,
+                                    offset: plan.outputs[output].offset + UInt64(offset))
+            }
+        case .mxfp8(let source, let weight, let scales):
+            for (transform, output) in [(RangeCopyTransform.bf16MXFP8Weights, weight),
+                                        (.bf16MXFP8Scales, scales)] {
+                var written: UInt64 = 0
+                for offset in stride(from: 0, to: Int(source.byteCount), by: Self.blockBytes) {
+                    try Task.checkCancellation()
+                    let input = try readBytes(source, offset: UInt64(offset),
+                                             count: min(Self.blockBytes, Int(source.byteCount) - offset))
+                    defer { input.deallocate() }
+                    let count = try WriterCore.convertInPlace(input.baseAddress!, byteCount: input.count,
+                                                              transform: transform)
+                    try Posix.pwriteAll(fd: fd, path: path, buf: input.baseAddress!, count: count,
+                                        offset: plan.outputs[output].offset + written)
+                    written += UInt64(count)
+                }
+            }
+        case .packedExperts(let parts, let output):
+            // The file was made at its full size, so the padding is zeros already.
+            let experts = plan.outputs[output].shape[0], width = plan.outputs[output].shape[1]
+            let blob = UnsafeMutableRawPointer.allocate(byteCount: width, alignment: 16)
+            defer { blob.deallocate() }
+            for expert in 0..<experts {
+                try Task.checkCancellation()
+                var cursor = 0
+                for part in parts {
+                    let bytes = Int(part.byteCount) / experts
+                    try reader.read(file: part.file, offset: part.start + UInt64(expert * bytes), count: bytes,
+                                    into: blob + cursor)
+                    cursor += bytes
+                }
+                try Posix.pwriteAll(fd: fd, path: path, buf: blob, count: cursor,
+                                    offset: plan.outputs[output].offset + UInt64(expert * width))
+            }
         }
     }
 
-    func readBF16(_ tensor: MTPSourceTensor, offset: UInt64, count: Int) throws -> UnsafeMutableRawBufferPointer {
+    func readBytes(_ tensor: MTPSourceTensor, offset: UInt64, count: Int) throws -> UnsafeMutableRawBufferPointer {
         let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: max(count, 1), alignment: 16)
         do {
             if count > 0 {
