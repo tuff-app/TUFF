@@ -33,7 +33,10 @@ things help:
 DeepSeek V4.1 Flash is the extreme case: 552B parameters and 270 GB of
 experts, of which a token reads 240, about 4.5 GB. On a Mac with 16 GB a cache
 per layer would take all of that for one token, so its layers share a small
-pool of buffers instead. The model also looks up its last few tokens in a
+pool of buffers instead. The 8.7 GB every token needs stays in memory. While a
+layer's attention runs, TUFF reads the experts it will probably choose, and it
+computes each expert as soon as it arrives. The SSD still sets the pace: at
+3.4 GB/s, 4.5 GB takes 1.3 seconds a token. The model also looks up its last few tokens in a
 123 GB table on disk (Engram), a few dozen small reads per token.
 
 Dense models have no routed experts. Auto keeps every projection resident when

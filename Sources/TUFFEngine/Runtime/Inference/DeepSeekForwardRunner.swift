@@ -78,6 +78,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     private let batched: DeepSeekBatchedProducts?
     /// Whether the geometry fits the kernels that share a block's loads.
     private let blockKernels: Bool
+    private let guessesExperts = ProcessInfo.processInfo.environment["TUFF_EXPERT_LOOKAHEAD"] != "off"
     private let layers: [LayerViews]
     private let offsets: ExpertOffsets
     private let state: DeepSeekSequenceState
@@ -722,7 +723,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         // A block's input is folded with the coefficients of the block before.
         mix(pass, views.attentionMixer, into: attentionMix, rows: rows)
         collapse(pass, mlpMix, rows: rows)
-        if rows == 1, pool != nil {
+        if rows == 1, pool != nil, guessesExperts {
             // Attention seldom changes which experts score best, so reading
             // those can start now instead of leaving the SSD idle until the
             // router has run. The router still decides what is used.

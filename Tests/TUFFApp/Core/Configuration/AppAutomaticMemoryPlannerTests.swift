@@ -38,6 +38,8 @@ import TUFFModelCatalog
                 #expect(plan.expertCacheSlots == 16)
                 #expect(plan.contextTokens >= 2_048)
                 #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes)
+                // As for smaller MoE models, only experts are read from the SSD.
+                #expect(plan.residentLayerCount == 40)
             }
         }
         #expect(AppAutomaticLayoutPlanner.runtimeWeights(layout, memoryBytes: 64 << 30) == layout.layout)

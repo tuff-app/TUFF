@@ -99,6 +99,16 @@ import TUFFFormat
         let plan = try DeepSeekRepackPlanner.plan(arch: arch, headers: [
             Safetensors.Header(path: "s", payloadBaseOffset: 0, tensors: tensors.shuffled())], outputDir: "/out")
 
+        // A layer the model does not have, whatever its number, is an error.
+        for layer in ["2", "-1", "\(Int.max)"] {
+            let stray = SourceTensor(name: "language_model.layers.\(layer).attn.attn_sink", shardPath: "s", dtype: .fp32,
+                                     shape: [2], absoluteOffset: offset, sizeBytes: 8)
+            #expect(throws: RepackError.self) {
+                try DeepSeekRepackPlanner.plan(arch: arch, headers: [
+                    Safetensors.Header(path: "s", payloadBaseOffset: 0, tensors: tensors + [stray])], outputDir: "/out")
+            }
+        }
+
         #expect(plan.excludedMultimodalTensorNames
             == ["language_model.mtp.0.attn.q_norm.weight", "vision.blocks.0.weight"])
         let entries = Dictionary(uniqueKeysWithValues: plan.resident.entries.map { ($0.name, $0) })

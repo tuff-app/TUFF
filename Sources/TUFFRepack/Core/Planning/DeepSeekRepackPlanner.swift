@@ -29,13 +29,14 @@ enum DeepSeekRepackPlanner {
 
     /// Sorts the resident file: embedding, head and final norm, then layers in
     /// order. A new page starts whenever this changes.
-    private static func section(_ name: String) throws -> Int {
+    private static func section(_ name: String, layers: Int) throws -> Int {
         switch name {
         case "language_model.embed.weight": return 0
         case "language_model.head.weight", "language_model.norm.weight": return 1
         default:
             let parts = name.split(separator: ".")
-            guard parts.count > 3, parts[0] == "language_model", parts[1] == "layers", let layer = Int(parts[2]) else {
+            guard parts.count > 3, parts[0] == "language_model", parts[1] == "layers", let layer = Int(parts[2]),
+                  (0..<layers).contains(layer) else {
                 throw RepackError.configurationInvalid(detail: "unexpected DeepSeek tensor \(name)")
             }
             return 2 + layer
@@ -76,7 +77,7 @@ enum DeepSeekRepackPlanner {
         let isExpert: (String) -> Bool = { $0.contains(".ffn.experts.") }
         let bases = try registry.keys.filter {
             !isExcluded($0) && !isTable($0) && !isExpert($0) && !$0.hasSuffix(".scales")
-        }.map { (section: try section($0), name: $0) }.sorted { ($0.section, $0.name) < ($1.section, $1.name) }
+        }.map { (section: try section($0, layers: arch.numLayers), name: $0) }.sorted { ($0.section, $0.name) < ($1.section, $1.name) }
 
         var names: [UInt8] = [], nameOffsets: [UInt32] = []
         for base in bases {
