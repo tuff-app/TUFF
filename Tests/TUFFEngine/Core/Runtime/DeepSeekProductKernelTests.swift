@@ -160,6 +160,41 @@ import TUFFValidationSupport
         return (Int(code) >> (exponentBits + mantissaBits)) & 1 == 1 ? -magnitude : magnitude
     }
 
+    private static let hasBatchedProducts = (try? MetalContext()).flatMap(DeepSeekBatchedProducts.init) != nil
+
+    /// A prompt block's rows are cut into tiles of 8 to 64. Which one a row
+    /// ends up in must not change its bits.
+    @Test(.enabled(if: Self.hasBatchedProducts), arguments: [true, false])
+    func batchedProductsDoNotDependOnTheTile(fourBit: Bool) throws {
+        let batched = try #require(DeepSeekBatchedProducts(context: context))
+        let outputs = 72, columns = 384, all = 128
+        var random = SplitMix64(seed: 5)
+        let codes = buffer((0..<(outputs * columns / (fourBit ? 2 : 1))).map { _ in UInt8(truncatingIfNeeded: random.next()) & 0xF7 })
+        let scales = buffer((0..<(outputs * columns / 32)).map { _ in UInt8(118 + random.next() % 8) })
+        // Full mantissas over 8 powers of two, so that sums round and their order shows.
+        let x = buffer((0..<(all * columns)).map { _ in
+            Float16(bitPattern: 0x2000 + UInt16(random.next() % 0x2000) + UInt16(random.next() % 2) << 15)
+        })
+        func product(_ rows: Int) throws -> [Float] {
+            let y = buffer([Float](repeating: 777, count: (all + 1) * outputs))
+            let pass = try InklingPass(context.queue)
+            batched.encode(pass, fourBit: fourBit, codes: (codes, 0), scales: (scales, 0), x: (x, 0), y: (y, 0),
+                           m: rows, n: outputs, k: columns)
+            pass.endEncoding()
+            pass.commandBuffer.commit()
+            pass.commandBuffer.waitUntilCompleted()
+            try checkCommandBufferError(pass.commandBuffer)
+            return Array(UnsafeBufferPointer(start: y.contents().assumingMemoryBound(to: Float.self), count: y.length / 4))
+        }
+        let whole = try product(all)
+        #expect(whole.contains { $0 != 0 && $0 != 777 })
+        for rows in [1, 2, 8, 9, 20, 33, 40, 41, 48, 49, 64, 65, 72, 90, 100, 112, 127] {
+            let part = try product(rows), end = rows * outputs
+            #expect(part[..<end].map(\.bitPattern) == whole[..<end].map(\.bitPattern), "\(rows) rows")
+            #expect(part[end...].allSatisfy { $0 == 777 }, "\(rows) rows")
+        }
+    }
+
     @Test(arguments: [(64, 128, 1), (13, 5120, 1), (5, 256, 2)])
     func vocabularyHead(outputs: Int, columns: Int, rows: Int) throws {
         var random = SplitMix64(seed: 11)

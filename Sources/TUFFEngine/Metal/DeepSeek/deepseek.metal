@@ -832,7 +832,7 @@ kernel void ds_merge_groups(
 
 // 4 outputs of 8 rows to a threadgroup of one SIMD group. A lane takes `Run`
 // consecutive columns at a time.
-template <typename W, uint Run>
+template <typename W, typename Four, uint Run>
 static inline void ds_dense_block(device const W* weights, device const float* x, device float* y, uint columns,
                                   uint out_rows, uint rows, uint stride, uint2 tg, uint lane) {
     const uint first_out = tg.x * 4u, first_row = tg.y * 8u;
@@ -840,6 +840,19 @@ static inline void ds_dense_block(device const W* weights, device const float* x
     float4 acc[4][2];
     for (uint r = 0u; r < 4u; ++r) { acc[r][0] = 0.0f; acc[r][1] = 0.0f; }
     for (uint i = lane * Run; i < columns; i += 32u * Run) {
+        if (Run == 4u && i + 4u <= columns) {
+            float4 values[8];
+            for (uint n = 0u; n < 8u; ++n)
+                values[n] = float4(*(device const packed_float4*)(x + size_t(min(first_row + n, rows - 1u)) * columns + i));
+            for (uint r = 0u; r < 4u; ++r) {
+                const float4 w = float4(*(device const Four*)(weights + size_t(min(first_out + r, out_rows - 1u)) * columns + i));
+                for (uint j = 0u; j < 4u; ++j) {
+                    acc[r][0] = fma(float4(w[j]), float4(values[0][j], values[1][j], values[2][j], values[3][j]), acc[r][0]);
+                    acc[r][1] = fma(float4(w[j]), float4(values[4][j], values[5][j], values[6][j], values[7][j]), acc[r][1]);
+                }
+            }
+            continue;
+        }
         for (uint j = 0u; j < Run && i + j < columns; ++j) {
             float4 values[2];
             // Past the last row or output, the last one again; not stored.
@@ -873,7 +886,7 @@ kernel void ds_bf16_block(
     constant uint& rows [[buffer(5)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-    ds_dense_block<bfloat, 4u>(weights, x, y, columns, out_rows, rows, out_rows, tg, lane);
+    ds_dense_block<bfloat, packed_bfloat4, 4u>(weights, x, y, columns, out_rows, rows, out_rows, tg, lane);
 }
 
 // All that ds_hc_project writes but the mean squares.
@@ -886,7 +899,7 @@ kernel void ds_hc_project_block(
     constant uint& rows [[buffer(5)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-    ds_dense_block<float, 1u>(fn, stream, mixes, width, outputs, rows, outputs + 1u, tg, lane);
+    ds_dense_block<float, packed_float4, 1u>(fn, stream, mixes, width, outputs, rows, outputs + 1u, tg, lane);
 }
 
 // The mean squares.

@@ -91,11 +91,27 @@ struct DeepSeekBatchedProducts {
         self.mxfp8 = mxfp8
     }
 
-    /// Y[m, n] = X[m, k] * W[n, k]^T. X is FP16, Y FP32.
+    /// Y[m, n] = X[m, k] * W[n, k]^T. X is FP16, Y FP32. Every tile adds a
+    /// product up in the same order, so how the rows are cut changes no bit.
     func encode(_ pass: InklingPass, fourBit: Bool, codes: (MTLBuffer, Int), scales: (MTLBuffer, Int),
                 x: (MTLBuffer, Int), y: (MTLBuffer, Int), m: Int, n: Int, k: Int) {
-        let tiles = fourBit ? mxfp4 : mxfp8
-        let tile = tiles.first { m <= $0.rows } ?? tiles[tiles.count - 1]
+        let tiles = fourBit ? mxfp4 : mxfp8, largest = tiles[tiles.count - 1]
+        var first = 0
+        while first < m {
+            // A tile costs the same however few of its rows are used, and one of
+            // 64 as much as one of 32 and one of 16 together.
+            let left = m - first
+            let tile = tiles.last { $0.rows <= left && left <= $0.rows * 3 / 2 && $0.rows >= 32 }
+                ?? tiles.first { left <= $0.rows } ?? largest
+            let rows = left > largest.rows ? left / largest.rows * largest.rows : min(left, tile.rows)
+            encode(pass, tile, fourBit: fourBit, codes: codes, scales: scales, x: (x.0, x.1 + first * k * 2),
+                   y: (y.0, y.1 + first * n * 4), m: rows, n: n, k: k)
+            first += rows
+        }
+    }
+
+    private func encode(_ pass: InklingPass, _ tile: Tile, fourBit: Bool, codes: (MTLBuffer, Int), scales: (MTLBuffer, Int),
+                        x: (MTLBuffer, Int), y: (MTLBuffer, Int), m: Int, n: Int, k: Int) {
         guard let encoder = pass.compute else { return }
         encoder.setComputePipelineState(tile.pipeline)
         encoder.setBuffer(codes.0, offset: codes.1, index: 0)
