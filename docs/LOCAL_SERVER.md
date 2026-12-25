@@ -146,6 +146,7 @@ Turning thinking on or off:
 | --- | --- |
 | GPT-OSS | `reasoning_effort`: `low`, `medium` (default) or `high`. |
 | Inkling 2 Mini | `reasoning_effort`: `none` (default), `low`, `medium` or `high`. `enable_thinking: true` uses `high` by default. |
+| DeepSeek V4.1 Flash | `reasoning_effort`: `none` (default), `low`, `medium` or `high`. `enable_thinking: true` uses `high` by default. |
 | MiniMax | Always thinks. |
 | Every other model | `enable_thinking` (or `chat_template_kwargs.enable_thinking`). Off by default. |
 
@@ -153,6 +154,8 @@ Turning thinking on or off:
 switch. On GPT-OSS it means `low`. MiniMax always reasons. Inkling uses its
 native effort levels of 0, 0.2, 0.7, and 0.9. At zero effort (`none`), it can
 still produce reasoning, which counts toward the completion token limit.
+DeepSeek takes a number from 1 to 100; the levels send 50, 62 and 75, where 50
+and 75 are its publisher's `low` and `high`.
 On models with a binary thinking switch, `low`, `medium`, and `high` all turn
 thinking on. Contradictory thinking settings return `invalid_value`. The
 `X-TUFF-Reasoning-Mode` header reports the setting sent to the model.

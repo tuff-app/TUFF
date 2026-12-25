@@ -12,6 +12,7 @@ enum RepackModelFamily: String, Sendable, Equatable {
     case qwen4Exp = "qwen4-exp"
     case flint = "flint"
     case inkling2 = "inkling2"
+    case deepseekV41 = "deepseek-v41"
 }
 
 enum RepackModelVariant: String, Sendable, Equatable {
@@ -34,6 +35,7 @@ enum RepackModelVariant: String, Sendable, Equatable {
     case bonsai2_27B = "ternary-bonsai-2-27b"
     case flint40B = "flint-40b-a2.5b"
     case inkling2Mini = "inkling-2-mini"
+    case deepseekV41Flash = "deepseek-v4.1-flash"
 }
 
 /// Which dense Gemma a checkpoint is, from its own shape.
@@ -163,6 +165,9 @@ struct ArchInfo: Sendable, Equatable {
         }
         if (root["model_type"] as? String) == "inkling2_loop" {
             return try loadValidatedInkling(configPath: configPath)
+        }
+        if (root["model_type"] as? String) == "deepseek_v41" {
+            return try loadValidatedDeepSeek(configPath: configPath)
         }
         if (root["model_type"] as? String) == "minimax_m2" {
             return try loadMiniMaxM27(configPath: configPath, config: root)

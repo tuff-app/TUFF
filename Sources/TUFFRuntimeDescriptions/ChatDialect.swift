@@ -5,4 +5,5 @@ public enum ChatDialect: String, Sendable {
     case minimax
     case flint
     case inkling
+    case deepseek
 }

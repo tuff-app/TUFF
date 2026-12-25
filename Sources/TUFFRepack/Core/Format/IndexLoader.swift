@@ -89,6 +89,15 @@ enum IndexLoader {
                     indexSha256Hex: indexSha, weightMap: weightMap, baseBits: 4, baseGroupSize: 32,
                     baseMode: "compressed-affine", bitsOverrides: [:], shardFilenames: stableShardFilenames(weightMap))
             }
+            // DeepSeek V4.1's MLX conversion keeps the publisher's MXFP4 and
+            // MXFP8 matrices and lists them in a section of its own, which
+            // `DeepSeekRepackPlanner` checks against the tensors.
+            if root["model_type"] as? String == "deepseek_v41",
+               let layout = root["omlx_deepseek_v41"] as? [String: Any], layout["version"] as? Int == 1 {
+                return SourceMetadata(indexPath: indexPath, configPath: configPath,
+                    indexSha256Hex: indexSha, weightMap: weightMap, baseBits: 4, baseGroupSize: 32,
+                    baseMode: "mxfp4", bitsOverrides: [:], shardFilenames: stableShardFilenames(weightMap))
+            }
             // An unquantized release is read only for its image pack, and only
             // when the catalog pins exactly this checkpoint for one.
             if root["quantization"] == nil, root["quantization_config"] == nil,

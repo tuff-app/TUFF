@@ -51,7 +51,14 @@ public struct ModelWeightLayoutSummary: Codable, Sendable, Equatable {
         let supportsProjectionStaging = architecture.family != .gptOss && architecture.family != .inkling2
         let payloadEnd = try add(index.header.indexSize, index.header.residentSize)
         guard payloadEnd == weights.size else { throw InferencePlanningError.invalidLayout }
+        var rows: [InferenceWeightLayout.RowAccessTable] = []
         for entry in index.entries.values.sorted(by: { $0.fileOffset < $1.fileOffset }) {
+            // Only the CPU reads DeepSeek's embedding, one mapped row per token.
+            if architecture.family == .deepseekV41, entry.name == "language_model.model.embed_tokens.weight" {
+                rows.append(.init(bytesPerRow: entry.sizeBytes / UInt64(max(1, architecture.vocabSize)),
+                                  rowCount: architecture.vocabSize, maximumRowsPerToken: 1))
+                continue
+            }
             var starts: [UInt64] = [], ends: [UInt64] = []
             for (offset, bytes) in [(entry.fileOffset, entry.sizeBytes),
                                    (entry.scaleOffset, entry.scaleSize),
@@ -91,7 +98,6 @@ public struct ModelWeightLayoutSummary: Codable, Sendable, Equatable {
                       minimumSlots: architecture.topKExperts)
             }
         } else { experts = [] }
-        var rows: [InferenceWeightLayout.RowAccessTable] = []
         if let table = manifest.ngramTable {
             guard table.rowWidth > 0, table.groupSize > 0,
                   table.rowWidth.isMultiple(of: table.groupSize), let count = Int(exactly: table.rowCount) else {
@@ -99,7 +105,9 @@ public struct ModelWeightLayoutSummary: Codable, Sendable, Equatable {
             }
             let rowBytes = UInt64(table.rowWidth / 2 + table.rowWidth / table.groupSize * 4)
             rows.append(.init(bytesPerRow: rowBytes, rowCount: count,
-                              maximumRowsPerToken: architecture.ngramEmbedding.heads))
+                              maximumRowsPerToken: architecture.family == .deepseekV41
+                                  ? architecture.deepseek.engramRowsPerToken * architecture.deepseek.engramLayers.count
+                                  : architecture.ngramEmbedding.heads))
         }
         let layout = InferenceWeightLayout(fixedResidentBytes: fixed,
             denseGroupBytes: supportsProjectionStaging ? layerBytes : [], expertLayers: experts, rowAccessTables: rows)

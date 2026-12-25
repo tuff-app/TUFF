@@ -32,6 +32,9 @@ public struct InferenceMemoryPlan: Sendable, Equatable {
         if config.family == .inkling2 {
             prefillScratchBytes = Self.inklingScratchBytes(config: config, contextTokens: context,
                                                            chunkTokens: chunk)
+        } else if config.family == .deepseekV41 {
+            prefillScratchBytes = Self.deepseekScratchBytes(config: config, contextTokens: context,
+                                                            chunkTokens: chunk)
         } else if config.family == .gptOss {
             let expert = GPTOSSExpertScratchLayout(hiddenSize: config.hiddenSize,
                 intermediateSize: config.moeIntermediateSize, topK: config.topKExperts,
@@ -59,7 +62,7 @@ public struct InferenceMemoryPlan: Sendable, Equatable {
         // Inkling's full caches double too, all of them in one step: the old
         // buffers, at most half the size of their replacements, coexist with them.
         let growth = config.family == .qwen4Exp ? kv.totalBytes
-            : config.family == .inkling2 ? kv.growthOverlapBytes / 2 : 0
+            : config.family == .inkling2 || config.family == .deepseekV41 ? kv.growthOverlapBytes / 2 : 0
         for bytes in [prefillScratchBytes, additionalRingBytes, growth, cacheTrackingMetadataReserveBytes] {
             let sum = estimate.addingReportingOverflow(bytes)
             estimate = sum.overflow ? .max : sum.partialValue
@@ -75,6 +78,16 @@ public struct InferenceMemoryPlan: Sendable, Equatable {
         let ring = UInt64(config.slidingWindow) + rows
         let scores = max(UInt64(config.numHeads) * max(UInt64(contextTokens), ring) * 4, 32 << 20)
         return rows * (1 << 20) + scores + (16 << 20)
+    }
+
+    /// DeepSeek's forward scratch: about 0.7 MB a prompt row, and the score
+    /// buffer, which blocks of rows share.
+    private static func deepseekScratchBytes(config: ArchConfig, contextTokens: Int,
+                                             chunkTokens: Int) -> UInt64 {
+        let rows = UInt64(min(max(1, chunkTokens), DeepSeekConfig.maximumBlockRows))
+        let scores = max(config.numHeads * (config.slidingWindow + config.deepseek.indexTopK),
+                         contextTokens, 8 << 20)
+        return rows * (3 << 18) + UInt64(scores) * 4 + (16 << 20)
     }
 
     private static func trackingMetadataReserve(config: ArchConfig, slots: Int) -> UInt64 {

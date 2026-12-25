@@ -1,0 +1,189 @@
+import Foundation
+import Metal
+import Testing
+@testable import TUFFEngine
+import TUFFTestSupport
+import TUFFValidationSupport
+
+@Suite(.serialized) struct DeepSeekRunnerTests {
+    /// Writes the toy pack where `Scripts/deepseek_reference.py` can read it.
+    @Test(.enabled(if: laneProvides("TUFF_DEEPSEEK_TOY_OUTPUT")))
+    func writeToyForReference() throws {
+        let output = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TUFF_DEEPSEEK_TOY_OUTPUT"]!)
+        try? FileManager.default.removeItem(at: output)
+        try FileManager.default.moveItem(at: DeepSeekToySynthetic.write(), to: output)
+    }
+
+    private struct Reference: Decodable {
+        let tokens: [Int32]
+        let positions: [Int]
+        let logits: [[Float]]
+    }
+
+    /// What the publisher's code answers for the toy pack, from
+    /// `Scripts/deepseek_reference.py --toy`.
+    private static func reference() throws -> Reference {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/deepseek_toy_reference.json")
+        let reference = try JSONDecoder().decode(Reference.self, from: Data(contentsOf: url))
+        #expect(reference.tokens == DeepSeekToySynthetic.tokens)
+        return reference
+    }
+
+    private final class Toy: @unchecked Sendable {
+        let directory: URL
+        let context: MetalContext
+        let model: Model
+        let logits: MTLBuffer
+
+        init() throws {
+            directory = try DeepSeekToySynthetic.write()
+            context = try MetalContext()
+            model = try Model.load(directoryURL: directory, device: context.device,
+                                   expecting: DeepSeekToySynthetic.config)
+            logits = context.device.makeBuffer(length: 128, options: .storageModeShared)!
+        }
+        deinit { try? FileManager.default.removeItem(at: directory) }
+
+        func runner(batched: Bool = true, pool: Bool = true, block: Int = 32) throws -> DeepSeekForwardRunner {
+            try DeepSeekForwardRunner(
+                model: model, context: context, maxContext: 128,
+                runtimeConfiguration: RuntimeConfiguration(prefillChunkTokens: block, forceLogitsHead: true),
+                tokenMap: DeepSeekToySynthetic.tokenMap, batchedProducts: batched, expertPool: pool)
+        }
+
+        func read(_ runner: DeepSeekForwardRunner, _ range: Range<Int>) async throws -> [Float] {
+            _ = try await runner.prefillChunked(
+                tokens: DeepSeekToySynthetic.tokens[range], startPosition: range.lowerBound, outputMode: .logits,
+                config: RuntimeConfiguration().prefillConfig, into: logits, onProgress: { _ in })
+            return Fp16Buffer.read(logits, count: 64)
+        }
+
+        func step(_ runner: DeepSeekForwardRunner, _ position: Int) async throws -> [Float] {
+            try await runner.produce(token: DeepSeekToySynthetic.tokens[position], position: position, into: logits)
+            return Fp16Buffer.read(logits, count: 64)
+        }
+    }
+
+    private static func difference(_ a: [Float], _ b: [Float]) -> Float {
+        zip(a, b).map { abs($0 - $1) }.max()!
+    }
+
+    @Test(arguments: [true, false]) func decodesLikeThePublisher(pool: Bool) async throws {
+        let reference = try Self.reference(), toy = try Toy()
+        let runner = try toy.runner(pool: pool)
+        #expect(runner.usesExpertPool == pool)
+        for position in reference.tokens.indices {
+            let logits = try await toy.step(runner, position)
+            if let index = reference.positions.firstIndex(of: position) {
+                let difference = Self.difference(logits, reference.logits[index])
+                #expect(difference < 0.1, "position \(position)")
+            }
+        }
+    }
+
+    /// A block read by the per-row kernels is the arithmetic of decode, so the
+    /// logits are the same bits however the sequence is cut up.
+    @Test func perRowBlocksAreExactlyDecode() async throws {
+        let toy = try Toy()
+        let decode = try toy.runner(), blocks = try toy.runner(batched: false)
+        var expected: [[Float]] = []
+        for position in 0..<60 { expected.append(try await toy.step(decode, position)) }
+        for cuts in [[0, 1, 4, 11, 32, 59, 60], [0, 32, 60], [0, 15, 16, 47, 60]] {
+            blocks.reset()
+            for (start, end) in zip(cuts, cuts.dropFirst()) {
+                #expect(try await toy.read(blocks, start..<end) == expected[end - 1], "\(start)..<\(end)")
+            }
+        }
+    }
+
+    @Test(arguments: [32, 128]) func batchedBlocksMatchThePublisher(block: Int) async throws {
+        let reference = try Self.reference(), toy = try Toy()
+        let runner = try toy.runner(block: block)
+        for (index, position) in reference.positions.enumerated() {
+            runner.reset()
+            let logits = try await toy.read(runner, 0..<position + 1)
+            #expect(Self.difference(logits, reference.logits[index]) < 0.1, "position \(position)")
+        }
+    }
+
+    @Test func restoresAndRewindsExactly() async throws {
+        let toy = try Toy()
+        let runner = try toy.runner()
+        _ = try await toy.read(runner, 0..<25)
+        let checkpoint = try runner.capturePrefixCheckpoint()
+        _ = try await toy.read(runner, 25..<45)
+        let whole = try runner.captureState()
+        let next = try await toy.step(runner, 45)
+
+        // Another sequence takes the runner, then the first one comes back.
+        runner.reset()
+        _ = try await toy.read(runner, 0..<3)
+        try runner.restoreState(whole)
+        #expect(runner.continuationPosition == 45)
+        #expect(try await toy.step(runner, 45) == next)
+
+        try runner.rewind(to: checkpoint)
+        #expect(runner.continuationPosition == 25)
+        _ = try await toy.read(runner, 25..<45)
+        #expect(try await toy.step(runner, 45) == next)
+    }
+
+    /// A block stopped part way leaves the sequence where the block began.
+    @Test(arguments: [true, false]) func aCancelledBlockCanBeReadAgain(pool: Bool) async throws {
+        let toy = try Toy()
+        let runner = try toy.runner(pool: pool)
+        _ = try await toy.read(runner, 0..<20)
+        let expected = try await toy.read(runner, 20..<50)
+
+        runner.reset()
+        _ = try await toy.read(runner, 0..<20)
+        let task = Task { _ = try await toy.read(runner, 20..<50) }
+        runner.afterLayer = { layer, _ in if layer == 5 { task.cancel() } }
+        await #expect(throws: CancellationError.self) { try await task.value }
+        runner.afterLayer = nil
+        #expect(runner.continuationPosition == 20)
+        #expect(try await toy.read(runner, 20..<50) == expected)
+    }
+
+    @Test func indexSelectionKeepsTheBestInOrder() {
+        var generator = SplitMix64(seed: 5)
+        for _ in 0..<50 {
+            // Few distinct values, so ties are common.
+            let scores = (0..<97).map { _ in Float(generator.next() % 12) }
+            let reachable = Int(generator.next() % 98), limit = 1 + Int(generator.next() % 20)
+            var chosen = [Int32](repeating: 7, count: limit)
+            DeepSeekIndexSelection.top(scores: scores, reachable: reachable, limit: limit, into: &chosen)
+            let best = (0..<reachable).sorted { scores[$0] != scores[$1] ? scores[$0] > scores[$1] : $0 < $1 }
+                .prefix(limit).sorted().map(Int32.init)
+            #expect(chosen == best + Array(repeating: -1, count: limit - best.count))
+        }
+        // The newest block stays although it scores lowest.
+        let kept = DeepSeekIndexSelection.blocks(scores: [9, 0, 1, 1, 5, 0, 0], reachable: 7, limit: 2, blockSize: 2)
+        #expect(kept == [true, false, false, true])
+        #expect(DeepSeekIndexSelection.blocks(scores: [9, 0], reachable: 2, limit: 1, blockSize: 2) == nil)
+    }
+
+    @Test func growingKeepsThePooledRows() throws {
+        let context = try MetalContext()
+        let state = try DeepSeekSequenceState(device: context.device, config: DeepSeekToySynthetic.config,
+                                              blockRows: 32, maxContext: 5_000)
+        #expect(state.capacity == 2_048)
+        state.advance([Int32](repeating: 1, count: 2_047))
+        for (index, source) in state.sources.enumerated() {
+            for buffer in [source.rows, source.keys] {
+                let values = buffer.contents().assumingMemoryBound(to: Float16.self)
+                for at in 0..<buffer.length / 2 { values[at] = Float16((at + index) % 1_000) }
+            }
+        }
+        try state.ensureCapacity(through: 4_100, queue: context.queue)
+        #expect(state.capacity == 5_000)
+        for (index, source) in state.sources.enumerated() {
+            for (buffer, width) in [(source.rows, state.headDim), (source.keys, state.keyDim)] {
+                #expect(buffer.length == 5_000 / source.ratio * width * 2)
+                let values = buffer.contents().assumingMemoryBound(to: Float16.self)
+                #expect((0..<2_047 / source.ratio * width).allSatisfy { values[$0] == Float16(($0 + index) % 1_000) })
+            }
+        }
+    }
+}

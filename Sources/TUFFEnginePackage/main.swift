@@ -128,7 +128,8 @@ do {
         ("gpt-oss-mxfp4", ["gpt-oss-20b", "gpt-oss-120b"], ["mxfp4"]),
         ("minimax-affine", ["minimax-m2.7"], ["affine"]),
         ("flint-affine", ["flint-40b-a2.5b"], ["affine"]),
-        ("inkling-nvfp4", ["inkling-2-mini"], ["nvfp4"])
+        ("inkling-nvfp4", ["inkling-2-mini"], ["nvfp4"]),
+        ("deepseek-mxfp4", ["deepseek-v4.1-flash"], ["mxfp4-mxfp8"])
     ]
     let selectedFamilies = ProcessInfo.processInfo.environment["TUFF_ENGINE_FAMILIES"]
         .map { Set($0.split(whereSeparator: { $0.isWhitespace }).map(String.init)) }

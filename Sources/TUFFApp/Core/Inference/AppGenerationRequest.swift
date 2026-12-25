@@ -199,9 +199,9 @@ public struct AppGenerationRequest: Equatable, Sendable {
                 throw AppInferenceError.invalidRequest(
                     "GPT-OSS uses graded reasoning effort, not an on/off switch.")
             }
-        } else if family != .inkling2 && reasoningEffort != nil {
+        } else if ![.inkling2, .deepseekV41].contains(family) && reasoningEffort != nil {
             throw AppInferenceError.invalidRequest(
-                "Graded reasoning effort is supported by GPT-OSS and Inkling 2.")
+                "Graded reasoning effort is supported by GPT-OSS, Inkling 2 and DeepSeek V4.1.")
         }
     }
 

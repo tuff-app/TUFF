@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import Metal
+import Synchronization
 
 /// One reusable layer allocation. Views remain stable, but their contents are
 /// valid only between prepare(layer:) and the next preparation. The runner
@@ -22,6 +23,8 @@ final class DenseLayerStorage {
     private let slicesByName: [String: Slice]
     private var preparedLayer: Int?
     private(set) var logicalBytesRead: UInt64 = 0
+    /// Page-aligned file range of each layer, when layers are read whole.
+    private let spans: [Int: Range<UInt64>]
 
     static func layerNumber(_ name: String) -> Int? {
         let prefix = "language_model.model.layers."
@@ -73,11 +76,39 @@ final class DenseLayerStorage {
         return Plan(layers: layers, stagingBytes: maximum)
     }
 
+    /// The same plan for a file whose layers each start on a page and hold
+    /// nothing else: a layer is one range, copied as it is. Only aligned reads
+    /// skip the file cache, which would push out the layers that stay.
+    static func wholeLayers(_ plan: Plan) throws -> (plan: Plan, spans: [Int: Range<UInt64>]) {
+        let page = UInt64(getpagesize())
+        var spans: [Int: Range<UInt64>] = [:], layers: [Int: [Slice]] = [:]
+        for (layer, slices) in plan.layers {
+            guard let first = slices.map(\.sourceOffset).min(),
+                  let end = slices.map({ $0.sourceOffset + $0.size }).max() else { continue }
+            let start = first / page * page
+            spans[layer] = start..<((end + page - 1) / page * page)
+            layers[layer] = slices.map {
+                Slice(name: $0.name, sourceOffset: $0.sourceOffset, size: $0.size,
+                      destinationOffset: $0.sourceOffset - start)
+            }
+        }
+        let ordered = spans.values.sorted { $0.lowerBound < $1.lowerBound }
+        guard zip(ordered, ordered.dropFirst()).allSatisfy({ $0.upperBound <= $1.lowerBound }) else {
+            throw ModelError.indexCorrupt(detail: "dense layers share pages")
+        }
+        return (Plan(layers: layers, stagingBytes: ordered.map { $0.upperBound - $0.lowerBound }.max() ?? 0), spans)
+    }
+
     init(index: ResidentIndex, residentLayers: Set<Int>, numLayers: Int,
-         device: MTLDevice, fileDescriptor: Int32) throws {
-        plan = try Self.makePlan(index: index, residentLayers: residentLayers,
-                                 numLayers: numLayers,
-                                 maximumBytes: UInt64(device.maxBufferLength))
+         device: MTLDevice, fileDescriptor: Int32, readsWholeLayers: Bool = false) throws {
+        let packed = try Self.makePlan(index: index, residentLayers: residentLayers,
+                                       numLayers: numLayers,
+                                       maximumBytes: UInt64(device.maxBufferLength))
+        if readsWholeLayers {
+            (plan, spans) = try Self.wholeLayers(packed)
+        } else {
+            (plan, spans) = (packed, [:])
+        }
         guard plan.stagingBytes > 0,
               let allocation = device.makeBuffer(length: Int(plan.stagingBytes),
                                                  options: .storageModeShared) else {
@@ -106,6 +137,13 @@ final class DenseLayerStorage {
     func prepare(layer: Int) throws {
         guard preparedLayer != layer, let slices = plan.layers[layer] else { return }
         preparedLayer = nil
+        if let span = spans[layer] {
+            try Task.checkCancellation()
+            try readWhole(span)
+            logicalBytesRead &+= span.upperBound - span.lowerBound
+            preparedLayer = layer
+            return
+        }
         for slice in slices {
             var done: UInt64 = 0
             while done < slice.size {
@@ -122,5 +160,29 @@ final class DenseLayerStorage {
             }
         }
         preparedLayer = layer
+    }
+
+    /// One read at a time leaves most of the SSD idle.
+    private func readWhole(_ span: Range<UInt64>) throws {
+        let part = 4 << 20, total = Int(span.upperBound - span.lowerBound)
+        let failure = Mutex<Int32>(0)
+        nonisolated(unsafe) let target = buffer.contents()
+        let descriptor = fd
+        DispatchQueue.concurrentPerform(iterations: (total + part - 1) / part) { index in
+            var at = index * part
+            let end = min(total, at + part)
+            while at < end {
+                let result = pread(descriptor, target + at, end - at, off_t(span.lowerBound) + off_t(at))
+                if result < 0 && errno == EINTR { continue }
+                guard result > 0 else {
+                    let code = result == 0 ? EIO : errno
+                    failure.withLock { $0 = code }
+                    return
+                }
+                at += result
+            }
+        }
+        let code = failure.withLock { $0 }
+        guard code == 0 else { throw ModelError.posixFailed(call: "pread dense layer", errno: code) }
     }
 }

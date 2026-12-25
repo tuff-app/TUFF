@@ -13,11 +13,14 @@ import TUFFRuntimeDescriptions
             let expected = switch descriptor.family {
             case .gptOss: "mxfp4"
             case .inkling2: "nvfp4"
+            case .deepseekV41: "mxfp4-mxfp8"
             default: "affine"
             }
             #expect(config.family.engineQuantizationLayout == expected, "\(descriptor.selector)")
         }
         #expect(TUFFModelCatalog.inkling2Mini.architecture.weightLayout.rawValue
             == ModelFamily.inkling2.engineQuantizationLayout)
+        #expect(TUFFModelCatalog.deepseekV41Flash.architecture.weightLayout.rawValue
+            == ModelFamily.deepseekV41.engineQuantizationLayout)
     }
 }

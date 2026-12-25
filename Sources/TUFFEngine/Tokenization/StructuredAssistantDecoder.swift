@@ -19,6 +19,7 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
     private let idGenerator: @Sendable () -> String
     private let harmonyDecoder: HarmonyAssistantDecoder?
     private let inklingDecoder: InklingAssistantDecoder?
+    private let deepSeekDecoder: DeepSeekAssistantDecoder?
     private var channel: Channel = .visible
     private var label = ""
     private var toolTokens: [Int32]?
@@ -60,6 +61,10 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
             InklingAssistantDecoder(tokenizer: tokenizer, ids: $0, allowedTools: allowedTools,
                                     idGenerator: idGenerator)
         }
+        self.deepSeekDecoder = tokenizer.dialect == .deepseek
+            ? DeepSeekAssistantDecoder(tokenizer: tokenizer, allowedTools: allowedTools,
+                                       startsThinking: promptOpensThinking, idGenerator: idGenerator)
+            : nil
         if promptOpensThinking,
            tokenizer.dialect == .chatml || tokenizer.dialect == .minimax {
             channel = .thought
@@ -83,7 +88,7 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
         reasoning: ChatReasoning
     ) -> Bool {
         switch dialect {
-        case .chatml:
+        case .chatml, .deepseek:
             reasoning == .on
         case .minimax:
             true
@@ -101,6 +106,7 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
     public var isInReasoning: Bool {
         if let harmonyDecoder { return harmonyDecoder.isInAnalysis }
         if let inklingDecoder { return inklingDecoder.isInReasoning }
+        if let deepSeekDecoder { return deepSeekDecoder.isInReasoning }
         return channel == .thought
     }
 
@@ -108,6 +114,7 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
     public var isInToolCall: Bool {
         if let harmonyDecoder { return harmonyDecoder.isInToolCall }
         if let inklingDecoder { return inklingDecoder.isInToolCall }
+        if let deepSeekDecoder { return deepSeekDecoder.isInToolCall }
         return toolTokens != nil
     }
 
@@ -127,6 +134,8 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
             return try harmonyDecoder.consume(tokenID: tokenID, delta: delta)
         } else if let inklingDecoder {
             return try inklingDecoder.consume(tokenID: tokenID, delta: delta)
+        } else if let deepSeekDecoder {
+            return try deepSeekDecoder.consume(tokenID: tokenID, delta: delta)
         } else if tokenizer.dialect == .chatml || tokenizer.dialect == .minimax || tokenizer.dialect == .flint {
             return try consumeTaggedDialect(tokenID: tokenID, delta: delta)
         }
@@ -212,6 +221,9 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
         }
         if let inklingDecoder {
             return try inklingDecoder.consumeTail(text)
+        }
+        if let deepSeekDecoder {
+            return try deepSeekDecoder.consumeTail(text)
         }
         guard toolTokens == nil, !text.isEmpty else { return [] }
         return routeText(text)
@@ -306,12 +318,18 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
             try inklingDecoder.finish()
             return
         }
+        if let deepSeekDecoder {
+            guard !failed else { throw ToolCallParserError.malformed }
+            try deepSeekDecoder.finish()
+            return
+        }
         guard !failed, toolTokens == nil else {
             throw ToolCallParserError.malformed
         }
     }
 
     public var hasToolCalls: Bool {
-        harmonyDecoder?.hasToolCalls ?? inklingDecoder?.hasToolCalls ?? (emittedCalls > 0)
+        harmonyDecoder?.hasToolCalls ?? inklingDecoder?.hasToolCalls
+            ?? deepSeekDecoder?.hasToolCalls ?? (emittedCalls > 0)
     }
 }

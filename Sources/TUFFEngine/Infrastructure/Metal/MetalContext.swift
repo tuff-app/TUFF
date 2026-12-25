@@ -105,6 +105,7 @@ public enum MetalKernelGroup: String, CaseIterable, Sendable, Comparable {
     case prismHadamard = "prism"
     case flint
     case inkling
+    case deepseek
     case vision
 
     /// Modules whose kernels this group provides, in compile order.
@@ -124,6 +125,7 @@ public enum MetalKernelGroup: String, CaseIterable, Sendable, Comparable {
         case .prismHadamard: ["prism_hadamard", "prism_affine2_gemm"]
         case .flint: ["flint"]
         case .inkling: ["inkling"]
+        case .deepseek: ["deepseek"]
         case .vision: ["vision"]
         }
     }
@@ -157,6 +159,11 @@ public enum MetalKernelGroup: String, CaseIterable, Sendable, Comparable {
         // Inkling 2 runs its own kernels and the shared sampler.
         if config.family == .inkling2 {
             groups.insert(.inkling)
+            return groups
+        }
+        // So does DeepSeek V4.1.
+        if config.family == .deepseekV41 {
+            groups.insert(.deepseek)
             return groups
         }
         if config.numExperts > 0 { groups.insert(.mixtureOfExperts) }
@@ -434,6 +441,7 @@ public final class MetalContext: @unchecked Sendable {
         "prism_affine2_gemm": "Metal/Primitives",
         "flint": "Metal/Flint",
         "inkling": "Metal/Inkling",
+        "deepseek": "Metal/DeepSeek",
         "rmsnorm": "Metal/Primitives",
         "rope": "Metal/Primitives",
         "tensorops": "Metal/TensorCore",

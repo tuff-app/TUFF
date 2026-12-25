@@ -20,12 +20,28 @@ enum AppAutomaticLayoutPlanner {
         let prefix = full * config.numFullKVHeads * config.fullHeadDim * 4 * min(context, 512)
         return UInt64(recurrent + prefix)
     }
+    /// What the engine allocates on this Mac. DeepSeek's layers share one set
+    /// of expert buffers when a cache for each would not fit.
+    static func runtimeWeights(_ summary: ModelWeightLayoutSummary, memoryBytes: UInt64) -> InferenceWeightLayout {
+        let weights = summary.layout
+        guard summary.architectureID == ModelVariant.deepseekV41Flash.rawValue,
+              let layer = weights.expertLayers.first,
+              DeepSeekConfig.sharesExpertBuffers(expertStride: layer.bytesPerExpert,
+                  layers: weights.expertLayers.count, physicalMemory: memoryBytes) else { return weights }
+        return InferenceWeightLayout(fixedResidentBytes: weights.fixedResidentBytes,
+            denseGroupBytes: weights.denseGroupBytes,
+            expertLayers: [.init(bytesPerExpert: layer.bytesPerExpert, expertCount: layer.expertCount,
+                minimumSlots: DeepSeekConfig.minimumSharedExperts(topK: layer.minimumSlots))],
+            rowAccessTables: weights.rowAccessTables)
+    }
+
     static func estimate(catalog: TUFFModelDescriptor, summary: ModelWeightLayoutSummary,
                          context: Int, slots: Int, chunk: Int,
-                         densePolicy: DenseResidencyPolicy, retainedBytes: UInt64 = ConversationRetentionBudget.defaultCapBytes) -> InferenceMemoryEstimate? {
+                         densePolicy: DenseResidencyPolicy, retainedBytes: UInt64 = ConversationRetentionBudget.defaultCapBytes,
+                         memoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> InferenceMemoryEstimate? {
         guard let variant = ModelVariant(rawValue: summary.architectureID),
               let config = ArchConfig.registeredArchitectures[variant], context > 0 else { return nil }
-        let weights = summary.layout
+        let weights = runtimeWeights(summary, memoryBytes: memoryBytes)
         let layers: Set<Int>
         switch densePolicy {
         case .resident: layers = Set(weights.denseGroupBytes.indices)
@@ -63,14 +79,14 @@ enum AppAutomaticLayoutPlanner {
 
     static func candidates(catalog: TUFFModelDescriptor, descriptor: AppModelInstallDescriptor,
                            summary: ModelWeightLayoutSummary,
-                           budget: UInt64, contextOverride: Int? = nil,
+                           budget: UInt64, memoryBytes: UInt64, contextOverride: Int? = nil,
                            recommendedChunk: Int = 128,
                            retainConversation: Bool = true) -> [Candidate] {
         do { try summary.layout.validate() } catch { return [] }
         guard summary.architectureID == catalog.architecture.id.rawValue,
               let variant = ModelVariant(rawValue: summary.architectureID),
               let config = ArchConfig.registeredArchitectures[variant] else { return [] }
-        let weights = summary.layout
+        let weights = runtimeWeights(summary, memoryBytes: memoryBytes)
         var minimumExpertBytes: UInt64 = 0
         for layer in weights.expertLayers {
             let bytes = layer.bytesPerExpert.multipliedReportingOverflow(by: UInt64(layer.minimumSlots))
@@ -149,9 +165,10 @@ enum AppAutomaticLayoutPlanner {
                      workloadKey: String, contextOverride: Int? = nil,
                      imageInput: Bool = false) -> AppAutomaticMemoryPlan? {
         do { try summary.layout.validate() } catch { return nil }
-        let minimumSlots = summary.layout.expertLayers.map(\.minimumSlots).max() ?? 0
+        let weights = runtimeWeights(summary, memoryBytes: device.unifiedMemoryBytes)
+        let minimumSlots = weights.expertLayers.map(\.minimumSlots).max() ?? 0
         var minimumExpertBytes: UInt64 = 0
-        for layer in summary.layout.expertLayers {
+        for layer in weights.expertLayers {
             let bytes = layer.bytesPerExpert.multipliedReportingOverflow(by: UInt64(layer.minimumSlots))
             let total = minimumExpertBytes.addingReportingOverflow(bytes.partialValue)
             guard !bytes.overflow, !total.overflow else { return nil }
@@ -168,13 +185,13 @@ enum AppAutomaticLayoutPlanner {
         let budget = pressure == .normal ? normalBudget
             : normalBudget / 100 * (pressure == .critical ? 65 : 80)
         let all = candidates(catalog: catalog, descriptor: descriptor, summary: summary, budget: budget,
-            contextOverride: contextOverride, recommendedChunk: catalog.recommendedPrefillChunkTokens(on: device),
+            memoryBytes: device.unifiedMemoryBytes, contextOverride: contextOverride, recommendedChunk: catalog.recommendedPrefillChunkTokens(on: device),
             retainConversation: profile != .speed && !cacheDominates)
         // Image spans only run under chunked prefill, which needs 16 expert
         // slots. Below that an image prompt fails partway through, so an
         // image workload only gets a smaller cache when nothing larger fits.
         let imageSlots = RuntimeConfiguration.minimumExpertCacheSlotsForChunkedPrefill
-        let legal = imageInput && !summary.layout.expertLayers.isEmpty
+        let legal = imageInput && !weights.expertLayers.isEmpty
             && all.contains(where: { $0.slots >= imageSlots })
             ? all.filter { $0.slots >= imageSlots } : all
         guard !legal.isEmpty else { return nil }
@@ -197,8 +214,8 @@ enum AppAutomaticLayoutPlanner {
         // a useful context. Context may trade residency for a larger window.
         let affordablePool: [Candidate]
         let fullDenseFits = pool.contains { $0.selection.contextTokens >= minimumContext
-            && $0.denseLayers.count == summary.layout.denseGroupBytes.count }
-        if cacheDominates || (summary.layout.expertLayers.isEmpty && !fullDenseFits) {
+            && $0.denseLayers.count == weights.denseGroupBytes.count }
+        if cacheDominates || (weights.expertLayers.isEmpty && !fullDenseFits) {
             // Large dense packs and mandatory expert caches can thrash when
             // partial residency nearly fills memory. Start with streaming;
             // comparable healthy observations may still select residency.
@@ -250,11 +267,11 @@ enum AppAutomaticLayoutPlanner {
             budgetBytes: budget, requiredContextTokens: required, expectedOutputTokens: 128,
             fallbackID: fallback.selection.id),
               let candidate = legal.first(where: { $0.selection.id == selected.candidate.id }) else { return nil }
-        let dense = !summary.layout.denseGroupBytes.isEmpty
+        let dense = !weights.denseGroupBytes.isEmpty
         return AppAutomaticMemoryPlan(profile: profile, contextTokens: candidate.selection.contextTokens,
             expertCacheSlots: candidate.slots, estimatedWorkingSetBytes: candidate.estimate.peakAllocatedBytes,
             safeBudgetBytes: budget,
-            denseResidencyPolicy: dense && candidate.denseLayers.count < summary.layout.denseGroupBytes.count
+            denseResidencyPolicy: dense && candidate.denseLayers.count < weights.denseGroupBytes.count
                 ? .bounded(residentLayers: candidate.denseLayers) : .resident,
             residencyMode: candidate.estimate.mode,
             residentLayerCount: dense ? candidate.denseLayers.count : nil,

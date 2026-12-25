@@ -23,6 +23,25 @@ import TUFFModelCatalog
             profile: .balanced, layoutSummary: layout))
         #expect(UInt64(roomier.retainedConversationBytes ?? 0) >= minimum)
     }
+    /// DeepSeek's 40 layers share one set of expert buffers on a small Mac.
+    /// Charging a cache for each layer left no plan, or a tiny prompt block
+    /// that read the whole model for every 32 tokens.
+    @Test func deepSeekChargesSharedExpertBuffersOnSmallMacs() throws {
+        let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.deepseekV41Flash)
+        let layout = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: descriptor))
+        for memory in [16, 24, 32] as [UInt64] {
+            #expect(AppAutomaticLayoutPlanner.runtimeWeights(layout, memoryBytes: memory << 30).expertLayers.count == 1)
+            for profile in [AppAutomaticMemoryProfile.speed, .balanced] {
+                let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device(memory),
+                    profile: profile, layoutSummary: layout))
+                #expect(plan.prefillChunkTokens == 2_048)
+                #expect(plan.expertCacheSlots == 16)
+                #expect(plan.contextTokens >= 2_048)
+                #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes)
+            }
+        }
+        #expect(AppAutomaticLayoutPlanner.runtimeWeights(layout, memoryBytes: 64 << 30) == layout.layout)
+    }
     private func device(
         _ gibibytes: UInt64,
         availableGibibytes: UInt64? = nil

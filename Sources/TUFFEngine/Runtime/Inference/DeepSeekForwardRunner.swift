@@ -1,0 +1,1023 @@
+import Foundation
+import Metal
+import TUFFFormat
+import TUFFInferenceTypes
+
+/// DeepSeek V4.1's forward path.
+///
+/// The residual is four parallel streams. A layer:
+///
+/// 1. In two layers, adds an Engram row looked up from the last few tokens.
+/// 2. Computes the coefficients that fold its output back into the streams,
+///    and collapses the streams into one input with coefficients the block
+///    before it computed.
+/// 3. Attention: one key/value vector per token, shared by all heads. A row
+///    sees the last 128 tokens and up to 512 pooled positions from before
+///    them, which an index picks once there are more than that.
+/// 4. The feed-forward block: a shared expert and six of 384 routed ones. The
+///    router's scores are read on the CPU, which starts the expert reads, so
+///    a layer splits there into two command buffers.
+///
+/// The same code runs one token (decode) or a block of prompt tokens. A
+/// block's products go through batched matmuls where the system has them, so
+/// a weight is read once for the block instead of once per token.
+///
+/// The released checkpoint's experts are 270 GB. A token reads 240 of them,
+/// 4.5 GB, so on a Mac that cannot keep them in memory the SSD sets the pace.
+final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
+    ContinuableLogitProducer, @unchecked Sendable {
+    /// An MXFP8 matrix.
+    private struct Matrix {
+        let codes: (MTLBuffer, Int)
+        let scales: (MTLBuffer, Int)
+    }
+
+    private struct Mixer {
+        let projection, scale, base: InklingArgument
+    }
+
+    private struct Compressor {
+        let values, norm, key, keyNorm: InklingArgument
+        /// Nil when nothing is pooled.
+        let gate: InklingArgument?
+    }
+
+    private struct Engram {
+        let index: Int
+        let lookup: Matrix
+        let queryWeight, keyWeight: InklingArgument
+    }
+
+    private struct LayerViews {
+        let ratio: Int
+        let engram: Engram?
+        let attentionMixer, mlpMixer: Mixer
+        let attentionNorm, mlpNorm: InklingArgument
+        let queryDown, queryUp, keyValue, outputDown, outputUp: Matrix
+        let queryNorm, keyValueNorm, sinks: InklingArgument
+        /// Which of the state's sources this layer reads, if any.
+        let source: Int?
+        let compressor: Compressor?
+        let indexQuery: Matrix?
+        let indexWeights: InklingArgument?
+        let router: InklingArgument
+        let routerBias: [Float]
+        let sharedGate, sharedUp, sharedDown: Matrix
+    }
+
+    /// Where an expert's six parts start. The same for every expert.
+    private struct ExpertOffsets {
+        let gate, gateScales, up, upScales, down, downScales: Int
+    }
+
+    private let model: Model
+    private let context: MetalContext
+    private let config: ArchConfig
+    private let deepseek: DeepSeekConfig
+    private let kernels: DeepSeekKernels
+    private let batched: DeepSeekBatchedProducts?
+    private let layers: [LayerViews]
+    private let offsets: ExpertOffsets
+    private let state: DeepSeekSequenceState
+    private let engramIndex: DeepSeekEngramIndex
+    private let engramTable: NgramTableReader
+    /// Nil when the Mac has room to leave expert caching to the file cache.
+    private let pool: DeepSeekExpertPool?
+    private let embedding, head: TensorView
+    private let finalNorm: InklingArgument
+    private let windowRope, pooledRope: DeepSeekRope
+
+    let maxContext: Int
+    /// Token rows one forward pass can hold.
+    private let rowCapacity: Int
+    /// Scores one dispatch may write, in floats.
+    private let scoreCapacity: Int
+
+    // FP32 scratch, `rowCapacity` rows each.
+    private let stream, mixes, attentionMix, mlpMix, input, normed, rounded, output: MTLBuffer
+    private let queryLow, query, attended, keyValue, outputLow, pooledRow, pooledScore: MTLBuffer
+    private let indexQuery, indexWeight, routerScores: MTLBuffer
+    private let gathered, gate, up, activation, down: MTLBuffer
+    private let engramRows: [MTLBuffer]
+    private let windowTable, pooledTable, groupTable: MTLBuffer
+    private let scores, selected, slots, pairRow, pairWeight: MTLBuffer
+    /// FP16 inputs of the batched products, and the grouped product's output.
+    private let halfInput, groupedOutput: MTLBuffer
+
+    /// Work and expert reads the current layer has started and not finished.
+    private var inFlight: [MTLCommandBuffer] = []
+    private var held: [DeepSeekExpertPool.Batch] = []
+    /// The blocks the candidate layer left for the index layers after it, by row.
+    private var candidates: [[Bool]?] = []
+    /// Pooled slots of the current index, and whether an index chose them.
+    private var pooledSlots = 0
+    private var indexed = false
+
+    private(set) var totalIoNanos: UInt64 = 0
+    private(set) var totalCb1Nanos: UInt64 = 0
+    private(set) var totalCb2Nanos: UInt64 = 0
+    private(set) var totalHeadNanos: UInt64 = 0
+    private(set) var totalGPULayerNanos: UInt64 = 0
+    private(set) var totalGPULayerCommandBuffers: UInt64 = 0
+    private(set) var totalRoutedExpertReads: UInt64 = 0
+    private(set) var totalRoutedExpertBytes: UInt64 = 0
+    private(set) var totalRoutedExpertCacheHits: UInt64 = 0
+    private(set) var totalRoutedExpertCacheMisses: UInt64 = 0
+    private var prefillClock = PrefillPhaseClock()
+    var prefillPhaseTimes: PrefillPhaseTimes { prefillClock.times }
+    var expertReadMetrics: ExpertReadMetrics { pool?.readMetrics ?? model.expertReadMetrics }
+    var usesExpertPool: Bool { pool != nil }
+
+    /// Test seams: the streams after each layer, and the experts each row chose.
+    var afterLayer: ((_ layer: Int, _ streams: UnsafeBufferPointer<Float>) -> Void)?
+    var afterRouting: ((_ layer: Int, _ experts: [[Int]]) -> Void)?
+
+    /// For tests: `tokenMap` replaces the one read from the model's tokenizer,
+    /// `batchedProducts` false reads blocks with the per-row kernels, and
+    /// `expertPool` overrides how experts are cached.
+    init(model: Model, context: MetalContext, maxContext: Int, runtimeConfiguration: RuntimeConfiguration,
+         tokenMap: [Int32]? = nil, batchedProducts: Bool = true, expertPool: Bool? = nil) throws {
+        let config = model.config
+        let deepseek = config.deepseek
+        guard config.family == .deepseekV41, deepseek.isEnabled, deepseek.streams == 4,
+              config.headDim % 4 == 0, config.headDim <= 1024, let yarn = config.yarnRope,
+              deepseek.compressRatios.count == config.numLayers else {
+            throw ModelError.archMismatch(field: "family", expected: ModelFamily.deepseekV41.rawValue,
+                                          actual: config.family.rawValue)
+        }
+        guard maxContext > 0 else {
+            throw PrefillError.chunkedUnsupported("DeepSeek maxContext must be positive")
+        }
+        try context.prepareKernelGroups(MetalKernelGroup.required(for: config))
+        self.model = model
+        self.context = context
+        self.config = config
+        self.deepseek = deepseek
+        self.maxContext = maxContext
+        kernels = try DeepSeekKernels(context: context)
+        rowCapacity = runtimeConfiguration.prefillPolicy == .chunked
+            ? min(DeepSeekConfig.maximumBlockRows, max(1, runtimeConfiguration.prefillChunkTokens)) : 1
+
+        let hidden = config.hiddenSize, headDim = config.headDim, heads = config.numHeads
+        let intermediate = config.moeIntermediateSize
+        let engramWidth = deepseek.engramRowsPerToken * deepseek.engramHeadDim
+        let lowWidth = deepseek.outputGroups * deepseek.outputRank
+        let groupWidth = heads * headDim / deepseek.outputGroups
+        let tiles = [hidden, intermediate, deepseek.queryRank, engramWidth, lowWidth, groupWidth]
+            .allSatisfy { $0 % DeepSeekBatchedProducts.tileColumns == 0 }
+        batched = batchedProducts && tiles && rowCapacity > 1 ? DeepSeekBatchedProducts(context: context) : nil
+
+        state = try DeepSeekSequenceState(device: context.device, config: config, blockRows: rowCapacity,
+                                          maxContext: maxContext)
+        windowRope = DeepSeekRope(dim: deepseek.ropeHeadDim, base: Float(config.ropeTheta))
+        pooledRope = DeepSeekRope(dim: deepseek.ropeHeadDim, base: Float(deepseek.compressRopeTheta), yarn: yarn)
+        func readTokenMap() throws -> [Int32] {
+            guard let folder = GFTokenizer.tokenizerFolder(forModelDirectory: model.directoryURL) else {
+                throw ModelError.indexCorrupt(detail: "DeepSeek's Engram tables need the model's tokenizer.json")
+            }
+            return try DeepSeekEngramTokenMap.load(
+                tokenizerJSON: folder.appendingPathComponent("tokenizer.json"), vocabSize: config.vocabSize)
+        }
+        engramIndex = try DeepSeekEngramIndex(config: deepseek, tokenMap: tokenMap ?? readTokenMap())
+        guard let table = try model.makeNgramTableReader() else {
+            throw ModelError.indexCorrupt(detail: "DeepSeek has no Engram table")
+        }
+        engramTable = table
+
+        func plain(_ name: String) throws -> InklingArgument {
+            let view = try model.resident(name: name)
+            return .buffer(view.buffer, Int(view.offset))
+        }
+        func matrix(_ name: String) throws -> Matrix {
+            let view = try model.resident(name: name)
+            return Matrix(codes: (view.buffer, Int(view.offset)), scales: (view.buffer, Int(view.scaleOffset)))
+        }
+        embedding = try model.resident(name: "language_model.model.embed_tokens.weight")
+        head = try model.resident(name: "language_model.lm_head.weight")
+        finalNorm = try plain("language_model.model.norm.weight")
+        var resolved: [LayerViews] = []
+        for layer in 0..<config.numLayers {
+            let prefix = "language_model.model.layers.\(layer)."
+            let attention = prefix + "attn."
+            func mixer(_ block: String) throws -> Mixer {
+                Mixer(projection: try plain(prefix + "hc_\(block)_fn"), scale: try plain(prefix + "hc_\(block)_scale"),
+                      base: try plain(prefix + "hc_\(block)_base"))
+            }
+            let ratio = deepseek.compressRatios[layer]
+            let isSource = deepseek.kvSourceLayers.contains(layer)
+            let isIndex = deepseek.indexSourceLayers.contains(layer)
+            resolved.append(LayerViews(
+                ratio: ratio,
+                engram: try deepseek.engramLayers.firstIndex(of: layer).map {
+                    Engram(index: $0, lookup: try matrix(prefix + "engram.wkv.weight"),
+                           queryWeight: try plain(prefix + "engram.q_weight"),
+                           keyWeight: try plain(prefix + "engram.k_weight"))
+                },
+                attentionMixer: try mixer("attn"), mlpMixer: try mixer("ffn"),
+                attentionNorm: try plain(prefix + "attn_norm.weight"), mlpNorm: try plain(prefix + "ffn_norm.weight"),
+                queryDown: try matrix(attention + "wq_a.weight"), queryUp: try matrix(attention + "wq_b.weight"),
+                keyValue: try matrix(attention + "wkv.weight"), outputDown: try matrix(attention + "wo_a.weight"),
+                outputUp: try matrix(attention + "wo_b.weight"), queryNorm: try plain(attention + "q_norm.weight"),
+                keyValueNorm: try plain(attention + "kv_norm.weight"), sinks: try plain(attention + "attn_sink"),
+                source: ratio == 0 ? nil : deepseek.kvSourceLayers.lastIndex { $0 <= layer },
+                compressor: isSource ? Compressor(
+                    values: try plain(attention + "compressor.wkv.weight"),
+                    norm: try plain(attention + "compressor.norm.weight"),
+                    key: try plain(attention + "indexer.wk.weight"),
+                    keyNorm: try plain(attention + "indexer.k_norm.weight"),
+                    gate: ratio > 1 ? try plain(attention + "compressor.wgate.weight") : nil) : nil,
+                indexQuery: isIndex ? try matrix(attention + "indexer.wq_b.weight") : nil,
+                indexWeights: isIndex ? try plain(attention + "indexer.weights_proj.weight") : nil,
+                router: try plain(prefix + "ffn.gate.weight"),
+                routerBias: try model.readResidentFloats(name: prefix + "ffn.gate.bias", count: config.numExperts),
+                sharedGate: try matrix(prefix + "ffn.shared_experts.w1.weight"),
+                sharedUp: try matrix(prefix + "ffn.shared_experts.w3.weight"),
+                sharedDown: try matrix(prefix + "ffn.shared_experts.w2.weight")))
+        }
+        layers = resolved
+        // The schema check has made sure every expert is laid out like this one.
+        func part(_ name: String) throws -> Int {
+            guard let tensor = model.packedExpertsLayout.layers.first?.experts.first?.subTensors[name] else {
+                throw ModelError.indexCorrupt(detail: "DeepSeek experts have no \(name)")
+            }
+            return Int(tensor.offset)
+        }
+        offsets = ExpertOffsets(gate: try part("gate"), gateScales: try part("gate_scales"), up: try part("up"),
+                                upScales: try part("up_scales"), down: try part("down"),
+                                downScales: try part("down_scales"))
+
+        let device = context.device
+        let usePool = expertPool ?? DeepSeekConfig.sharesExpertBuffers(
+            expertStride: model.packedExpertsLayout.expertStride, layers: config.numLayers, physicalMemory: ProcessInfo.processInfo.physicalMemory)
+        pool = usePool ? try DeepSeekExpertPool(
+            model: model, device: device,
+            capacity: max(DeepSeekConfig.minimumSharedExperts(topK: config.topKExperts), model.effectiveExpertCacheSlotCount)) : nil
+
+        func buffer(_ count: Int, _ label: String, stride: Int = 4) throws -> MTLBuffer {
+            guard let buffer = device.makeBuffer(length: max(4, count) * stride, options: .storageModeShared) else {
+                throw ModelError.residentBufferWrapFailed
+            }
+            buffer.label = "deepseek." + label
+            return buffer
+        }
+        let rows = rowCapacity
+        let coefficients = deepseek.streams * (deepseek.streams + 2)
+        let pooled = deepseek.kvSourceLayers.isEmpty ? 0 : deepseek.indexTopK
+        scoreCapacity = max(heads * (config.slidingWindow + pooled), maxContext, 8 << 20)
+        stream = try buffer(rows * deepseek.streams * hidden, "stream")
+        mixes = try buffer(rows * (coefficients + 1), "mixes")
+        attentionMix = try buffer(rows * coefficients, "attentionMix")
+        mlpMix = try buffer(rows * coefficients, "mlpMix")
+        input = try buffer(rows * hidden, "input")
+        normed = try buffer(rows * hidden, "normed")
+        rounded = try buffer(rows * hidden, "rounded")
+        output = try buffer(rows * hidden, "output")
+        queryLow = try buffer(rows * deepseek.queryRank, "queryLow")
+        // Also holds an Engram layer's keys and value, before the query is needed.
+        query = try buffer(rows * max(heads * headDim, (deepseek.streams + 1) * hidden), "query")
+        attended = try buffer(rows * heads * headDim, "attended")
+        keyValue = try buffer(rows * headDim, "keyValue")
+        outputLow = try buffer(rows * lowWidth, "outputLow")
+        pooledRow = try buffer(rows * headDim, "pooledRow")
+        pooledScore = try buffer(rows * headDim, "pooledScore")
+        indexQuery = try buffer(rows * deepseek.indexHeads * deepseek.indexHeadDim, "indexQuery")
+        indexWeight = try buffer(rows * max(deepseek.indexHeads, deepseek.indexHeadDim), "indexWeight")
+        routerScores = try buffer(rows * config.numExperts, "routerScores")
+        gathered = try buffer(rows * hidden, "gathered")
+        gate = try buffer(rows * intermediate, "gate")
+        up = try buffer(rows * intermediate, "up")
+        activation = try buffer(rows * intermediate, "activation")
+        down = try buffer(rows * hidden, "down")
+        engramRows = try deepseek.engramLayers.map { try buffer(rows * engramWidth, "engram.\($0)") }
+        windowTable = try buffer(rows * deepseek.ropeHeadDim, "windowTable")
+        pooledTable = try buffer(rows * deepseek.ropeHeadDim, "pooledTable")
+        groupTable = try buffer(rows * deepseek.ropeHeadDim, "groupTable")
+        scores = try buffer(scoreCapacity, "scores")
+        selected = try buffer(rows * pooled, "selected")
+        slots = try buffer(rows * (config.slidingWindow + pooled), "slots")
+        pairRow = try buffer(rows * config.topKExperts, "pairRow")
+        pairWeight = try buffer(rows * config.topKExperts, "pairWeight")
+        let batchedRows = batched == nil ? 0 : rows
+        halfInput = try buffer(batchedRows * max(tiles ? heads * headDim : 0, engramWidth, hidden), "halfInput", stride: 2)
+        groupedOutput = try buffer(batchedRows * lowWidth, "groupedOutput")
+        if let residency = model.residentBuffers.residency { context.queue.addResidencySet(residency) }
+    }
+
+    deinit {
+        if let residency = model.residentBuffers.residency { context.queue.removeResidencySet(residency) }
+    }
+
+    // MARK: Sequence
+
+    func reset() { state.reset() }
+
+    var continuationPosition: Int { state.position }
+
+    func prepareForContinuation(expectedPosition: Int) throws {
+        guard expectedPosition > 0, state.position == expectedPosition else {
+            throw PrefillError.prefillCursorMismatch(
+                "DeepSeek continuation expected position \(expectedPosition), current \(state.position)")
+        }
+    }
+
+    /// The tokens an Engram lookup at `position` still reaches.
+    private var lookBack: [Int32] { Array(state.tokens.suffix(deepseek.engramMaxNgram - 1)) }
+
+    private func capture(ringsOnly: Bool) throws -> RunnerStateSnapshot {
+        var builder = RunnerStateSnapshotBuilder()
+        state.addSnapshotRanges(to: &builder, position: state.position, ringsOnly: ringsOnly)
+        return try builder.capture(owner: self, queue: context.queue,
+                                   host: .init(position: state.position, ngramContext: lookBack, ropeDelta: 0))
+    }
+
+    private func adopt(_ snapshot: RunnerStateSnapshot, ringsOnly: Bool) throws {
+        let host = snapshot.host
+        guard host.ngramContext.count == min(host.position, deepseek.engramMaxNgram - 1) else {
+            throw RunnerStateSnapshotError.layoutMismatch("snapshot holds no recent tokens")
+        }
+        var builder = RunnerStateSnapshotBuilder()
+        state.addSnapshotRanges(to: &builder, position: host.position, ringsOnly: ringsOnly)
+        try builder.restore(snapshot, queue: context.queue)
+        state.restored(position: host.position, lookBack: host.ngramContext)
+    }
+
+    var stateSnapshotByteEstimate: Int? { state.snapshotBytes() }
+
+    func captureState() throws -> RunnerStateSnapshot { try capture(ringsOnly: false) }
+
+    func restoreState(_ snapshot: RunnerStateSnapshot) throws {
+        guard snapshot.owner == ObjectIdentifier(self) else { throw RunnerStateSnapshotError.foreignSnapshot }
+        reset()
+        do {
+            guard snapshot.host.position <= maxContext else {
+                throw RunnerStateSnapshotError.layoutMismatch("position exceeds context")
+            }
+            try state.ensureCapacity(through: snapshot.host.position, queue: context.queue)
+            try adopt(snapshot, ringsOnly: false)
+        } catch {
+            reset()
+            throw error
+        }
+    }
+
+    /// Pooled rows are only appended, so returning to an earlier position
+    /// needs the rings as they were and nothing else.
+    var prefixCheckpointByteEstimate: Int { state.snapshotBytes(ringsOnly: true) }
+
+    func capturePrefixCheckpoint() throws -> RunnerStateSnapshot { try capture(ringsOnly: true) }
+
+    func rewind(to checkpoint: RunnerStateSnapshot) throws {
+        guard checkpoint.owner == ObjectIdentifier(self) else { throw RunnerStateSnapshotError.foreignSnapshot }
+        do {
+            guard checkpoint.host.position > 0, checkpoint.host.position <= state.position else {
+                throw RunnerStateSnapshotError.layoutMismatch(
+                    "checkpoint at \(checkpoint.host.position) is past the sequence at \(state.position)")
+            }
+            try adopt(checkpoint, ringsOnly: true)
+        } catch {
+            reset()
+            throw error
+        }
+    }
+
+    // MARK: Entry points
+
+    func produce(token: Int32, position: Int, into logits: MTLBuffer) async throws {
+        try await execute(tokens: [token], startPosition: position, emitHead: true, logits: logits)
+    }
+
+    func prefillChunked(tokens: ArraySlice<Int32>, startPosition: Int, outputMode: PrefillOutputMode,
+                        config prefillConfig: PrefillRuntimeConfig, into logits: MTLBuffer,
+                        onProgress: (Int) -> Void) async throws -> PrefillResult {
+        try await prefillChunked(tokens: tokens, startPosition: startPosition, outputMode: outputMode,
+                                 config: prefillConfig, into: logits, chunkGate: nil, onProgress: onProgress)
+    }
+
+    func prefillChunked(tokens: ArraySlice<Int32>, startPosition: Int, outputMode _: PrefillOutputMode,
+                        config prefillConfig: PrefillRuntimeConfig, into logits: MTLBuffer,
+                        chunkGate: PrefillChunkGate?, onProgress: (Int) -> Void) async throws -> PrefillResult {
+        guard prefillConfig.mode == .chunked else {
+            throw PrefillError.chunkedUnsupported("DeepSeek chunked prefill requires chunked mode")
+        }
+        guard startPosition == state.position else {
+            throw PrefillError.prefillCursorMismatch(
+                "DeepSeek prefill cursor \(state.position) != startPosition \(startPosition)")
+        }
+        guard tokens.count <= maxContext - startPosition else {
+            throw PrefillError.chunkedUnsupported("DeepSeek prefill exceeds maxContext \(maxContext)")
+        }
+        prefillClock.active = true
+        defer { prefillClock.active = false }
+        let all = Array(tokens)
+        var done = 0
+        while done < all.count {
+            try Task.checkCancellation()
+            let count = min(rowCapacity, all.count - done)
+            func run() async throws {
+                try await execute(tokens: Array(all[done..<(done + count)]), startPosition: startPosition + done,
+                                  emitHead: done + count == all.count, logits: logits)
+            }
+            if let chunkGate { try await chunkGate(run) } else { try await run() }
+            for completed in (done + 1)...(done + count) { onProgress(completed) }
+            done += count
+        }
+        return PrefillResult(newPosition: startPosition + all.count, seed: .logitsWritten)
+    }
+
+    // MARK: Command buffers
+
+    private func commit(_ pass: InklingPass) {
+        pass.endEncoding()
+        pass.commandBuffer.commit()
+        inFlight.append(pass.commandBuffer)
+    }
+
+    /// Waits for everything committed, then lets go of the experts it read.
+    @discardableResult
+    private func settle() throws -> UInt64 {
+        let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        var failure: Error?
+        for commandBuffer in inFlight {
+            let began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            commandBuffer.waitUntilCompleted()
+            prefillClock.waited(commandBuffer, wallNanos: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began)
+            let gpu = commandBuffer.gpuEndTime - commandBuffer.gpuStartTime
+            if gpu > 0 { totalGPULayerNanos &+= UInt64(gpu * 1e9) }
+            totalGPULayerCommandBuffers &+= 1
+            do { try checkCommandBufferError(commandBuffer) } catch { if failure == nil { failure = error } }
+        }
+        inFlight.removeAll()
+        for batch in held { pool?.release(batch) }
+        held.removeAll()
+        if let failure { throw failure }
+        return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start
+    }
+
+    private func commitAndWait(_ pass: InklingPass) throws -> UInt64 {
+        commit(pass)
+        return try settle()
+    }
+
+    // MARK: Encoding helpers
+
+    /// output[rows, outRows] = input[rows, columns] * W^T for an MXFP8 matrix.
+    /// The input has been rounded.
+    private func project(_ pass: InklingPass, _ matrix: Matrix, input: MTLBuffer, output: MTLBuffer,
+                         outRows: Int, columns: Int, rows: Int) {
+        product(pass, fourBit: false, codes: matrix.codes, scales: matrix.scales, input: input, output: output,
+                outRows: outRows, columns: columns, rows: rows)
+    }
+
+    private func product(_ pass: InklingPass, fourBit: Bool, codes: (MTLBuffer, Int), scales: (MTLBuffer, Int),
+                         input: MTLBuffer, output: MTLBuffer, outRows: Int, columns: Int, rows: Int) {
+        if rows > 1, let batched {
+            kernels.threads(pass, "ds_to_half", [.buffer(input), .buffer(halfInput)], grid: (rows * columns, 1, 1))
+            batched.encode(pass, fourBit: fourBit, codes: codes, scales: scales, x: (halfInput, 0),
+                           y: (output, 0), m: rows, n: outRows, k: columns)
+            return
+        }
+        kernels.groups(pass, fourBit ? "ds_mxfp4_gemv" : "ds_mxfp8_gemv",
+                       [.buffer(codes.0, codes.1), .buffer(scales.0, scales.1), .buffer(input), .buffer(output),
+                        .u32(columns), .u32(outRows)] + (fourBit ? [] : [.u32(outRows)]),
+                       grid: (outRows, rows), threads: 32)
+    }
+
+    private func dense(_ pass: InklingPass, _ weights: InklingArgument, input: MTLBuffer, output: MTLBuffer,
+                       outRows: Int, columns: Int, rows: Int) {
+        kernels.groups(pass, "ds_bf16_gemv",
+                       [weights, .buffer(input), .buffer(output), .u32(columns), .u32(outRows)],
+                       grid: (outRows, rows), threads: 32)
+    }
+
+    private enum Rounding: Int { case fp8 = 0, fp4 = 1, fp4Fine = 2 }
+
+    private func round(_ pass: InklingPass, _ input: MTLBuffer, into output: MTLBuffer? = nil,
+                       width: Int, rows: Int, as mode: Rounding = .fp8) {
+        kernels.groups(pass, "ds_act_quant",
+                       [.buffer(input), .buffer(output ?? input), .u32(width), .u32(mode.rawValue)],
+                       grid: (width / 32, rows), threads: 32)
+    }
+
+    private func norm(_ pass: InklingPass, _ input: MTLBuffer, offset: Int = 0, weight: InklingArgument,
+                      into output: MTLBuffer? = nil, width: Int, rows: Int) {
+        kernels.groups(pass, "ds_rms_norm",
+                       [.buffer(input, offset), weight, .buffer(output ?? input), .u32(width),
+                        .f32(Float(deepseek.normEpsilon))], grid: (rows, 1), threads: 256)
+    }
+
+    private func rotate(_ pass: InklingPass, _ values: MTLBuffer, table: MTLBuffer, heads: Int, headDim: Int,
+                        rows: Int, inverse: Bool = false) {
+        kernels.threads(pass, "ds_rope",
+                        [.buffer(values), .buffer(table), .u32(heads), .u32(headDim),
+                         .u32(deepseek.ropeHeadDim), .u32(inverse ? 1 : 0)],
+                        grid: (deepseek.ropeHeadDim / 2, heads, rows))
+    }
+
+    private func store(_ pass: InklingPass, _ rowsIn: MTLBuffer, into cache: MTLBuffer, half: Bool, width: Int,
+                       first: Int, capacity: Int, rows: Int) {
+        kernels.threads(pass, half ? "ds_store_half" : "ds_store_float",
+                        [.buffer(rowsIn), .buffer(cache), .u32(width), .u32(first), .u32(capacity)],
+                        grid: (width, rows, 1))
+    }
+
+    /// The coefficients of one block, from the streams as they are now.
+    private func mix(_ pass: InklingPass, _ mixer: Mixer, into coefficients: MTLBuffer, rows: Int) {
+        let streams = deepseek.streams, outputs = streams * (streams + 2)
+        kernels.groups(pass, "ds_hc_project",
+                       [.buffer(stream), mixer.projection, .buffer(mixes), .u32(streams * config.hiddenSize),
+                        .u32(outputs)], grid: (outputs + 1, rows), threads: 32)
+        kernels.threads(pass, "ds_hc_split",
+                        [.buffer(mixes), mixer.scale, mixer.base, .buffer(coefficients), .u32(streams),
+                         .u32(deepseek.sinkhornIterations), .f32(Float(deepseek.hyperEpsilon)),
+                         .f32(Float(deepseek.normEpsilon))], grid: (rows, 1, 1))
+    }
+
+    private func collapse(_ pass: InklingPass, _ coefficients: MTLBuffer, rows: Int) {
+        kernels.threads(pass, "ds_hc_pre",
+                        [.buffer(stream), .buffer(coefficients), .buffer(input), .u32(config.hiddenSize),
+                         .u32(deepseek.streams)], grid: (config.hiddenSize, rows, 1))
+    }
+
+    private func expand(_ pass: InklingPass, _ coefficients: MTLBuffer, rows: Int) {
+        kernels.threads(pass, "ds_hc_post",
+                        [.buffer(stream), .buffer(coefficients), .buffer(output), .u32(config.hiddenSize),
+                         .u32(deepseek.streams)], grid: (config.hiddenSize, rows, 1))
+    }
+
+    // MARK: Forward
+
+    /// A block that is cancelled part way leaves the sequence at the block's
+    /// first position: nothing it wrote is anything an earlier position reads.
+    /// Any other failure drops the sequence.
+    private func execute(tokens: [Int32], startPosition: Int, emitHead: Bool, logits: MTLBuffer) async throws {
+        guard startPosition == state.position else {
+            throw PrefillError.prefillCursorMismatch(
+                "DeepSeek token position \(startPosition) != sequence position \(state.position)")
+        }
+        guard tokens.count >= 1, tokens.count <= rowCapacity, tokens.count <= maxContext - startPosition else {
+            throw PrefillError.chunkedUnsupported(
+                "DeepSeek positions \(startPosition)..<\(startPosition + tokens.count) exceed maxContext \(maxContext)")
+        }
+        guard tokens.allSatisfy({ $0 >= 0 && Int($0) < config.vocabSize }) else {
+            throw GeneratorError.invalidGenerationConfig("DeepSeek token ID is outside vocab \(config.vocabSize)")
+        }
+        guard !emitHead || logits.length >= config.vocabSize * MemoryLayout<Float16>.stride else {
+            throw PrefillError.chunkedUnsupported("DeepSeek logits buffer is smaller than the vocabulary")
+        }
+        do {
+            try await run(tokens: tokens, startPosition: startPosition, emitHead: emitHead, logits: logits)
+            state.advance(tokens)
+        } catch {
+            // The GPU may still be reading experts and the caches.
+            _ = try? settle()
+            if !(error is CancellationError) { state.reset() }
+            throw error
+        }
+    }
+
+    /// Writes everything a block needs from the CPU. No GPU work is pending.
+    private func prepare(tokens: [Int32], startPosition: Int) throws {
+        let rows = tokens.count, hidden = config.hiddenSize, streams = deepseek.streams
+        let table = (embedding.buffer.contents() + Int(embedding.offset)).assumingMemoryBound(to: UInt16.self)
+        let target = stream.contents().assumingMemoryBound(to: Float.self)
+        for (row, token) in tokens.enumerated() {
+            let source = table + Int(token) * hidden
+            let first = target + row * streams * hidden
+            for index in 0..<hidden { first[index] = Float(bitPattern: UInt32(source[index]) << 16) }
+            for copy in 1..<streams { (first + copy * hidden).update(from: first, count: hidden) }
+        }
+        // The first block reads stream 0 alone.
+        let width = streams * (streams + 2)
+        let coefficients = mlpMix.contents().assumingMemoryBound(to: Float.self)
+        coefficients.update(repeating: 0, count: rows * width)
+        for row in 0..<rows { coefficients[row * width] = 1 }
+
+        let end = startPosition + rows
+        windowRope.fill(windowTable, positions: stride(from: startPosition, to: end, by: 1))
+        pooledRope.fill(pooledTable, positions: stride(from: startPosition, to: end, by: 1))
+        // A pooled row stands at its first token. Only one ratio above 1 exists.
+        if let ratio = deepseek.compressRatios.first(where: { $0 > 1 }) {
+            pooledRope.fill(groupTable, positions: stride(
+                from: startPosition / ratio * ratio, to: end / ratio * ratio, by: ratio))
+        }
+        let context = lookBack
+        for (index, buffer) in engramRows.enumerated() {
+            let values = try engramTable.embedding(
+                rows: engramIndex.rows(layer: index, tokens: tokens, context: context))
+            let out = buffer.contents().assumingMemoryBound(to: Float.self)
+            for at in values.indices { out[at] = Float(values[at]) }
+        }
+    }
+
+    private func run(tokens: [Int32], startPosition: Int, emitHead: Bool, logits: MTLBuffer) async throws {
+        let rows = tokens.count
+        try state.ensureCapacity(through: startPosition + rows, queue: context.queue)
+        try prepare(tokens: tokens, startPosition: startPosition)
+        candidates = []
+        pooledSlots = 0
+        indexed = false
+
+        var pass = try InklingPass(context.queue)
+        for layer in 0..<config.numLayers {
+            // A long block reads most of the model; stopping should not wait for it.
+            if rows > 1 { try Task.checkCancellation() }
+            pass = try await self.layer(layer, rows: rows, startPosition: startPosition, pass: pass)
+            if let afterLayer {
+                totalCb2Nanos &+= try commitAndWait(pass)
+                pass = try InklingPass(context.queue)
+                afterLayer(layer, UnsafeBufferPointer(start: stream.contents().assumingMemoryBound(to: Float.self),
+                                                      count: rows * deepseek.streams * config.hiddenSize))
+            }
+        }
+        guard emitHead else {
+            totalCb2Nanos &+= try commitAndWait(pass)
+            return
+        }
+        let hidden = config.hiddenSize
+        collapse(pass, mlpMix, rows: rows)
+        // Only the last row needs the vocabulary head.
+        norm(pass, input, offset: (rows - 1) * hidden * 4, weight: finalNorm, into: normed, width: hidden, rows: 1)
+        kernels.groups(pass, "ds_bf16_gemv_half",
+                       [.buffer(head.buffer, Int(head.offset)), .buffer(normed), .buffer(logits), .u32(hidden),
+                        .u32(config.vocabSize)], grid: (config.vocabSize, 1), threads: 32)
+        totalHeadNanos &+= try commitAndWait(pass)
+    }
+
+    /// `pass` already holds the end of the layer before; the returned one holds
+    /// this layer's experts and is committed by whatever comes next.
+    private func layer(_ layer: Int, rows: Int, startPosition: Int, pass start: InklingPass) async throws -> InklingPass {
+        var pass = start
+        let views = layers[layer], hidden = config.hiddenSize
+        if model.stagesDenseLayers {
+            // The staging buffer still holds the layer before, whose shared
+            // expert may be running. `pass` only reads routed experts.
+            if !inFlight.isEmpty { totalCb2Nanos &+= try settle() }
+            let began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            try model.prepareDenseLayer(layer)
+            totalIoNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began
+        }
+        if let engram = views.engram {
+            let width = deepseek.engramRowsPerToken * deepseek.engramHeadDim
+            round(pass, engramRows[engram.index], width: width, rows: rows)
+            project(pass, engram.lookup, input: engramRows[engram.index], output: query,
+                    outRows: (deepseek.streams + 1) * hidden, columns: width, rows: rows)
+            kernels.groups(pass, "ds_engram_gate",
+                           [.buffer(stream), .buffer(query), engram.queryWeight, engram.keyWeight, .u32(hidden),
+                            .u32(deepseek.streams), .f32(Float(deepseek.normEpsilon))],
+                           grid: (deepseek.streams, rows), threads: 256)
+        }
+
+        // A block's input is folded with the coefficients of the block before.
+        mix(pass, views.attentionMixer, into: attentionMix, rows: rows)
+        collapse(pass, mlpMix, rows: rows)
+        norm(pass, input, weight: views.attentionNorm, into: normed, width: hidden, rows: rows)
+        pass = try attention(views, layer: layer, rows: rows, startPosition: startPosition, pass: pass)
+        expand(pass, attentionMix, rows: rows)
+
+        mix(pass, views.mlpMixer, into: mlpMix, rows: rows)
+        collapse(pass, attentionMix, rows: rows)
+        norm(pass, input, weight: views.mlpNorm, into: normed, width: hidden, rows: rows)
+        round(pass, normed, into: rounded, width: hidden, rows: rows)
+        dense(pass, views.router, input: normed, output: routerScores, outRows: config.numExperts,
+              columns: hidden, rows: rows)
+        totalCb1Nanos &+= try commitAndWait(pass)
+
+        pass = try await experts(layer: layer, views: views, rows: rows)
+        expand(pass, mlpMix, rows: rows)
+        return pass
+    }
+
+    /// Attention over `normed`, into `output`.
+    private func attention(_ views: LayerViews, layer: Int, rows: Int, startPosition: Int,
+                           pass start: InklingPass) throws -> InklingPass {
+        var pass = start
+        let hidden = config.hiddenSize, headDim = config.headDim, heads = config.numHeads
+        let rank = deepseek.queryRank, window = config.slidingWindow, ring = state.ringCapacity
+        let table = views.ratio == 0 ? windowTable : pooledTable
+        round(pass, normed, into: rounded, width: hidden, rows: rows)
+
+        project(pass, views.queryDown, input: rounded, output: queryLow, outRows: rank, columns: hidden, rows: rows)
+        norm(pass, queryLow, weight: views.queryNorm, width: rank, rows: rows)
+        round(pass, queryLow, width: rank, rows: rows)
+        project(pass, views.queryUp, input: queryLow, output: query, outRows: heads * headDim, columns: rank, rows: rows)
+        rotate(pass, query, table: table, heads: heads, headDim: headDim, rows: rows)
+
+        project(pass, views.keyValue, input: rounded, output: keyValue, outRows: headDim, columns: hidden, rows: rows)
+        norm(pass, keyValue, weight: views.keyValueNorm, width: headDim, rows: rows)
+        rotate(pass, keyValue, table: table, heads: 1, headDim: headDim, rows: rows)
+        round(pass, keyValue, width: headDim, rows: rows)
+        store(pass, keyValue, into: state.window[layer], half: true, width: headDim,
+              first: startPosition % ring, capacity: ring, rows: rows)
+
+        if let compressor = views.compressor, let source = views.source {
+            compress(pass, compressor, source: state.sources[source], rows: rows, startPosition: startPosition)
+        }
+        if let source = views.source, let indexQuery = views.indexQuery, let weights = views.indexWeights {
+            pass = try index(indexQuery, weights: weights, source: state.sources[source], layer: layer,
+                             rows: rows, startPosition: startPosition, pass: pass)
+        }
+        // The slots stay the same until another index is made.
+        if layer == 0 || views.indexQuery != nil || views.ratio != layers[layer - 1].ratio {
+            kernels.threads(pass, "ds_attention_slots",
+                            [.buffer(selected), .buffer(slots), .u32(window), .u32(pooledSlots), .u32(ring),
+                             .u32(startPosition), .u32(max(1, views.ratio)), .u32(indexed ? 1 : 0)],
+                            grid: (window + pooledSlots, rows, 1))
+        }
+
+        let slotCount = window + pooledSlots
+        let pooledRows = views.source.map { state.sources[$0].rows } ?? state.window[layer]
+        let perDispatch = max(1, scoreCapacity / (heads * slotCount))
+        var first = 0
+        while first < rows {
+            let count = min(perDispatch, rows - first)
+            let queryOffset = first * heads * headDim * 4, slotOffset = first * slotCount * 4
+            kernels.threads(pass, "ds_attention_scores",
+                            [.buffer(query, queryOffset), .buffer(state.window[layer]), .buffer(pooledRows),
+                             .buffer(slots, slotOffset), .buffer(scores), .u32(headDim), .u32(heads),
+                             .u32(slotCount), .u32(ring), .f32(Float(config.attentionScale))],
+                            grid: (slotCount, heads, count))
+            kernels.groups(pass, "ds_attention_mix",
+                           [.buffer(scores), .buffer(state.window[layer]), .buffer(pooledRows),
+                            .buffer(slots, slotOffset), views.sinks, .buffer(attended, queryOffset),
+                            .u32(headDim), .u32(heads), .u32(slotCount), .u32(ring)],
+                           grid: (heads, count), threads: 256)
+            first += count
+        }
+        rotate(pass, attended, table: table, heads: heads, headDim: headDim, rows: rows, inverse: true)
+        round(pass, attended, width: heads * headDim, rows: rows)
+        projectGroups(pass, views.outputDown, rows: rows)
+        let low = deepseek.outputGroups * deepseek.outputRank
+        round(pass, outputLow, width: low, rows: rows)
+        project(pass, views.outputUp, input: outputLow, output: output, outRows: hidden, columns: low, rows: rows)
+        return pass
+    }
+
+    /// The output projection's first half: each group of heads through its own
+    /// block of the matrix.
+    private func projectGroups(_ pass: InklingPass, _ matrix: Matrix, rows: Int) {
+        let groups = deepseek.outputGroups, rank = deepseek.outputRank
+        let width = config.numHeads * config.headDim / groups
+        guard rows > 1, let batched else {
+            kernels.groups(pass, "ds_mxfp8_gemv",
+                           [.buffer(matrix.codes.0, matrix.codes.1), .buffer(matrix.scales.0, matrix.scales.1),
+                            .buffer(attended), .buffer(outputLow), .u32(width), .u32(groups * rank), .u32(rank)],
+                           grid: (groups * rank, rows), threads: 32)
+            return
+        }
+        kernels.threads(pass, "ds_split_groups_half",
+                        [.buffer(attended), .buffer(halfInput), .u32(width), .u32(groups), .u32(rows)],
+                        grid: (width, groups, rows))
+        for group in 0..<groups {
+            batched.encode(pass, fourBit: false,
+                           codes: (matrix.codes.0, matrix.codes.1 + group * rank * width),
+                           scales: (matrix.scales.0, matrix.scales.1 + group * rank * width / 32),
+                           x: (halfInput, group * rows * width * 2), y: (groupedOutput, group * rows * rank * 4),
+                           m: rows, n: rank, k: width)
+        }
+        kernels.threads(pass, "ds_merge_groups",
+                        [.buffer(groupedOutput), .buffer(outputLow), .u32(rank), .u32(groups), .u32(rows)],
+                        grid: (rank, groups, rows))
+    }
+
+    /// Appends the pooled rows and index keys this block completes.
+    private func compress(_ pass: InklingPass, _ views: Compressor, source: DeepSeekSequenceState.Source,
+                          rows: Int, startPosition: Int) {
+        let headDim = config.headDim, keyDim = deepseek.indexHeadDim, ratio = source.ratio
+        let first = startPosition / ratio, count = (startPosition + rows) / ratio - first
+        dense(pass, views.values, input: normed, output: pooledRow, outRows: headDim, columns: config.hiddenSize, rows: rows)
+        if let gate = views.gate, let pooling = source.pooling {
+            dense(pass, gate, input: normed, output: pooledScore, outRows: headDim, columns: config.hiddenSize, rows: rows)
+            let ring = state.ringCapacity
+            store(pass, pooledRow, into: pooling.values, half: false, width: headDim,
+                  first: startPosition % ring, capacity: ring, rows: rows)
+            store(pass, pooledScore, into: pooling.scores, half: false, width: headDim,
+                  first: startPosition % ring, capacity: ring, rows: rows)
+            guard count > 0 else { return }
+            kernels.threads(pass, "ds_pool",
+                            [.buffer(pooling.values), .buffer(pooling.scores), .buffer(pooledRow), .u32(headDim),
+                             .u32(ratio), .u32(first), .u32(ring)], grid: (headDim, count, 1))
+        }
+        let table = ratio == 1 ? pooledTable : groupTable
+        norm(pass, pooledRow, weight: views.norm, width: headDim, rows: count)
+        // The key comes from the row before it is rotated.
+        dense(pass, views.key, input: pooledRow, output: indexWeight, outRows: keyDim, columns: headDim, rows: count)
+        norm(pass, indexWeight, weight: views.keyNorm, width: keyDim, rows: count)
+        rotate(pass, indexWeight, table: table, heads: 1, headDim: keyDim, rows: count)
+        round(pass, indexWeight, width: keyDim, rows: count, as: .fp4)
+        store(pass, indexWeight, into: source.keys, half: true, width: keyDim,
+              first: first, capacity: state.capacity, rows: count)
+        rotate(pass, pooledRow, table: table, heads: 1, headDim: headDim, rows: count)
+        round(pass, pooledRow, width: headDim, rows: count, as: .fp4Fine)
+        store(pass, pooledRow, into: source.rows, half: true, width: headDim,
+              first: first, capacity: state.capacity, rows: count)
+    }
+
+    /// Decides which pooled positions this layer and the ones after it attend
+    /// to: all of them while they fit, then the best scored of them.
+    private func index(_ matrix: Matrix, weights: InklingArgument, source: DeepSeekSequenceState.Source,
+                       layer: Int, rows: Int, startPosition: Int, pass start: InklingPass) throws -> InklingPass {
+        let count = (startPosition + rows) / source.ratio, limit = deepseek.indexTopK
+        indexed = count > limit
+        pooledSlots = min(count, limit)
+        guard indexed else { return start }
+
+        var pass = start
+        let heads = deepseek.indexHeads, dim = deepseek.indexHeadDim
+        project(pass, matrix, input: queryLow, output: indexQuery, outRows: heads * dim,
+                columns: deepseek.queryRank, rows: rows)
+        rotate(pass, indexQuery, table: pooledTable, heads: heads, headDim: dim, rows: rows)
+        round(pass, indexQuery, width: heads * dim, rows: rows, as: .fp4)
+        dense(pass, weights, input: normed, output: indexWeight, outRows: heads, columns: config.hiddenSize, rows: rows)
+
+        let choosesBlocks = layer == deepseek.candidateSourceLayer
+        let usesBlocks = layer > deepseek.candidateSourceLayer && !candidates.isEmpty
+        if choosesBlocks { candidates = Array(repeating: nil, count: rows) }
+        let scale = 1 / (Float(dim).squareRoot() * Float(heads).squareRoot())
+        let perDispatch = max(1, scoreCapacity / count)
+        nonisolated(unsafe) let chosen = selected.contents().assumingMemoryBound(to: Int32.self)
+        nonisolated(unsafe) let values = scores.contents().assumingMemoryBound(to: Float.self)
+        var first = 0
+        while first < rows {
+            let batch = min(perDispatch, rows - first), start = first
+            kernels.threads(pass, "ds_index_scores",
+                            [.buffer(indexQuery, first * heads * dim * 4), .buffer(indexWeight, first * heads * 4),
+                             .buffer(source.keys), .buffer(scores), .u32(heads), .u32(dim), .u32(count),
+                             .u32(startPosition + first), .u32(source.ratio), .f32(scale)],
+                            grid: (count, batch, 1))
+            totalCb1Nanos &+= try commitAndWait(pass)
+            pass = try InklingPass(context.queue)
+            let (ratio, blockSize, blockLimit) = (source.ratio, deepseek.candidateBlockSize, deepseek.candidateTopBlocks)
+            candidates.withUnsafeMutableBufferPointer { buffer in
+                nonisolated(unsafe) let blocks = buffer
+                DispatchQueue.concurrentPerform(iterations: batch) { offset in
+                    let row = start + offset, reachable = (startPosition + row + 1) / ratio
+                    let rowScores = UnsafePointer(values + offset * count)
+                    if choosesBlocks {
+                        blocks[row] = DeepSeekIndexSelection.blocks(
+                            scores: rowScores, reachable: reachable, limit: blockLimit, blockSize: blockSize)
+                    }
+                    DeepSeekIndexSelection.top(scores: rowScores, reachable: reachable, limit: limit,
+                                               blocks: usesBlocks ? blocks[row] : nil, blockSize: blockSize,
+                                               into: chosen + row * limit)
+                }
+            }
+            first += batch
+        }
+        return pass
+    }
+
+    // MARK: Experts
+
+    /// The routed experts of one row, best first, and their weights. The bias
+    /// only affects which experts are chosen.
+    private func route(_ logits: UnsafePointer<Float>, bias: [Float]) -> [(expert: Int, weight: Float)] {
+        var best: [(expert: Int, score: Float, ranked: Float)] = []
+        for expert in 0..<config.numExperts {
+            let x = logits[expert]
+            let score = (x > 20 ? x : log1pf(expf(x))).squareRoot()
+            let ranked = score + bias[expert]
+            guard best.count < config.topKExperts || ranked > best[best.count - 1].ranked else { continue }
+            if best.count == config.topKExperts { best.removeLast() }
+            best.insert((expert, score, ranked), at: best.firstIndex { ranked > $0.ranked } ?? best.count)
+        }
+        let total = best.reduce(Float(0)) { $0 + $1.score } + 1e-20
+        return best.map { ($0.expert, $0.score / total * Float(deepseek.routedScale)) }
+    }
+
+    /// Gated product of one expert over `rows` rows of `input`, into `output`.
+    private func expert(_ pass: InklingPass, fourBit: Bool, gate gateWeights: Matrix, up upWeights: Matrix,
+                        down downWeights: Matrix, input: MTLBuffer, weights: InklingArgument?, output: MTLBuffer, rows: Int) {
+        let hidden = config.hiddenSize, intermediate = config.moeIntermediateSize
+        for (matrix, target) in [(gateWeights, gate), (upWeights, up)] {
+            product(pass, fourBit: fourBit, codes: matrix.codes, scales: matrix.scales, input: input, output: target,
+                    outRows: intermediate, columns: hidden, rows: rows)
+        }
+        kernels.threads(pass, "ds_expert_activation",
+                        [.buffer(gate), .buffer(up), weights ?? .buffer(pairWeight), .buffer(activation),
+                         .u32(intermediate), .f32(Float(config.swigluLimit)),
+                         .u32(weights == nil ? 0 : 1)], grid: (intermediate, rows, 1))
+        round(pass, activation, width: intermediate, rows: rows)
+        product(pass, fourBit: fourBit, codes: downWeights.codes, scales: downWeights.scales, input: activation,
+                output: output, outRows: hidden, columns: intermediate, rows: rows)
+    }
+
+    /// Routes every row, reads the experts they chose, and encodes the
+    /// feed-forward block, which leaves its sum in `output`.
+    private func experts(layer: Int, views: LayerViews, rows: Int) async throws -> InklingPass {
+        // The shared expert needs no reads, so it runs while the others arrive.
+        var pass = try InklingPass(context.queue)
+        expert(pass, fourBit: false, gate: views.sharedGate, up: views.sharedUp, down: views.sharedDown,
+               input: rounded, weights: nil, output: output, rows: rows)
+        commit(pass)
+        pass = try InklingPass(context.queue)
+
+        let logits = routerScores.contents().assumingMemoryBound(to: Float.self)
+        let routed = (0..<rows).map { route(logits + $0 * config.numExperts, bias: views.routerBias) }
+        afterRouting?(layer, routed.map { $0.map(\.expert) })
+        var byExpert: [Int: [(row: Int, weight: Float)]] = [:]
+        for (row, choices) in routed.enumerated() {
+            for choice in choices { byExpert[choice.expert, default: []].append((row, choice.weight)) }
+        }
+        let rowIndex = pairRow.contents().assumingMemoryBound(to: UInt32.self)
+        let weights = pairWeight.contents().assumingMemoryBound(to: Float.self)
+        var groups: [(expert: Int, start: Int, count: Int)] = []
+        var cursor = 0
+        for expert in byExpert.keys.sorted() {
+            let pairs = byExpert[expert]!
+            groups.append((expert, cursor, pairs.count))
+            for pair in pairs {
+                rowIndex[cursor] = UInt32(pair.row)
+                weights[cursor] = pair.weight
+                cursor += 1
+            }
+        }
+
+        func encode(_ batch: ArraySlice<(expert: Int, start: Int, count: Int)>, _ blobs: [(MTLBuffer, Int)]) {
+            let hidden = config.hiddenSize
+            for (group, blob) in zip(batch, blobs) {
+                func matrix(_ codes: Int, _ scales: Int) -> Matrix {
+                    Matrix(codes: (blob.0, blob.1 + codes), scales: (blob.0, blob.1 + scales))
+                }
+                let index = InklingArgument.buffer(pairRow, group.start * 4)
+                if rows > 1 {
+                    kernels.threads(pass, "ds_gather_rows",
+                                    [.buffer(rounded), index, .buffer(gathered), .u32(hidden)],
+                                    grid: (hidden, group.count, 1))
+                }
+                expert(pass, fourBit: true, gate: matrix(offsets.gate, offsets.gateScales),
+                       up: matrix(offsets.up, offsets.upScales), down: matrix(offsets.down, offsets.downScales),
+                       input: rows > 1 ? gathered : rounded, weights: .buffer(pairWeight, group.start * 4),
+                       output: down, rows: group.count)
+                kernels.threads(pass, "ds_scatter_add", [.buffer(down), index, .buffer(output), .u32(hidden)],
+                                grid: (hidden, group.count, 1))
+            }
+        }
+
+        if let pool {
+            // One batch is read while the one before it is computed.
+            let size = pool.capacity / 2
+            let batches = stride(from: 0, to: groups.count, by: size).map { groups[$0..<min(groups.count, $0 + size)] }
+            var reading = try pool.begin(layer: layer, experts: batches[0].map(\.expert))
+            for (index, batch) in batches.enumerated() {
+                let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                let blobs = try pool.wait(reading)
+                noteRead(since: start)
+                let arrived = reading
+                do { totalCb2Nanos &+= try settle() } catch {
+                    pool.release(arrived)
+                    throw error
+                }
+                held.append(arrived)
+                if index + 1 < batches.count {
+                    try Task.checkCancellation()
+                    reading = try pool.begin(layer: layer, experts: batches[index + 1].map(\.expert))
+                }
+                encode(batch, blobs.map { ($0, 0) })
+                if index + 1 < batches.count {
+                    commit(pass)
+                    pass = try InklingPass(context.queue)
+                }
+            }
+            let metrics = pool.readMetrics
+            totalRoutedExpertReads = metrics.demandReads
+            totalRoutedExpertBytes = metrics.demandBytes
+            totalRoutedExpertCacheMisses = metrics.demandReads
+            totalRoutedExpertCacheHits = metrics.demandRequests - metrics.demandReads
+            return pass
+        }
+
+        // Mapped layer files stay bound, so a block's reads share a command
+        // buffer; slots are reused, so each batch runs before the next read.
+        let mapped = try model.routedExpertsAreMapped(layer: layer)
+        let size = max(1, model.routedExpertCacheSlotCount(layer: layer) ?? config.topKExperts)
+        var next = 0
+        while next < groups.count {
+            let batch = groups[next..<min(groups.count, next + size)]
+            if next > 0, !mapped {
+                totalCb2Nanos &+= try commitAndWait(pass)
+                pass = try InklingPass(context.queue)
+            }
+            let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            guard let plan = try model.planRoutedExperts(layer: layer, experts: batch.map(\.expert)) else {
+                throw ModelError.indexCorrupt(detail: "DeepSeek layer \(layer) could not plan its experts")
+            }
+            let blobs = try await model.fetchRoutedExperts(plan: plan)
+            noteRead(since: start)
+            totalRoutedExpertReads &+= UInt64(plan.misses.count)
+            totalRoutedExpertCacheMisses &+= UInt64(plan.misses.count)
+            totalRoutedExpertCacheHits &+= UInt64(plan.hits)
+            if let bytes = try? model.routedExpertAdviceByteEstimate(layer: layer, missCount: plan.misses.count) {
+                totalRoutedExpertBytes &+= bytes
+            }
+            encode(batch, blobs.map { ($0.buffer, Int($0.offset)) })
+            next += batch.count
+        }
+        return pass
+    }
+
+    private func noteRead(since start: UInt64) {
+        let nanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start
+        totalIoNanos &+= nanos
+        prefillClock.expertRead(nanos: nanos)
+    }
+}

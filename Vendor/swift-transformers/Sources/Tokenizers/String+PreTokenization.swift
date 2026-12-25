@@ -20,7 +20,12 @@ enum StringSplitPattern {
             return .string(pattern: pattern)
         }
         if let pattern = config.pattern.Regex.string() {
-            return .regexp(regexp: pattern)
+            // A pattern can hold real line breaks. Foundation reads a carriage
+            // return next to a newline as one character, so a class with both
+            // matches neither. Their escapes mean the same and are read apart.
+            return .regexp(regexp: pattern
+                .replacingOccurrences(of: "\r", with: "\\r", options: .literal)
+                .replacingOccurrences(of: "\n", with: "\\n", options: .literal))
         }
         return nil
     }

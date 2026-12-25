@@ -28,6 +28,11 @@ public enum ModelRuntimeSchemaValidator {
             try validateInklingSchema(residentIndex: residentIndex, layout: layout, config: config)
             return
         }
+        if config.family == .deepseekV41 {
+            try validateDeepSeekSchema(residentIndex: residentIndex, layout: layout,
+                                       manifest: manifest, config: config)
+            return
+        }
         let isPrism = config.variant == .bonsai2_2B || config.variant == .bonsai2_27B
 
         func checkedMultiply(_ lhs: UInt64, _ rhs: UInt64, field: String) throws -> UInt64 {

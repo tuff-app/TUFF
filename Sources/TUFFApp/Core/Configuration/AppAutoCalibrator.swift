@@ -54,7 +54,8 @@ public enum AppAutoCalibrator {
         guard let catalog = descriptor.planningCatalogID.flatMap(TUFFModelCatalog.model(id:)) else { return baseline }
         let heavy = baseline.streamedBytesPerToken > 512 << 20
         let all = AppAutomaticLayoutPlanner.candidates(catalog: catalog, descriptor: descriptor,
-            summary: summary, budget: baseline.safeBudgetBytes, contextOverride: baseline.contextTokens,
+            summary: summary, budget: baseline.safeBudgetBytes,
+            memoryBytes: device.unifiedMemoryBytes, contextOverride: baseline.contextTokens,
             recommendedChunk: catalog.recommendedPrefillChunkTokens(on: device))
         let comparable = all.filter { $0.selection.contextTokens == baseline.contextTokens
             && (heavy || $0.estimate.streamedDenseBytesPerToken <= 512 << 20) }

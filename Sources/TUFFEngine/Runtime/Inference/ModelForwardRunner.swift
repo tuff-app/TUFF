@@ -17,6 +17,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case gptOss(GPTOSSForwardRunner)
         #endif
         case inkling(InklingForwardRunner)
+        case deepseek(DeepSeekForwardRunner)
     }
 
     private let backend: Backend
@@ -38,6 +39,9 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         if model.config.family == .inkling2 {
             backend = .inkling(try InklingForwardRunner(model: model, context: context,
                 maxContext: maxContext, runtimeConfiguration: runtimeConfiguration))
+        } else if model.config.family == .deepseekV41 {
+            backend = .deepseek(try DeepSeekForwardRunner(model: model, context: context,
+                maxContext: maxContext, runtimeConfiguration: runtimeConfiguration))
         } else {
             backend = .affine(try RealForwardRunner(model: model, context: context,
                 maxContext: maxContext, runtimeConfiguration: runtimeConfiguration))
@@ -45,6 +49,9 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         #else
         if model.config.family == .inkling2 {
             backend = .inkling(try InklingForwardRunner(model: model, context: context,
+                maxContext: maxContext, runtimeConfiguration: runtimeConfiguration))
+        } else if model.config.family == .deepseekV41 {
+            backend = .deepseek(try DeepSeekForwardRunner(model: model, context: context,
                 maxContext: maxContext, runtimeConfiguration: runtimeConfiguration))
         } else if model.config.family == .gptOss {
             backend = .gptOss(try GPTOSSForwardRunner(
@@ -71,6 +78,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): runner.reset()
         #endif
         case .inkling(let runner): runner.reset()
+        case .deepseek(let runner): runner.reset()
         }
     }
 
@@ -89,6 +97,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         #endif
         case .inkling(let runner):
             return (runner.lookaheadPrecision, runner.lookaheadReadsIssued, runner.lookaheadEnabled)
+        case .deepseek: return (0, 0, false)
         }
     }
 
@@ -112,6 +121,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.exposedPrefetchWaitNanos
         #endif
         case .inkling: return 0
+        case .deepseek: return 0
         }
     }
 
@@ -124,6 +134,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.expertReadMetrics
         #endif
         case .inkling(let runner): return runner.expertReadMetrics
+        case .deepseek(let runner): return runner.expertReadMetrics
         }
     }
 
@@ -140,6 +151,8 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         #endif
         case .inkling(let runner):
             try await runner.produce(token: token, position: position, into: logits)
+        case .deepseek(let runner):
+            try await runner.produce(token: token, position: position, into: logits)
         }
     }
 
@@ -152,6 +165,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: false
         #endif
         case .inkling: false
+        case .deepseek: false
         }
     }
 
@@ -167,6 +181,8 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         #endif
         case .inkling:
             preconditionFailure("Inkling does not support this prefill path")
+        case .deepseek:
+            preconditionFailure("DeepSeek does not support this prefill path")
         }
     }
 
@@ -179,6 +195,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.supportsSpeculativeVerification
         #endif
         case .inkling: return false
+        case .deepseek: return false
         }
     }
 
@@ -191,6 +208,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return false
         #endif
         case .inkling: return false
+        case .deepseek: return false
         }
     }
 
@@ -211,6 +229,8 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         #endif
         case .inkling:
             throw PrefillError.chunkedUnsupported("Inkling does not verify speculative blocks")
+        case .deepseek:
+            throw PrefillError.chunkedUnsupported("DeepSeek does not verify speculative blocks")
         }
     }
 
@@ -223,6 +243,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return false
         #endif
         case .inkling: return false
+        case .deepseek: return false
         }
     }
 
@@ -242,6 +263,8 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         #endif
         case .inkling:
             throw PrefillError.chunkedUnsupported("Inkling does not verify speculative blocks")
+        case .deepseek:
+            throw PrefillError.chunkedUnsupported("DeepSeek does not verify speculative blocks")
         }
     }
 
@@ -255,6 +278,8 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         #endif
         case .inkling:
             throw PrefillError.chunkedUnsupported("Inkling does not verify speculative blocks")
+        case .deepseek:
+            throw PrefillError.chunkedUnsupported("DeepSeek does not verify speculative blocks")
         }
     }
 
@@ -269,6 +294,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
             return try await runner.speculativeBoundaryToken()
         #endif
         case .inkling: return nil
+        case .deepseek: return nil
         }
     }
 
@@ -290,6 +316,9 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .inkling(let runner):
             try await runner.produce(token: token, position: position, into: logits)
             return false
+        case .deepseek(let runner):
+            try await runner.produce(token: token, position: position, into: logits)
+            return false
         }
     }
 
@@ -305,6 +334,8 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         #endif
         case .inkling(let runner):
             try runner.prepareForContinuation(expectedPosition: expectedPosition)
+        case .deepseek(let runner):
+            try runner.prepareForContinuation(expectedPosition: expectedPosition)
         }
     }
 
@@ -317,6 +348,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.continuationPosition
         #endif
         case .inkling(let runner): return runner.continuationPosition
+        case .deepseek(let runner): return runner.continuationPosition
         }
     }
 
@@ -329,6 +361,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.maxContext
         #endif
         case .inkling(let runner): return runner.maxContext
+        case .deepseek(let runner): return runner.maxContext
         }
     }
 
@@ -341,6 +374,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: true
         #endif
         case .inkling: true
+        case .deepseek: true
         }
     }
 
@@ -394,6 +428,15 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
                 into: logits,
                 chunkGate: chunkGate,
                 onProgress: onProgress)
+        case .deepseek(let runner):
+            return try await runner.prefillChunked(
+                tokens: tokens,
+                startPosition: startPosition,
+                outputMode: outputMode,
+                config: config,
+                into: logits,
+                chunkGate: chunkGate,
+                onProgress: onProgress)
         }
     }
 
@@ -435,6 +478,9 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .inkling:
             throw PrefillError.chunkedUnsupported(
                 "Inkling image input is not supported yet")
+        case .deepseek:
+            throw PrefillError.chunkedUnsupported(
+                "DeepSeek image input is not supported yet")
         }
     }
 
@@ -447,6 +493,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return false
         #endif
         case .inkling: return false
+        case .deepseek: return false
         }
     }
 
@@ -459,6 +506,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return 0
         #endif
         case .inkling: return 0
+        case .deepseek: return 0
         }
     }
 
@@ -477,6 +525,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.totalIoNanos
         #endif
         case .inkling(let runner): return runner.totalIoNanos
+        case .deepseek(let runner): return runner.totalIoNanos
         }
     }
     public var totalCb1Nanos: UInt64 {
@@ -488,6 +537,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.totalCb1Nanos
         #endif
         case .inkling(let runner): return runner.totalCb1Nanos
+        case .deepseek(let runner): return runner.totalCb1Nanos
         }
     }
     public var totalCb2Nanos: UInt64 {
@@ -499,6 +549,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.totalCb2Nanos
         #endif
         case .inkling(let runner): return runner.totalCb2Nanos
+        case .deepseek(let runner): return runner.totalCb2Nanos
         }
     }
     public var totalHeadNanos: UInt64 {
@@ -510,6 +561,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.totalHeadNanos
         #endif
         case .inkling(let runner): return runner.totalHeadNanos
+        case .deepseek(let runner): return runner.totalHeadNanos
         }
     }
     public var totalRoutedExpertReads: UInt64 {
@@ -521,6 +573,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.totalRoutedExpertReads
         #endif
         case .inkling(let runner): return runner.totalRoutedExpertReads
+        case .deepseek(let runner): return runner.totalRoutedExpertReads
         }
     }
     public var totalRoutedExpertBytes: UInt64 {
@@ -532,6 +585,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.totalRoutedExpertBytes
         #endif
         case .inkling(let runner): return runner.totalRoutedExpertBytes
+        case .deepseek(let runner): return runner.totalRoutedExpertBytes
         }
     }
     public var totalRoutedExpertCacheHits: UInt64 {
@@ -543,6 +597,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.totalRoutedExpertCacheHits
         #endif
         case .inkling(let runner): return runner.totalRoutedExpertCacheHits
+        case .deepseek(let runner): return runner.totalRoutedExpertCacheHits
         }
     }
     public var totalRoutedExpertCacheMisses: UInt64 {
@@ -554,6 +609,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.totalRoutedExpertCacheMisses
         #endif
         case .inkling(let runner): return runner.totalRoutedExpertCacheMisses
+        case .deepseek(let runner): return runner.totalRoutedExpertCacheMisses
         }
     }
 
@@ -566,6 +622,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.prefillExpertGroupCount
         #endif
         case .inkling: return 0
+        case .deepseek: return 0
         }
     }
     var batchedPrefillProjections: Int {
@@ -577,6 +634,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss(let runner): return runner.batchedPrefillProjections
         #endif
         case .inkling: return 0
+        case .deepseek: return 0
         }
     }
     public var totalGPULayerNanos: UInt64 {
@@ -588,6 +646,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return 0
         #endif
         case .inkling(let runner): return runner.totalGPULayerNanos
+        case .deepseek(let runner): return runner.totalGPULayerNanos
         }
     }
     public var totalGPUHeadNanos: UInt64 {
@@ -599,6 +658,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return 0
         #endif
         case .inkling: return 0
+        case .deepseek: return 0
         }
     }
     public var totalGPURoutedNanos: UInt64 {
@@ -610,6 +670,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return 0
         #endif
         case .inkling: return 0
+        case .deepseek: return 0
         }
     }
     public var totalGPUSharedNanos: UInt64 {
@@ -621,6 +682,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return 0
         #endif
         case .inkling: return 0
+        case .deepseek: return 0
         }
     }
     public var totalGPULayerCommandBuffers: UInt64 {
@@ -632,6 +694,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return 0
         #endif
         case .inkling(let runner): return runner.totalGPULayerCommandBuffers
+        case .deepseek(let runner): return runner.totalGPULayerCommandBuffers
         }
     }
     public var totalHeadFusedNanos: UInt64 {
@@ -643,6 +706,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return 0
         #endif
         case .inkling: return 0
+        case .deepseek: return 0
         }
     }
     public var totalRDAdviseNanos: UInt64 {
@@ -654,6 +718,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return 0
         #endif
         case .inkling: return 0
+        case .deepseek: return 0
         }
     }
     public var totalRDAdviseCalls: UInt64 {
@@ -665,6 +730,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return 0
         #endif
         case .inkling: return 0
+        case .deepseek: return 0
         }
     }
     public var totalRDAdviseBytes: UInt64 {
@@ -676,6 +742,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return 0
         #endif
         case .inkling: return 0
+        case .deepseek: return 0
         }
     }
     public var totalRDAdviseFailures: UInt64 {
@@ -687,6 +754,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return 0
         #endif
         case .inkling: return 0
+        case .deepseek: return 0
         }
     }
     public var totalRDAdviseSkipped: UInt64 {
@@ -698,6 +766,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return 0
         #endif
         case .inkling: return 0
+        case .deepseek: return 0
         }
     }
 }
@@ -712,6 +781,7 @@ extension ModelForwardRunner: StateSnapshottingRunner {
         case .gptOss(let runner): return ObjectIdentifier(runner)
         #endif
         case .inkling(let runner): return ObjectIdentifier(runner)
+        case .deepseek(let runner): return ObjectIdentifier(runner)
         }
     }
 
@@ -724,6 +794,7 @@ extension ModelForwardRunner: StateSnapshottingRunner {
         case .gptOss(let runner): return runner.stateSnapshotByteEstimate
         #endif
         case .inkling(let runner): return runner.stateSnapshotByteEstimate
+        case .deepseek(let runner): return runner.stateSnapshotByteEstimate
         }
     }
 
@@ -736,6 +807,7 @@ extension ModelForwardRunner: StateSnapshottingRunner {
         case .gptOss(let runner): return try runner.captureState()
         #endif
         case .inkling(let runner): return try runner.captureState()
+        case .deepseek(let runner): return try runner.captureState()
         }
     }
 
@@ -748,6 +820,7 @@ extension ModelForwardRunner: StateSnapshottingRunner {
         case .gptOss(let runner): try runner.restoreState(snapshot)
         #endif
         case .inkling(let runner): try runner.restoreState(snapshot)
+        case .deepseek(let runner): try runner.restoreState(snapshot)
         }
     }
 }
@@ -762,6 +835,7 @@ extension ModelForwardRunner: PrefixCheckpointingRunner {
         case .gptOss: return true
         #endif
         case .inkling: return true
+        case .deepseek: return true
         }
     }
 
@@ -774,6 +848,7 @@ extension ModelForwardRunner: PrefixCheckpointingRunner {
         case .gptOss(let runner): return runner.prefixCheckpointByteEstimate
         #endif
         case .inkling(let runner): return runner.prefixCheckpointByteEstimate
+        case .deepseek(let runner): return runner.prefixCheckpointByteEstimate
         }
     }
 
@@ -786,6 +861,7 @@ extension ModelForwardRunner: PrefixCheckpointingRunner {
         case .gptOss(let runner): return try runner.capturePrefixCheckpoint()
         #endif
         case .inkling(let runner): return try runner.capturePrefixCheckpoint()
+        case .deepseek(let runner): return try runner.capturePrefixCheckpoint()
         }
     }
 
@@ -798,6 +874,7 @@ extension ModelForwardRunner: PrefixCheckpointingRunner {
         case .gptOss(let runner): try runner.rewind(to: checkpoint)
         #endif
         case .inkling(let runner): try runner.rewind(to: checkpoint)
+        case .deepseek(let runner): try runner.rewind(to: checkpoint)
         }
     }
 }
@@ -812,6 +889,7 @@ extension ModelForwardRunner: PrefillPhaseReporting {
         case .gptOss(let runner): return runner.prefillPhaseTimes
         #endif
         case .inkling(let runner): return runner.prefillPhaseTimes
+        case .deepseek(let runner): return runner.prefillPhaseTimes
         }
     }
 }

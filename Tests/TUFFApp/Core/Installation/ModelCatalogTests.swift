@@ -70,6 +70,7 @@ import TUFFRepackCore
             case .qwen36, .qwen4Exp: #expect(descriptor.chatDialect == .chatml)
             case .flint: #expect(descriptor.chatDialect == .flint)
             case .inkling2: #expect(descriptor.chatDialect == .inkling)
+            case .deepseekV41: #expect(descriptor.chatDialect == .deepseek)
             case .gptOss: #expect(descriptor.chatDialect == .harmony)
             case .minimaxM2: #expect(descriptor.chatDialect == .minimax)
             }
@@ -124,6 +125,7 @@ import TUFFRepackCore
             "ternary-bonsai-2.5-27b",
             "ternary-bonsai-2-27b",
             "inkling-2-mini",
+            "deepseek-v4.1-flash",
         ])
         #expect(AppModelInstallDescriptor.catalog.map(\.installDirectoryName) == [
             "gemma4-e2b.gturbo",
@@ -147,6 +149,7 @@ import TUFFRepackCore
             "bonsai-2.5-27b.gturbo",
             "bonsai-2-27b.gturbo",
             "inkling-2-mini.gturbo",
+            "deepseek-v4.1-flash.gturbo",
         ])
         #expect(AppModelInstallDescriptor.gemma4E4B.supportsImageInput)
         #expect(MacModelSettings.defaults(

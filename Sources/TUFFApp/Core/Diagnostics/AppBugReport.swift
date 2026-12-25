@@ -84,6 +84,7 @@ public struct AppBugReport: Sendable {
         switch model.id {
         case .flint40B: "Flint 40B"
         case .inkling2Mini: "Inkling 2 Mini"
+        case .deepseekV41Flash: "DeepSeek V4.1 Flash"
         case .bonsai2_2B: "Bonsai 2 2B"
         case .bonsai2_27B: "Bonsai 2 27B"
         case .bonsai25_27B: "Bonsai 2.5 27B"

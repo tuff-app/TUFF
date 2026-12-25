@@ -43,6 +43,7 @@ struct InferenceEngineSettingsView: View {
         case "qwen-hybrid-affine": "Qwen / Ornith / Bonsai"
         case "flint-affine": "Flint"
         case "inkling-nvfp4": "Inkling"
+        case "deepseek-mxfp4": "DeepSeek"
         case "gpt-oss-mxfp4": "GPT-OSS (Legacy)"
         case "minimax-affine": "MiniMax (Legacy)"
         default: id
@@ -83,8 +84,8 @@ struct InferenceEngineSettingsView: View {
                 .sorted(by: { $0.version > $1.version }).first,
                   let architecture = release.architectureIDs.sorted().first else { return }
             let lease = try await controller.acquire(architectureID: architecture,
-                quantizationLayout: package.reference.packageID == "gpt-oss-mxfp4" ? "mxfp4"
-                    : (package.reference.packageID == "inkling-nvfp4" ? "nvfp4" : "affine"),
+                quantizationLayout: ["gpt-oss-mxfp4": "mxfp4", "inkling-nvfp4": "nvfp4",
+                                     "deepseek-mxfp4": "mxfp4-mxfp8"][package.reference.packageID] ?? "affine",
                 protocolVersion: 1, macOSMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
             try await controller.release(lease)
             packages = try await controller.statuses()

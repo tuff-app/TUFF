@@ -271,6 +271,8 @@ public struct Model {
             return try resident(name: "language_model.model.layers.\(L).mlp.router.weight")
         case .minimaxM2:
             return try resident(name: "language_model.model.layers.\(L).block_sparse_moe.gate.weight")
+        case .deepseekV41:
+            return try resident(name: "language_model.model.layers.\(L).ffn.gate.weight")
         }
     }
     public func routerBias(layer L: Int) throws -> TensorView {
@@ -302,6 +304,8 @@ public struct Model {
             return "language_model.model.layers.\(L).mlp.\(proj).weight"
         case .minimaxM2:
             return "language_model.model.layers.\(L).block_sparse_moe.\(proj).weight"
+        case .deepseekV41:
+            return "language_model.model.layers.\(L).ffn.shared_experts.\(proj).weight"
         }
     }
 
@@ -484,15 +488,15 @@ public struct Model {
     /// Open the n-gram table beside the model. Nil when the architecture has
     /// none; throws when it should have one and the manifest disagrees.
     func makeNgramTableReader() throws -> NgramTableReader? {
-        guard config.ngramEmbedding.isEnabled else { return nil }
+        guard config.ngramEmbedding.isEnabled || config.deepseek.isEnabled else { return nil }
         guard let table = manifest.ngramTable else {
             throw ModelError.indexCorrupt(detail:
                 "the architecture has an n-gram table but the manifest has no layout")
         }
-        guard table.rowWidth == config.ngramEmbedding.headDim else {
+        let headDim = config.deepseek.isEnabled ? config.deepseek.engramHeadDim : config.ngramEmbedding.headDim
+        guard table.rowWidth == headDim else {
             throw ModelError.indexCorrupt(detail:
-                "n-gram row width \(table.rowWidth) does not divide the "
-                    + "embedding across \(config.ngramEmbedding.heads) heads")
+                "n-gram row width \(table.rowWidth) does not match the architecture's \(headDim)")
         }
         return try NgramTableReader(
             fileURL: directoryURL.appendingPathComponent(table.file),
@@ -744,6 +748,34 @@ public struct Model {
         streamersBox.layerVerified[L] = true
     }
 
+    /// A small FP32 tensor read from the file. A streamed layer's views hold
+    /// nothing until the layer is prepared.
+    func readResidentFloats(name: String, count: Int) throws -> [Float] {
+        guard let entry = residentIndex.entries[name], entry.sizeBytes == UInt64(count * 4) else {
+            throw ModelError.tensorNotFound(name: name)
+        }
+        let descriptor = try modelDirectory.openFile("model_weights.bin")
+        defer { close(descriptor) }
+        var values = [Float](repeating: 0, count: count)
+        let read = values.withUnsafeMutableBytes { pread(descriptor, $0.baseAddress, $0.count, off_t(entry.fileOffset)) }
+        guard read == count * 4 else { throw ModelError.posixFailed(call: "pread \(name)", errno: errno) }
+        return values
+    }
+
+    /// Layer L's file, checked as `openLayerLocked` checks it, for a reader
+    /// that manages its own buffers. The caller closes the descriptor.
+    func openVerifiedExpertFile(layer L: Int) throws -> Int32 {
+        try streamersQueue.sync {
+            let file = try streamersBox.pendingVerification.removeValue(forKey: L)
+                ?? beginLayerVerificationLocked(L)
+            try file.waitUntilVerified()
+            streamersBox.layerVerified[L] = true
+            let descriptor = withExtendedLifetime(file) { fcntl(file.descriptor, F_DUPFD_CLOEXEC, 0) }
+            guard descriptor >= 0 else { throw ModelError.posixFailed(call: "dup", errno: errno) }
+            return descriptor
+        }
+    }
+
     private func beginLayerVerificationLocked(_ L: Int) throws -> VerifiedExpertFile {
         let manifestRel = "packed_experts/\(packedExpertsLayout.layers[L].file)"
         let layerFD = try modelDirectory.openFile(manifestRel)
@@ -951,6 +983,11 @@ extension Model {
             // These runners bind every layer's tensors when they are built.
             denseResidency: expecting.family == .gptOss || expecting.family == .inkling2
                 ? .resident : denseResidency,
+            // Binding a region wires all of it. DeepSeek's embedding is 1.3 GB
+            // that only the CPU reads, a row at a time, so it must not share
+            // a region with weights the GPU binds.
+            splitsRegions: expecting.family == .deepseekV41,
+            keepsResident: expecting.family == .deepseekV41,
             numLayers: expecting.numLayers)
 
         return Model(

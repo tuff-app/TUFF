@@ -261,6 +261,27 @@ public enum ManifestReader {
             }
             return
         }
+        if family == .deepseekV41 {
+            // MXFP8 projections and shared expert, MXFP4 routed experts, and a
+            // BF16 router, embedding and head.
+            func check(_ name: String, _ slot: ManifestQuantSlot, bits: Int, scheme: String,
+                       scale: String, group: Int) throws {
+                guard slot.weightBits == bits, slot.scheme.lowercased() == scheme,
+                      slot.scaleType.lowercased() == scale, slot.biasType.lowercased() == "none",
+                      slot.groupSize == group else {
+                    throw ModelError.indexCorrupt(detail: "unsupported quantization for \(name)")
+                }
+            }
+            guard mxfp4Weights else {
+                throw ModelError.indexCorrupt(detail: "unsupported quantization for routedExpert")
+            }
+            try check("embedding", quant.embedding, bits: 16, scheme: "bf16", scale: "none", group: 1)
+            try check("router", quant.router, bits: 16, scheme: "bf16", scale: "none", group: 1)
+            try check("attention", quant.attention, bits: 8, scheme: "mxfp8", scale: "ue8m0", group: 32)
+            try check("sharedExpert", quant.sharedExpert, bits: 8, scheme: "mxfp8", scale: "ue8m0", group: 32)
+            try check("routedExpert", quant.routedExpert, bits: 4, scheme: "mxfp4", scale: "ue8m0", group: 32)
+            return
+        }
         if mxfp4Weights {
             for (name, slot) in [
                 ("embedding", quant.embedding),

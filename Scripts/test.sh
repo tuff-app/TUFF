@@ -85,7 +85,7 @@ fi
 # The engine test target holds every test that touches Metal.
 gpu_target='^TUFFTestsCore\.'
 # Suites that run an installed model.
-model_suites='(InklingReference|PrismReference|VerifyExactness|FlintReference|NewModelToolSmoke|BonsaiTemplate|ChatMLEffort|InklingPrompt|DecodeServiceConcurrent)Tests'
+model_suites='(InklingReference|DeepSeekReference|PrismReference|VerifyExactness|FlintReference|NewModelToolSmoke|BonsaiTemplate|ChatMLEffort|InklingPrompt|DeepSeekPrompt|DeepSeekEngram|DecodeServiceConcurrent)Tests'
 # Suites that need a real sandbox, container or network.
 security_suites='(AppWorkspace|SandboxLive|SandboxFilesLive|SandboxWebLive|PinnedHTTPTransport)Tests'
 
@@ -105,6 +105,8 @@ case "$lane" in
     models_root="${TUFF_TEST_MODELS_ROOT:-$HOME/Library/Application Support/TUFF/Models}"
     provide_model TUFF_INKLING_OUTPUT inkling-2-mini.gturbo
     provide_model TUFF_INKLING_TOKENIZER_DIR inkling-2-mini.gturbo/tokenizer
+    provide_model TUFF_DEEPSEEK_OUTPUT deepseek-v4.1-flash.gturbo
+    provide_model TUFF_DEEPSEEK_TOKENIZER_DIR deepseek-v4.1-flash.gturbo/tokenizer
     provide_model TUFF_PRISM_2B_OUTPUT bonsai-2-2b.gturbo
     provide_model TUFF_PRISM_27B_OUTPUT bonsai-2.5-27b.gturbo
     provide_model TUFF_QWEN_DENSE_OUTPUT qwen38-27b.gturbo

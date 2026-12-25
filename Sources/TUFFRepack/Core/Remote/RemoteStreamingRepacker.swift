@@ -1,4 +1,5 @@
 import Foundation
+import TUFFModelCatalog
 import TUFFModelMetadata
 
 public struct RemoteStreamingRepackOptions: Sendable {
@@ -202,6 +203,10 @@ public final class RemoteStreamingRepacker {
             plan = try InklingRepackPlanner.plan(arch: snapshot.arch, headers: snapshot.shardHeaders,
                                                   outputDir: paths.partialDirectory,
                                                   sourceIdentity: options.repoID)
+        } else if snapshot.arch.family == .deepseekV41 {
+            plan = try DeepSeekRepackPlanner.plan(arch: snapshot.arch, headers: snapshot.shardHeaders,
+                                                   outputDir: paths.partialDirectory,
+                                                   sourceIdentity: options.repoID)
         } else {
             plan = try RepackPlanner.plan(meta: snapshot.metadata, arch: snapshot.arch,
                                           shardHeaders: snapshot.shardHeaders, outputDir: paths.partialDirectory)
@@ -335,6 +340,13 @@ public final class RemoteStreamingRepacker {
             try Task.checkCancellation()
             let rel = "packed_experts/" + (layer.path as NSString).lastPathComponent
             try recordOutputFile(relativePath: rel, path: layer.path, progress: progress)
+        }
+
+        // DeepSeek's tables are a third of the model, so their hash is recorded
+        // like every other file's. Earlier models' manifests leave it out.
+        if plan.arch.family == .deepseekV41, let table = plan.ngramTable {
+            try recordOutputFile(relativePath: (table.path as NSString).lastPathComponent,
+                                 path: table.path, progress: progress)
         }
 
         let expertStride: UInt64
@@ -606,6 +618,13 @@ public final class RemoteStreamingRepacker {
         OptiQRemoteInstaller.repoID: optiqSidecarHashes,
         FlintInt4RemoteInstaller.repoID: flintInt4SidecarHashes,
         "mlx-community/Inkling-2-Mini-4bit": inklingMiniSidecarHashes,
+        TUFFModelCatalog.deepseekV41Flash.source.repoID: deepseekV41SidecarHashes,
+    ]
+    /// The repository has no chat template: the prompt format is TUFF's own
+    /// code, written against the publisher's `encoding` module.
+    static let deepseekV41SidecarHashes: [String: String] = [
+        "tokenizer.json": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+        "tokenizer_config.json": "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547",
     ]
     /// Inkling 2 Mini's chat template is rendered by TUFF's own code, which
     /// was written against exactly this file and tokenizer.

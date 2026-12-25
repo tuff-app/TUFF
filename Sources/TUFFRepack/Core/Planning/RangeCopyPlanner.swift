@@ -29,6 +29,12 @@ public enum RangeCopyTransform: Sendable, Equatable {
     /// copied as they are, so the weight is the same number.
     case widenCodes(from: Int, to: Int)
 
+    /// A BF16 matrix whose values are all MXFP8 already, back to 8-bit codes
+    /// and one exponent per 32 values. Exact or refused: a value the format
+    /// cannot hold stops the install instead of being rounded.
+    case bf16MXFP8Weights
+    case bf16MXFP8Scales
+
     /// The number an install plan's fingerprint is hashed with.
     public var rawValue: UInt8 {
         switch self {
@@ -46,6 +52,8 @@ public enum RangeCopyTransform: Sendable, Equatable {
         case .bf16NormMinusOne: 11
         case .q4LowNibblesToQ8: 12
         case .q4HighNibblesToQ8: 13
+        case .bf16MXFP8Weights: 14
+        case .bf16MXFP8Scales: 15
         case .widenCodes(let from, let to): UInt8(16 + from * 16 + to)
         }
     }
@@ -57,6 +65,7 @@ public enum RangeCopyTransform: Sendable, Equatable {
         case .fp16ToBF16, .fp16SymmetricBias, .bf16NormPlusOne, .bf16NormMinusOne: 2
         case .q4LowNibblesToQ8, .q4HighNibblesToQ8: 4
         case .bf16Q4Weights, .bf16Q4Scales, .bf16Q4Biases: 64
+        case .bf16MXFP8Weights, .bf16MXFP8Scales: 64
         case .bf16Q8Weights, .bf16Q8Scales, .bf16Q8Biases: 128
         // Eight codes at a time: `from` bytes in, `to` bytes out.
         case .widenCodes(let from, _): UInt64(from)
@@ -68,6 +77,8 @@ public enum RangeCopyTransform: Sendable, Equatable {
         case .fp32ToBF16, .fp16ToBF16, .fp16SymmetricBias, .bf16NormPlusOne, .bf16NormMinusOne: 2
         case .q4LowNibblesToQ8, .q4HighNibblesToQ8: 4
         case .bf16Q4Weights: 16
+        case .bf16MXFP8Weights: 32
+        case .bf16MXFP8Scales: 1
         case .bf16Q8Weights: 64
         case .bf16Q4Scales, .bf16Q4Biases, .bf16Q8Scales, .bf16Q8Biases: 2
         case .widenCodes(_, let to): UInt64(to)

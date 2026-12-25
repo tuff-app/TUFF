@@ -182,7 +182,7 @@ public struct VisionConfig: Sendable, Equatable {
             attentionScale = 1 / sqrt(Float(headDimension))
             minimumPixels = 65_536
             maximumPixels = 16_777_216
-        case .gptOss, .minimaxM2, .flint, .inkling2:
+        case .gptOss, .minimaxM2, .flint, .inkling2, .deepseekV41:
             architecture = .gemma4Legacy
             hiddenSize = 0
             intermediateSize = 0

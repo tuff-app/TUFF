@@ -30,6 +30,12 @@ things help:
 - **Batched prefill.** Prompts are processed in chunks, so each expert is
   read once per chunk instead of once per token.
 
+DeepSeek V4.1 Flash is the extreme case: 552B parameters and 270 GB of
+experts, of which a token reads 240, about 4.5 GB. On a Mac with 16 GB a cache
+per layer would take all of that for one token, so its layers share a small
+pool of buffers instead. The model also looks up its last few tokens in a
+123 GB table on disk (Engram), a few dozen small reads per token.
+
 Dense models have no routed experts. Auto keeps every projection resident when
 it safely fits. Oversized dense packs can retain selected whole layers and stage
 the remaining layers through one bounded buffer after prior GPU work completes.

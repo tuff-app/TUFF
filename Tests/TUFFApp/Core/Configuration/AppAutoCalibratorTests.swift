@@ -78,7 +78,7 @@ import TUFFInferenceTypes
         let device = TUFFDeviceCapabilities(unifiedMemoryBytes: 16 << 30, macOSMajorVersion: 26, appleSiliconGeneration: 2)
         let legal = AppAutomaticLayoutPlanner.candidates(catalog: TUFFModelCatalog.ornith15_397B,
             descriptor: descriptor, summary: summary, budget: device.safeAppMemoryBudgetBytes,
-            contextOverride: 2_048, recommendedChunk: 2_048)
+            memoryBytes: device.unifiedMemoryBytes, contextOverride: 2_048, recommendedChunk: 2_048)
         let baseline = try #require(legal.filter { $0.slots == 16 && $0.chunk == 2_048 }
             .max { $0.denseLayers.count < $1.denseLayers.count })
         let probe = try #require(AppAutoCalibrator.cacheTradeoff(legal,

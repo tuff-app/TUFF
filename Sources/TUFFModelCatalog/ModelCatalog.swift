@@ -23,6 +23,7 @@ public enum TUFFModelID: String, Codable, CaseIterable, Sendable {
     case qwen38_27B = "qwen3.8-27b"
     case gemma4_26B_Heretic = "gemma4-26b-heretic"
     case inkling2Mini = "inkling-2-mini"
+    case deepseekV41Flash = "deepseek-v4.1-flash"
 }
 
 public enum TUFFModelFamily: String, Codable, Sendable {
@@ -33,6 +34,7 @@ public enum TUFFModelFamily: String, Codable, Sendable {
     case minimaxM2 = "minimax-m2"
     case qwen4Exp = "qwen4-exp"
     case inkling2
+    case deepseekV41 = "deepseek-v41"
 }
 
 public enum TUFFArchitectureID: String, Codable, Sendable {
@@ -55,6 +57,7 @@ public enum TUFFArchitectureID: String, Codable, Sendable {
     case ornith15_397B = "ornith-1.5-397b"
     case qwen38_27B = "qwen3.8-27b"
     case inkling2Mini = "inkling-2-mini"
+    case deepseekV41Flash = "deepseek-v4.1-flash"
 }
 
 public enum TUFFFeedForwardKind: String, Codable, Sendable {
@@ -69,6 +72,9 @@ public enum TUFFWeightLayout: String, Codable, Sendable {
     /// 4-bit affine projections with routed experts kept in the publisher's
     /// NVFP4 and MXFP8 float formats.
     case nvfp4
+    /// DeepSeek V4.1: MXFP8 projections, MXFP4 routed experts and a 4-bit
+    /// affine Engram table.
+    case mxfp4Mxfp8 = "mxfp4-mxfp8"
 }
 
 public struct TUFFArchitectureProfile: Codable, Equatable, Sendable {
@@ -91,6 +97,7 @@ public struct TUFFArchitectureProfile: Codable, Equatable, Sendable {
 public extension TUFFArchitectureProfile {
     static let flint40B = TUFFArchitectureProfile(id: .flint40B, family: .flint, feedForwardKind: .mixtureOfExperts, weightLayout: .affine)
     static let inkling2Mini = TUFFArchitectureProfile(id: .inkling2Mini, family: .inkling2, feedForwardKind: .mixtureOfExperts, weightLayout: .nvfp4)
+    static let deepseekV41Flash = TUFFArchitectureProfile(id: .deepseekV41Flash, family: .deepseekV41, feedForwardKind: .mixtureOfExperts, weightLayout: .mxfp4Mxfp8)
     static let bonsai2_2B = TUFFArchitectureProfile(id: .bonsai2_2B, family: .qwen36, feedForwardKind: .dense, weightLayout: .prismQ2)
     static let bonsai2_27B = TUFFArchitectureProfile(id: .bonsai2_27B, family: .qwen36, feedForwardKind: .dense, weightLayout: .prismQ2)
     static let gemma4E2B = TUFFArchitectureProfile(
@@ -487,8 +494,8 @@ public struct TUFFModelDescriptor: Codable, Equatable, Sendable, Identifiable {
         case .minimaxM27: 204_800
         case .flint40B, .bonsai2_2B, .bonsai2_27B, .bonsai25_27B, .gemma4_12B_QAT, .gemma4_26B_A4B, .gemma4_26B_Heretic, .qwen36_35B_A3B, .qwen38FlashNext,
              .qwen4_35B_A3B, .ornith15_9B, .ornith15_35B_A3B, .ornith15_122B, .ornith15_397B, .qwen38_27B: 262_144
-        // The checkpoint allows 1,048,576. TUFF has not run it past this.
-        case .inkling2Mini: 262_144
+        // These checkpoints allow 1,048,576. TUFF has not run them past this.
+        case .inkling2Mini, .deepseekV41Flash: 262_144
         }
     }
 
@@ -1544,6 +1551,31 @@ public enum TUFFModelCatalog {
         runtimeDefaults: TUFFModelRuntimeDefaults(expertCacheSlots: 16, temperature: 1.0, topK: 64, topP: 0.95),
         capabilities: [.textGeneration, .reasoning], reasoningControl: .toggle)
 
+    /// DeepSeek V4.1 Flash from the pinned MLX conversion, which keeps the
+    /// publisher's MXFP4 experts and MXFP8 projections and stores the Engram
+    /// tables in 4 bits. Text only; the vision tower is not installed.
+    ///
+    /// Every token reads 240 experts of 18 MB each, 4.5 GB, so on a Mac that
+    /// cannot cache the 289 GB of experts the SSD sets the speed.
+    public static let deepseekV41Flash = TUFFModelDescriptor(
+        id: .deepseekV41Flash, selector: "deepseek-v4.1-flash", aliases: ["deepseek-v41-flash", "deepseek-flash"],
+        apiModelID: "deepseek-v4.1-flash",
+        displayName: "DeepSeek V4.1 Flash Q4", shortName: "DeepSeek V4.1 Flash",
+        summary: "552B mixture-of-experts model. Text only for now. Streams its experts and needs 400 GB of disk. Very slow on a 16 GB Mac.",
+        family: .deepseekV41, architecture: .deepseekV41Flash, installDirectoryName: "deepseek-v4.1-flash.gturbo",
+        source: .init(repoID: "mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp",
+            revision: "5e2a5e838c9ab26be3567667428da2a04256b116",
+            sourceIndexSHA256: "a60f2d7edd006354a3723c32fe361348dffe207ff4e32d3b43b05c475b78507c",
+            manifestModelID: "mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp",
+            approximateDownloadBytes: 423_100_000_000, installedBytes: 421_800_000_000, reserveBytes: 10 * oneGiB),
+        hardware: .init(minimumUnifiedMemoryBytes: 16 * oneGiB),
+        memory: .init(qualifiedDefaultWorkingSetBytes: 9_600_000_000,
+            expertCacheBytesPerSlot: 18_808_832,
+            kvCache: .init(fullAttentionBytesPerToken: 3_200)),
+        qualification: .requiresRealModelValidation,
+        runtimeDefaults: TUFFModelRuntimeDefaults(expertCacheSlots: 16, temperature: 1.0, topK: 0, topP: 0.95),
+        capabilities: [.textGeneration, .reasoning], reasoningControl: .toggle)
+
     public static let bonsai2_2B = TUFFModelDescriptor(
         id: .bonsai2_2B, selector: "bonsai-2-2b", apiModelID: "bonsai-2-2b",
         displayName: "Ternary Bonsai 2 2B", shortName: "Bonsai 2 2B",
@@ -1617,6 +1649,7 @@ public enum TUFFModelCatalog {
         bonsai25_27B,
         bonsai2_27B,
         inkling2Mini,
+        deepseekV41Flash,
     ]
     public static let `default` = qwen4_35B_A3B
 

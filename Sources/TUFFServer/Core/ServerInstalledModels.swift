@@ -241,6 +241,7 @@ public struct ServerInstalledModels: Sendable {
         case .qwen36, .qwen4Exp: .chatml
         case .flint: .flint
         case .inkling2: .inkling
+        case .deepseekV41: .deepseek
         case .gptOss: .harmony
         case .minimaxM2: .minimax
         }

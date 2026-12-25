@@ -1,0 +1,223 @@
+import Foundation
+import Metal
+import TUFFFormat
+
+/// The compute pipelines of `deepseek.metal`.
+struct DeepSeekKernels {
+    static let names = [
+        "ds_act_quant", "ds_mxfp8_gemv", "ds_mxfp4_gemv", "ds_bf16_gemv", "ds_bf16_gemv_half",
+        "ds_rms_norm", "ds_hc_project", "ds_hc_split", "ds_hc_pre", "ds_hc_post", "ds_engram_gate",
+        "ds_rope", "ds_store_half", "ds_store_float", "ds_pool", "ds_index_scores", "ds_attention_slots",
+        "ds_attention_scores", "ds_attention_mix", "ds_expert_activation", "ds_gather_rows", "ds_scatter_add",
+        "ds_to_half", "ds_split_groups_half", "ds_merge_groups",
+    ]
+    private let pipelines: [String: MTLComputePipelineState]
+
+    init(context: MetalContext) throws {
+        var pipelines: [String: MTLComputePipelineState] = [:]
+        for name in Self.names { pipelines[name] = try context.pipeline(name) }
+        self.pipelines = pipelines
+    }
+
+    private func bind(_ encoder: MTLComputeCommandEncoder, _ name: String, _ arguments: [InklingArgument]) {
+        encoder.setComputePipelineState(pipelines[name]!)
+        for (index, argument) in arguments.enumerated() {
+            switch argument {
+            case .buffer(let buffer, let offset):
+                encoder.setBuffer(buffer, offset: offset, index: index)
+            case .u32(let value):
+                var value = UInt32(value)
+                encoder.setBytes(&value, length: 4, index: index)
+            case .f32(var value):
+                encoder.setBytes(&value, length: 4, index: index)
+            case .floats(let values):
+                encoder.setBytes(values, length: values.count * 4, index: index)
+            }
+        }
+    }
+
+    /// One threadgroup of `threads` per grid cell.
+    func groups(_ pass: InklingPass, _ name: String, _ arguments: [InklingArgument],
+                grid: (Int, Int), threads: Int) {
+        guard let encoder = pass.compute else { return }
+        bind(encoder, name, arguments)
+        encoder.dispatchThreadgroups(MTLSize(width: grid.0, height: grid.1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+    }
+
+    /// One thread per grid cell.
+    func threads(_ pass: InklingPass, _ name: String, _ arguments: [InklingArgument],
+                 grid: (Int, Int, Int)) {
+        guard let encoder = pass.compute else { return }
+        bind(encoder, name, arguments)
+        encoder.dispatchThreads(MTLSize(width: grid.0, height: grid.1, depth: grid.2),
+                                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+    }
+}
+
+/// The batched products a prompt block runs on. Nil where the tensor pipeline
+/// does not build (macOS 15); blocks then go through the per-row kernels,
+/// which give the same results more slowly.
+struct DeepSeekBatchedProducts {
+    typealias Tile = (rows: Int, columns: Int, pipeline: MTLComputePipelineState)
+    /// Columns one tile reads; a product's width must be a multiple.
+    static let tileColumns = 128
+    private let mxfp4: [Tile]
+    private let mxfp8: [Tile]
+
+    init?(context: MetalContext) {
+        guard let library = try? MetalContext.privateLibrary(device: context.device, module: "tensorops") else {
+            return nil
+        }
+        func tiles(_ format: String) -> [Tile]? {
+            var tiles: [Tile] = []
+            for (suffix, rows, columns) in [("_m8", 8, 64), ("_m16", 16, 64), ("_m32", 32, 32), ("", 64, 32)] {
+                guard let function = library.makeFunction(name: "mpp_prefill_\(format)_qmm_f32\(suffix)"),
+                      let pipeline = try? context.device.makeComputePipelineState(function: function),
+                      pipeline.maxTotalThreadsPerThreadgroup >= pipeline.threadExecutionWidth * 4
+                else { return nil }
+                tiles.append((rows, columns, pipeline))
+            }
+            return tiles
+        }
+        guard let mxfp4 = tiles("mxfp4"), let mxfp8 = tiles("mxfp8") else { return nil }
+        self.mxfp4 = mxfp4
+        self.mxfp8 = mxfp8
+    }
+
+    /// Y[m, n] = X[m, k] * W[n, k]^T. X is FP16, Y FP32.
+    func encode(_ pass: InklingPass, fourBit: Bool, codes: (MTLBuffer, Int), scales: (MTLBuffer, Int),
+                x: (MTLBuffer, Int), y: (MTLBuffer, Int), m: Int, n: Int, k: Int) {
+        let tiles = fourBit ? mxfp4 : mxfp8
+        let tile = tiles.first { m <= $0.rows } ?? tiles[tiles.count - 1]
+        guard let encoder = pass.compute else { return }
+        encoder.setComputePipelineState(tile.pipeline)
+        encoder.setBuffer(codes.0, offset: codes.1, index: 0)
+        encoder.setBuffer(scales.0, offset: scales.1, index: 1)
+        var index = 2
+        func buffer(_ value: (MTLBuffer, Int)) {
+            encoder.setBuffer(value.0, offset: value.1, index: index)
+            index += 1
+        }
+        // The MXFP4 kernel has a bias slot, which these matrices leave unused.
+        if fourBit { buffer(scales) }
+        buffer(x)
+        buffer(y)
+        for value in [m, n, k] {
+            var value = UInt32(value)
+            encoder.setBytes(&value, length: 4, index: index)
+            index += 1
+        }
+        if fourBit {
+            var hasBias: UInt32 = 0
+            encoder.setBytes(&hasBias, length: 4, index: index)
+        } else {
+            var factor: Float = 1
+            encoder.setBytes(&factor, length: 4, index: index)
+        }
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (n + tile.columns - 1) / tile.columns, height: (m + tile.rows - 1) / tile.rows, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tile.pipeline.threadExecutionWidth * 4, height: 1, depth: 1))
+    }
+}
+
+/// Rotation tables. Each row is a position's (cos, sin) pairs.
+struct DeepSeekRope {
+    let frequencies: [Float]
+
+    /// The window layers' plain rotation.
+    init(dim: Int, base: Float) {
+        frequencies = (0..<dim / 2).map { 1 / powf(base, Float(2 * $0) / Float(dim)) }
+    }
+
+    /// YaRN: slow dimensions are divided by `factor`, fast ones kept, and the
+    /// ones between faded from one to the other.
+    init(dim: Int, base: Float, yarn: YaRNRopeConfig) {
+        func corrected(_ rotations: Double) -> Double {
+            Double(dim) * log(Double(yarn.originalContextLength) / (rotations * 2 * .pi)) / (2 * log(Double(base)))
+        }
+        let low = Float(max(corrected(Double(yarn.betaFast)).rounded(.down), 0))
+        let high = Float(min(corrected(Double(yarn.betaSlow)).rounded(.up), Double(dim - 1)))
+        frequencies = Self(dim: dim, base: base).frequencies.enumerated().map { index, frequency in
+            let keep = 1 - min(max((Float(index) - low) / max(high - low, 1e-3), 0), 1)
+            return frequency / Float(yarn.scalingFactor) * (1 - keep) + frequency * keep
+        }
+    }
+
+    func fill(_ table: MTLBuffer, positions: StrideTo<Int>) {
+        var out = table.contents().assumingMemoryBound(to: Float.self)
+        for position in positions {
+            for frequency in frequencies {
+                let angle = Float(position) * frequency
+                out[0] = cosf(angle)
+                out[1] = sinf(angle)
+                out += 2
+            }
+        }
+    }
+}
+
+/// Choosing which pooled positions a query attends to, from their scores.
+enum DeepSeekIndexSelection {
+    /// The blocks of `blockSize` positions with the highest best score, `limit`
+    /// of them, always including the one holding the newest position. Nil when
+    /// every block fits.
+    static func blocks(scores: UnsafePointer<Float>, reachable: Int, limit: Int, blockSize: Int) -> [Bool]? {
+        let count = (reachable + blockSize - 1) / blockSize
+        guard count > limit else { return nil }
+        let best = (0..<count).map { block -> Float in
+            if block == count - 1 { return .infinity }
+            var peak = -Float.infinity
+            for index in (block * blockSize)..<((block + 1) * blockSize) { peak = max(peak, scores[index]) }
+            return peak
+        }
+        var chosen = [Int32](repeating: -1, count: limit)
+        chosen.withUnsafeMutableBufferPointer { out in
+            best.withUnsafeBufferPointer {
+                top(scores: $0.baseAddress!, reachable: count, limit: limit, into: out.baseAddress!)
+            }
+        }
+        var kept = [Bool](repeating: false, count: count)
+        for block in chosen where block >= 0 { kept[Int(block)] = true }
+        return kept
+    }
+
+    /// The `limit` best-scored of the first `reachable` positions, in order of
+    /// position, then -1 for what is left of `out`. Equal scores go to the
+    /// earlier position.
+    static func top(scores: UnsafePointer<Float>, reachable: Int, limit: Int, blocks: [Bool]? = nil,
+                    blockSize: Int = 1, into out: UnsafeMutablePointer<Int32>) {
+        // A heap with the worst of the kept positions on top.
+        var heap: [Int32] = []
+        heap.reserveCapacity(limit)
+        func worse(_ a: Int32, _ b: Int32) -> Bool {
+            let x = scores[Int(a)], y = scores[Int(b)]
+            return x != y ? x < y : a > b
+        }
+        func sink(_ start: Int) {
+            var at = start
+            while true {
+                var least = at
+                for child in [2 * at + 1, 2 * at + 2] where child < heap.count && worse(heap[child], heap[least]) {
+                    least = child
+                }
+                if least == at { return }
+                heap.swapAt(at, least)
+                at = least
+            }
+        }
+        for position in 0..<reachable {
+            if let blocks, !blocks[position / blockSize] { continue }
+            let candidate = Int32(position)
+            if heap.count < limit {
+                heap.append(candidate)
+                if heap.count == limit { for index in stride(from: limit / 2, through: 0, by: -1) { sink(index) } }
+            } else if worse(heap[0], candidate) {
+                heap[0] = candidate
+                sink(0)
+            }
+        }
+        heap.sort()
+        for index in 0..<limit { out[index] = index < heap.count ? heap[index] : -1 }
+    }
+}

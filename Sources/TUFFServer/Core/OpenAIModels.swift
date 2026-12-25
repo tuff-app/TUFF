@@ -903,11 +903,11 @@ public enum OpenAIRequestValidator {
                 throw invalid("reasoning_effort and enable_thinking false disagree",
                               "reasoning_effort", "invalid_value")
             }
-            // Inkling supports graded effort. Other dialects here expose
+            // Inkling and DeepSeek support graded effort. Other dialects here expose
             // a switch or always reason.
             reasoning = dialect == .minimax || request.enableThinking == true
                 || thinkingRequested ? .on : .off
-            reasoningEffort = dialect == .inkling && reasoning == .on
+            reasoningEffort = (dialect == .inkling || dialect == .deepseek) && reasoning == .on
                 ? request.reasoningEffort?.gradedEffort ?? .high : nil
             harmonyCurrentDate = nil
         }

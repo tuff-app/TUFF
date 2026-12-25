@@ -12,6 +12,7 @@ public enum ModelFamily: String, Sendable, Equatable {
     case qwen4Exp = "qwen4-exp"
     case flint = "flint"
     case inkling2 = "inkling2"
+    case deepseekV41 = "deepseek-v41"
 
     /// The weight layout an inference engine package must list to run this
     /// family's models.
@@ -19,6 +20,7 @@ public enum ModelFamily: String, Sendable, Equatable {
         switch self {
         case .gptOss: "mxfp4"
         case .inkling2: "nvfp4"
+        case .deepseekV41: "mxfp4-mxfp8"
         case .gemma4, .qwen36, .minimaxM2, .qwen4Exp, .flint: "affine"
         }
     }
@@ -32,7 +34,7 @@ public enum ModelFamily: String, Sendable, Equatable {
     public var usesQwenVisionTower: Bool {
         switch self {
         case .qwen36, .qwen4Exp: true
-        case .gemma4, .gptOss, .minimaxM2, .flint, .inkling2: false
+        case .gemma4, .gptOss, .minimaxM2, .flint, .inkling2, .deepseekV41: false
         }
     }
 
@@ -40,8 +42,9 @@ public enum ModelFamily: String, Sendable, Equatable {
     public var acceptsImageInput: Bool {
         switch self {
         case .gemma4, .qwen36, .qwen4Exp: true
-        // Inkling 2 ships a vision tower; TUFF runs its text path only so far.
-        case .gptOss, .minimaxM2, .flint, .inkling2: false
+        // Inkling 2 and DeepSeek V4.1 ship a vision tower; TUFF runs their
+        // text path only so far.
+        case .gptOss, .minimaxM2, .flint, .inkling2, .deepseekV41: false
         }
     }
 }
@@ -66,6 +69,7 @@ public enum ModelVariant: String, Sendable, Equatable {
     case bonsai2_27B = "ternary-bonsai-2-27b"
     case flint40B = "flint-40b-a2.5b"
     case inkling2Mini = "inkling-2-mini"
+    case deepseekV41Flash = "deepseek-v4.1-flash"
 
     package static func legacyDefault(for family: ModelFamily) -> ModelVariant {
         switch family {
@@ -76,6 +80,7 @@ public enum ModelVariant: String, Sendable, Equatable {
         case .qwen4Exp: return .qwen38FlashNext
         case .flint: return .flint40B
         case .inkling2: return .inkling2Mini
+        case .deepseekV41: return .deepseekV41Flash
         }
     }
 }
@@ -492,6 +497,8 @@ public struct ArchConfig: Sendable, Equatable {
     public let int4GroupSize: Int
     /// Inkling 2's loop and attention geometry. `.none` for everything else.
     public let inklingLoop: InklingLoopConfig
+    /// DeepSeek V4.1's attention, Engram and drafter. `.none` for everything else.
+    public let deepseek: DeepSeekConfig
 
     public init(
         hiddenSize: Int,
@@ -537,7 +544,8 @@ public struct ArchConfig: Sendable, Equatable {
         ngramEmbedding: NgramEmbeddingConfig = .none,
         attentionIndexer: AttentionIndexerConfig = .none,
         int4GroupSize: Int = AffineQuantizationDefaults.groupSize,
-        inklingLoop: InklingLoopConfig = .none
+        inklingLoop: InklingLoopConfig = .none,
+        deepseek: DeepSeekConfig = .none
     ) {
         self.hiddenSize = hiddenSize
         self.intermediateSize = intermediateSize
@@ -583,6 +591,7 @@ public struct ArchConfig: Sendable, Equatable {
         self.attentionIndexer = attentionIndexer
         self.int4GroupSize = int4GroupSize
         self.inklingLoop = inklingLoop
+        self.deepseek = deepseek
     }
 
     /// Canonical Gemma 4 26B-A4B baseline, checked against the installed
@@ -1136,6 +1145,44 @@ public struct ArchConfig: Sendable, Equatable {
             logScalingFloor: 8192, logScalingAlpha: 0.1, routeScale: 8,
             gateSoftcap: 4, upSoftcap: 25, paddedVocabSize: 201_024))
 
+    /// DeepSeek V4.1 Flash, from the pinned checkpoint's `config.json`. 40
+    /// layers of 384 experts, 6 per token. The mask marks the 38 layers that
+    /// also read compressed history; the first two see their window only.
+    /// `ropeTheta` is the window layers' base and `fullRopeTheta` the others',
+    /// which also apply YaRN.
+    public static let deepseekV41Flash = ArchConfig(
+        hiddenSize: 5120, intermediateSize: 2304, moeIntermediateSize: 2304,
+        numHeads: 64, numKVHeads: 1, numFullKVHeads: 1, headDim: 512, fullHeadDim: 512,
+        vocabSize: 129_280, slidingWindow: 128, finalLogitSoftcap: 0,
+        ropeTheta: 10_000, fullRopeTheta: 160_000, partialRotaryFactor: 0.125,
+        numLayers: 40, numExperts: 384, topKExperts: 6, tieWordEmbeddings: false,
+        attentionKEqV: true,
+        fullAttentionLayerMask: (0..<40).map { $0 < 2 ? 0 : 1 },
+        hiddenActivation: "silu", family: .deepseekV41, variant: .deepseekV41Flash,
+        feedForwardKind: .mixtureOfExperts, attentionScale: 1 / Double(512).squareRoot(),
+        embeddingScaledBySqrtHidden: false, routerScaled: false, ffnSandwichNorms: false,
+        sharedExpertGated: false, attentionSinks: true,
+        yarnRope: YaRNRopeConfig(originalContextLength: 65_536, scalingFactor: 16,
+                                 betaFast: 32, betaSlow: 1),
+        swigluLimit: 10,
+        deepseek: DeepSeekConfig(
+            compressRatios: (0..<40).map { $0 < 2 ? 0 : ($0 < 20 ? 2 : 1) },
+            kvSourceLayers: [2, 8, 14, 20],
+            indexSourceLayers: [2, 8, 14, 20, 24, 28, 32, 36],
+            ropeHeadDim: 64, queryRank: 1280, outputRank: 1024, outputGroups: 8,
+            compressRopeTheta: 160_000, indexHeads: 32, indexHeadDim: 128, indexTopK: 512,
+            candidateSourceLayer: 20, candidateTopBlocks: 2048, candidateBlockSize: 8,
+            streams: 4, sinkhornIterations: 20, hyperEpsilon: 1e-6, normEpsilon: 1e-20,
+            routedScale: 1.5, engramLayers: [1, 14], engramRows: [384_006_168, 384_016_682],
+            engramMaxNgram: 4, engramVocabBase: 16_000_000, engramHeads: 8, engramHeadDim: 256,
+            engramPadToken: 2, engramCompressedVocab: 99_092,
+            engramMultipliers: [
+                [76_632_096_046_245, 4_839_876_093_313, 35_959_672_319_349, 73_987_337_458_391],
+                [67_716_810_739_261, 51_510_806_800_915, 30_921_347_202_721, 82_619_226_485_591],
+            ],
+            draftLayers: 3, draftBlock: 5, draftNoiseToken: 128_799,
+            draftTargetLayers: [37, 38, 39], draftMarkovRank: 256, draftExperts: 128, draftTopK: 3))
+
     /// Variant registry used by both v1.1 manifests and the legacy-family
     /// resolver. Family alone is intentionally not a registry key because
     /// multiple checkpoints can share prompt behavior without sharing shapes.
@@ -1160,6 +1207,7 @@ public struct ArchConfig: Sendable, Equatable {
         .qwen38FlashNext: .qwen38FlashNext,
         .qwen4_35B_A3B: .qwen4_35B_A3B,
         .inkling2Mini: .inkling2Mini,
+        .deepseekV41Flash: .deepseekV41Flash,
     ]
 #if TUFF_ENGINE_GEMMA
         return all.filter { $0.value.family == .gemma4 }
@@ -1173,6 +1221,8 @@ public struct ArchConfig: Sendable, Equatable {
         return all.filter { $0.value.family == .flint }
 #elseif TUFF_ENGINE_INKLING
         return all.filter { $0.value.family == .inkling2 }
+#elseif TUFF_ENGINE_DEEPSEEK
+        return all.filter { $0.value.family == .deepseekV41 }
 #else
         return all
 #endif
@@ -1182,8 +1232,8 @@ public struct ArchConfig: Sendable, Equatable {
     /// pipeline specialization. Constant-folding the loop bounds measurably
     /// raises achieved bandwidth on the narrower projections.
     public var decodeInt4GEMVShapes: [(m: Int, n: Int)] {
-        // GPT-OSS and Inkling 2 run their own kernels.
-        if family == .gptOss || family == .inkling2 { return [] }
+        // GPT-OSS, Inkling 2 and DeepSeek V4.1 run their own kernels.
+        if family == .gptOss || family == .inkling2 || family == .deepseekV41 { return [] }
         var shapes: [(m: Int, n: Int)] = []
         if attnOutputGate {
             shapes.append((m: 2 * numHeads * fullHeadDim, n: hiddenSize))
@@ -1239,7 +1289,7 @@ public struct ArchConfig: Sendable, Equatable {
     /// architecture has one, the shared-expert scalar gate).
     public var decodeInt8GEMVShapes: [(m: Int, n: Int)] {
         var shapes: [(m: Int, n: Int)] = []
-        if family == .inkling2 { return shapes }
+        if family == .inkling2 || family == .deepseekV41 { return shapes }
         if feedForwardKind == .mixtureOfExperts {
             shapes.append((m: numExperts, n: hiddenSize))
         }
@@ -1254,7 +1304,7 @@ public struct ArchConfig: Sendable, Equatable {
     public var hasPerLayerInputs: Bool { hiddenSizePerLayerInput > 0 }
     public var hasSharedExpert: Bool {
         feedForwardKind == .dense || family == .gemma4 || family == .qwen36
-            || family == .qwen4Exp || family == .flint
+            || family == .qwen4Exp || family == .flint || family == .deepseekV41
     }
     /// Whether norm weights are stored centered at zero and applied as
     /// `1 + w`, rather than centered at one and applied as `w`.

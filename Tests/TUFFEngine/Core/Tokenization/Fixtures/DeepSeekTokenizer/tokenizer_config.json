@@ -1,0 +1,8 @@
+{
+ "tokenizer_class": "PreTrainedTokenizerFast",
+ "bos_token": "<｜begin▁of▁sentence｜>",
+ "eos_token": "<｜end▁of▁sentence｜>",
+ "pad_token": "<｜end▁of▁sentence｜>",
+ "unk_token": null,
+ "clean_up_tokenization_spaces": false
+}

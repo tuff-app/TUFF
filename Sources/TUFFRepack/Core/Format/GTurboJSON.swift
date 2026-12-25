@@ -11,6 +11,7 @@ enum GTurboJSON {
 
     static func versionMinor(for plan: RepackPlan) -> Int {
         plan.arch.feedForwardKind == .dense || plan.arch.family == .gptOss
+            || plan.arch.family == .deepseekV41
             ? GTurboFormatV1.featureVersionMinor : versionMinor
     }
 
@@ -143,6 +144,19 @@ enum GTurboJSON {
                     biasType: "none",
                     groupSize: 1)
             }
+            if arch.family == .deepseekV41 {
+                switch name {
+                case "routedExpert":
+                    return GTurboManifestQuantSlotV1(weightBits: 4, scheme: "mxfp4",
+                        scaleType: "UE8M0", biasType: "none", groupSize: 32)
+                case "attention", "sharedExpert":
+                    return GTurboManifestQuantSlotV1(weightBits: 8, scheme: "mxfp8",
+                        scaleType: "UE8M0", biasType: "none", groupSize: 32)
+                default:
+                    return GTurboManifestQuantSlotV1(weightBits: 16, scheme: "bf16",
+                        scaleType: "none", biasType: "none", groupSize: 1)
+                }
+            }
             if arch.family == .inkling2, name == "routedExpert" {
                 // The first format a layer file can hold; layers 20 to 23
                 // carry 8-bit MXFP8 codes, which the layout records per tensor.
@@ -205,7 +219,7 @@ enum GTurboJSON {
             "aneSharedExpert": false,
         ]
         if isDense { flags["denseFFN"] = true }
-        if isGPTOSS { flags["mxfp4Weights"] = true }
+        if isGPTOSS || arch.family == .deepseekV41 { flags["mxfp4Weights"] = true }
         return try GTurboManifestCodec.encode(GTurboManifestV1(
             versionMinor: versionMinor(for: plan),
             flags: flags,

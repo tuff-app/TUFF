@@ -376,6 +376,10 @@ public struct GFTokenizer: @unchecked Sendable {
            Self.specialTokenID(tokenizer, InklingPrompt.endTurnMark) != nil {
             dialect = .inkling
             resolved = try Self.resolveInklingTokens(tokenizer)
+        } else if Self.specialTokenID(tokenizer, DeepSeekPrompt.beginMark) != nil,
+           Self.specialTokenID(tokenizer, DeepSeekPrompt.dsmlMark) != nil {
+            dialect = .deepseek
+            resolved = try Self.resolveDeepSeekTokens(tokenizer)
         } else if Self.specialTokenID(tokenizer, "<|begin_of_text|>") != nil,
            Self.specialTokenID(tokenizer, "<|observation|>") != nil {
             dialect = .flint
@@ -461,6 +465,22 @@ public struct GFTokenizer: @unchecked Sendable {
                 model: try id(InklingPrompt.modelMark), text: try id(InklingPrompt.textMark),
                 thinking: thinking, toolCall: toolCall, endMessage: endMessage, endTurn: endTurn,
                 otherContent: Set(other)))
+    }
+
+    /// A DeepSeek tool block opens and closes with the same `｜DSML｜` token,
+    /// and `DeepSeekAssistantDecoder` tells the two apart. Results are part of
+    /// a user turn. The BOS is written into the rendered prompt.
+    private static func resolveDeepSeekTokens(_ tokenizer: any Tokenizer) throws -> ResolvedSpecialTokens {
+        func id(_ value: String) throws -> Int32 { try requireTokenID(tokenizer, value) }
+        let eos = try id(DeepSeekPrompt.endMark), user = try id(DeepSeekPrompt.userMark)
+        _ = try id(DeepSeekPrompt.systemMark); _ = try id(DeepSeekPrompt.assistantMark)
+        let think = try id(DeepSeekPrompt.thinkMark), endThink = try id(DeepSeekPrompt.endThinkMark)
+        let dsml = try id(DeepSeekPrompt.dsmlMark)
+        return ResolvedSpecialTokens(bosID: try id(DeepSeekPrompt.beginMark), bosPrefixID: nil,
+            eosID: eos, padID: try id("<｜▁pad▁｜>"), endOfTurnID: eos,
+            toolCallStartID: dsml, toolCallEndID: dsml, toolResponseID: dsml, toolResponseEndID: dsml,
+            channelStartID: think, channelEndID: endThink, thinkStartID: think, thinkEndID: endThink,
+            harmonyTokenIDs: nil, stopTokenIDs: [eos, user], vocabSize: 129_280)
     }
 
     private static func resolveFlintTokens(_ tokenizer: any Tokenizer) throws -> ResolvedSpecialTokens {
@@ -678,7 +698,14 @@ public struct GFTokenizer: @unchecked Sendable {
     /// is a no-op for that dialect.
     public func encode(_ text: String, addBOS: Bool = true) -> [Int32] {
         let base = encodingCache.value(for: TokenizerEncodingCache.textKey(text)) {
-            tokenizer.encode(text: text, addSpecialTokens: false).map(Int32.init)
+            // A DeepSeek prompt marks where text that spells a control token
+            // has to be cut, so that it stays text.
+            guard dialect == .deepseek, text.unicodeScalars.contains(DeepSeekPrompt.separator) else {
+                return tokenizer.encode(text: text, addSpecialTokens: false).map(Int32.init)
+            }
+            return text.unicodeScalars.split(separator: DeepSeekPrompt.separator).flatMap {
+                tokenizer.encode(text: String($0), addSpecialTokens: false).map(Int32.init)
+            }
         }
         guard addBOS, let bosPrefixID else { return base }
         return [bosPrefixID] + base
@@ -777,6 +804,10 @@ public struct GFTokenizer: @unchecked Sendable {
         case .inkling:
             return try InklingPrompt.render(messages: messages, tools: [], reasoning: reasoning,
                                             reasoningEffort: reasoningEffort)
+        case .deepseek:
+            return try DeepSeekPrompt.render(messages: messages, tools: [], reasoning: reasoning,
+                                             preserveThinking: preserveThinking,
+                                             reasoningEffort: reasoningEffort)
         }
     }
 
@@ -999,6 +1030,13 @@ public struct GFTokenizer: @unchecked Sendable {
             return encode(try InklingPrompt.render(messages: messages, tools: tools, reasoning: reasoning,
                                                    reasoningEffort: reasoningEffort), addBOS: false)
         }
+        if dialect == .deepseek {
+            // The assistant header belongs to the user turn before it, and a
+            // prompt that ends with an assistant turn has none.
+            return encode(try DeepSeekPrompt.render(
+                messages: messages, tools: tools, reasoning: reasoning,
+                preserveThinking: preserveThinking, reasoningEffort: reasoningEffort), addBOS: false)
+        }
         if dialect == .chatml, rendersQwen4Prompt {
             return encode(try Qwen4Prompt.render(
                 messages: messages, tools: tools, reasoning: reasoning,
@@ -1096,6 +1134,9 @@ public struct GFTokenizer: @unchecked Sendable {
             return [endOfTurnID] + encode(FlintPrompt.safe(content) + "<|assistant|>", addBOS: false)
         case .inkling:
             return [endOfTurnID] + encode(InklingPrompt.userMessage(content), addBOS: false)
+        case .deepseek:
+            return [endOfTurnID] + encode(DeepSeekPrompt.userMessage(content)
+                + DeepSeekPrompt.assistantHeader(reasoning), addBOS: false)
         case .harmony:
             return [eosID] + encode(
                 "\(Self.harmonyStartMark)user<|message|>\(content)<|end|>"
@@ -1240,9 +1281,10 @@ public struct GFTokenizer: @unchecked Sendable {
             // No assistant end marker is rendered before an observation;
             // rebuild rather than assume a potentially incorrect KV boundary.
             throw GFTokenizerError.unsupportedForDialect("Flint tool-result KV continuation")
-        // An Inkling assistant turn ends with its end-of-turn token whatever
-        // it contains, so the tagged path finds the boundary the same way.
-        case .chatml, .minimax, .inkling:
+        // An Inkling or DeepSeek assistant turn ends with its end-of-turn
+        // token whatever it contains, so the tagged path finds the boundary
+        // the same way.
+        case .chatml, .minimax, .inkling, .deepseek:
             return try encodeTaggedToolResultContinuation(
                 cachedMessages: cachedMessages, assistant: assistant,
                 incomingMessages: incomingMessages, tools: tools,

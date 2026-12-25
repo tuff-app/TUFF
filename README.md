@@ -93,6 +93,7 @@ TUFF updates itself. If an update stops it from opening, see
 | Bonsai 2.5 27B Q2 | 8.6 GB | 16 GB | No |
 | Bonsai 2 27B Q2 | 8.6 GB | 16 GB | No |
 | Inkling 2 Mini Q4 | 16.7 GB | 16 GB | No |
+| DeepSeek V4.1 Flash Q4 | 422 GB | 16 GB | No |
 
 Models are grouped under **MoE**, **Dense** and **Legacy**. Each section can be
 collapsed. Qwen 4 35B-A3B is the default model. The four Ornith 1.5 models,

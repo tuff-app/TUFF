@@ -30,6 +30,7 @@ is absent or inconsistent. Source license files remain authoritative.
 | GPT-OSS 120B | [`openai/gpt-oss-120b`](https://huggingface.co/openai/gpt-oss-120b) | `b5c939de8f754692c1647ca79fbf85e8c1e70f8a` | Apache-2.0 |
 | MiniMax M2.7 | [`mlx-community/MiniMax-M2.7-4bit`](https://huggingface.co/mlx-community/MiniMax-M2.7-4bit) | `66d2e5cb7c5cda05251b4625c504af4b034df7ff` | Modified MIT terms linked by the model card |
 | Qwen3.8 Flash Next | [`mlx-community/Qwen3.8-Flash-Next-4bit`](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit/tree/07b5dc6c54600a359b87f1e53e7adf6351c72a2c) | `07b5dc6c54600a359b87f1e53e7adf6351c72a2c` | No license field in the pinned card; the upstream publisher labels the model `qwen-community-1.0` |
+| DeepSeek V4.1 Flash | [`mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp`](https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp/tree/5e2a5e838c9ab26be3567667428da2a04256b116) | `5e2a5e838c9ab26be3567667428da2a04256b116` | MIT |
 
 Google publishes Gemma 4 under the
 [Apache License 2.0](https://ai.google.dev/gemma/apache_2). The GPT-OSS

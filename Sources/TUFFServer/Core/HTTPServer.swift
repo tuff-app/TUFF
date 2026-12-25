@@ -533,7 +533,7 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
                     param: "messages", code: "image_input_unavailable")
             }
             let reasoningMode = request.reasoningEffort?.rawValue
-                ?? (target.dialect == .inkling ? "none" : request.reasoning.rawValue)
+                ?? (target.dialect == .inkling || target.dialect == .deepseek ? "none" : request.reasoning.rawValue)
             let responseID = (api == .messages ? "msg_" : api == .responses ? "resp_" : "chatcmpl-") + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
             let created = Int(Date().timeIntervalSince1970)
             let adapter = api == .chat ? nil : InferenceAdapterWire(api: api, id: responseID, model: modelID, created: created, dialect: target.dialect)

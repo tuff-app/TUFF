@@ -24,6 +24,53 @@ extension WriterCore {
         return groups * to
     }
 
+    /// 32 BF16 values in; 32 E4M3 codes or their one E8M0 exponent out. The
+    /// exponent is the smallest whose range (448 times it) holds the group,
+    /// which is how the publisher chose it.
+    private static func encodeMXFP8InPlace(_ buffer: UnsafeMutableRawPointer, byteCount: Int,
+                                           scales: Bool) throws -> Int {
+        let input = buffer.assumingMemoryBound(to: UInt16.self)
+        let output = buffer.assumingMemoryBound(to: UInt8.self)
+        func inexact() -> RepackError {
+            .configurationInvalid(detail: "a BF16 matrix is not exactly MXFP8, so it cannot be stored as it")
+        }
+        var values = [Float](repeating: 0, count: 32)
+        for group in 0..<(byteCount / 64) {
+            var largest: Float = 0
+            for i in 0..<32 {
+                values[i] = Float(bitPattern: UInt32(UInt16(littleEndian: input[group * 32 + i])) << 16)
+                guard values[i].isFinite else { throw inexact() }
+                largest = max(largest, abs(values[i]))
+            }
+            var exponent = 0
+            if largest > 0 {
+                exponent = Int(largest.exponent) - 8
+                while largest > Float(sign: .plus, exponent: exponent, significand: 448) { exponent += 1 }
+            }
+            guard (-127...127).contains(exponent) else { throw inexact() }
+            if scales {
+                output[group] = UInt8(exponent + 127)
+                continue
+            }
+            for i in 0..<32 {
+                let magnitude = Double(abs(values[i])) * Double(sign: .plus, exponent: -exponent, significand: 1)
+                var code: UInt8 = values[i].sign == .minus ? 0x80 : 0
+                if magnitude > 0 {
+                    // Steps of 1/8 of the leading power of two, or 2^-9 below 2^-6.
+                    let power = max(Int(magnitude.exponent), -6)
+                    let steps = magnitude * Double(sign: .plus, exponent: 3 - power, significand: 1)
+                    guard steps == steps.rounded(), steps < 16 else { throw inexact() }
+                    let whole = Int(steps)
+                    let bits = whole < 8 ? whole : ((power + 7) << 3) | (whole - 8)
+                    guard bits < 0x7F else { throw inexact() }
+                    code |= UInt8(bits)
+                }
+                output[group * 32 + i] = code
+            }
+        }
+        return byteCount / 64 * (scales ? 1 : 32)
+    }
+
     /// Input and output share one bounded tile. Every transform but widening
     /// writes no more bytes than it reads, and quantization loads a complete
     /// group before overwriting any of that group's source values. A caller
@@ -42,6 +89,10 @@ extension WriterCore {
             return widenCodesInPlace(buffer, byteCount: byteCount, from: from, to: to)
         }
         if transform == .fp32ToBF16 { return convertFP32ToBF16InPlace(buffer, byteCount: byteCount) }
+        if transform == .bf16MXFP8Weights || transform == .bf16MXFP8Scales {
+            return try encodeMXFP8InPlace(buffer, byteCount: byteCount,
+                                          scales: transform == .bf16MXFP8Scales)
+        }
         let input = buffer.assumingMemoryBound(to: UInt16.self)
         func bf16(_ value: Float) throws -> UInt16 {
             guard value.isFinite else { throw RepackError.configurationInvalid(detail: "nonfinite quantization input") }

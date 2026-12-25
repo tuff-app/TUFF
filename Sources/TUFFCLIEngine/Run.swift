@@ -290,7 +290,7 @@ public func run(args: Args,
 
         let densePolicy: DenseResidencyPolicy
         if let explicit = args.denseResidencyPolicy { densePolicy = explicit }
-        else if architecture.feedForwardKind == .dense {
+        else if architecture.feedForwardKind == .dense || architecture.family == .deepseekV41 {
             guard let catalog = TUFFModelCatalog.all.first(where: { $0.architecture.id.rawValue == architecture.variant.rawValue }),
                   let selected = AppAutomaticMemoryPlanner.plan(for: AppModelInstallDescriptor(catalog: catalog),
                     on: .current(), profile: .speed, modelDirectory: modelURL, contextTokens: args.maxContext) else {

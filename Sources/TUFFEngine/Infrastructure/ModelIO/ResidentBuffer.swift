@@ -17,7 +17,8 @@ final class ResidentBuffer {
                 fileOffset: UInt64,
                 residentSize: UInt64,
                 device: MTLDevice,
-                fileDescriptor: Int32? = nil) throws {
+                fileDescriptor: Int32? = nil,
+                shared: Bool = false) throws {
         let pageSize = Int(getpagesize())
 
         let fd = fileDescriptor.map { fcntl($0, F_DUPFD_CLOEXEC, 0) }
@@ -46,7 +47,7 @@ final class ResidentBuffer {
             throw ModelError.indexCorrupt(detail: "resident mapping exceeds addressable memory")
         }
         let mappedLen = sliceShift + Int(residentSize)
-        let mapped = mmap(nil, mappedLen, PROT_READ, MAP_PRIVATE,
+        let mapped = mmap(nil, mappedLen, PROT_READ, shared ? MAP_SHARED : MAP_PRIVATE,
                           fd, off_t(alignedOffset))
         if mapped == MAP_FAILED {
             throw ModelError.posixFailed(call: "mmap", errno: errno)
@@ -148,6 +149,8 @@ final class ResidentBufferSet {
          device: MTLDevice,
          fileDescriptor: Int32? = nil,
          denseResidency: DenseResidencyPolicy = .resident,
+         splitsRegions: Bool = false,
+         keepsResident: Bool = false,
          numLayers: Int = 0) throws {
         let streamedNames: Set<String>
         let selectedResidency: DenseResidencyPolicy
@@ -214,7 +217,8 @@ final class ResidentBufferSet {
                 streamedNames = []
             } else {
                 let storage = try DenseLayerStorage(index: index, residentLayers: layers,
-                    numLayers: numLayers, device: device, fileDescriptor: fileDescriptor)
+                    numLayers: numLayers, device: device, fileDescriptor: fileDescriptor,
+                    readsWholeLayers: keepsResident)
                 denseLayers = storage
                 streamedNames = Set(storage.plan.layers.values.flatMap { $0 }.map(\.name))
             }
@@ -226,7 +230,7 @@ final class ResidentBufferSet {
         // many moderately sized regions. A model too large for that is mapped
         // as one region and left to the kernel's paging; see
         // `shouldSplitRegions`.
-        let split = Self.shouldSplitRegions(
+        let split = splitsRegions || Self.shouldSplitRegions(
             payloadSize: index.header.residentSize,
             physicalMemory: ProcessInfo.processInfo.physicalMemory)
         let plans = try Self.planRegions(
@@ -248,14 +252,29 @@ final class ResidentBufferSet {
                 fileOffset: plan.fileOffset,
                 residentSize: plan.size,
                 device: device,
-                fileDescriptor: fileDescriptor))
+                fileDescriptor: fileDescriptor,
+                shared: keepsResident))
             for name in plan.tensorNames {
                 lookup[name] = regionIndex
             }
         }
         self.buffers = opened
         self.regionByTensorName = lookup
+        if keepsResident {
+            let set = try device.makeResidencySet(descriptor: MTLResidencySetDescriptor())
+            let embedding = lookup["language_model.model.embed_tokens.weight"]
+            for (index, region) in opened.enumerated() where index != embedding { set.addAllocation(region.buffer) }
+            if let denseLayers { set.addAllocation(denseLayers.buffer) }
+            set.commit()
+            set.requestResidency()
+            residency = set
+        } else { residency = nil }
     }
+
+    /// The weights to keep wired. macOS lets go of a set a second or so after
+    /// its last use, so a runner attaches it to its command queue.
+    let residency: MTLResidencySet?
+    deinit { residency?.endResidency() }
 
     func resolve(tensorName: String) throws -> ResolvedEntry {
         if let resolved = denseLayers?.resolve(tensorName) { return resolved }
