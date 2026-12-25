@@ -90,19 +90,48 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     let maxContext: Int
     /// Token rows one forward pass can hold.
     private let rowCapacity: Int
-    /// Scores one dispatch may write, in floats.
-    private let scoreCapacity: Int
+    /// Decoding has its own scratch, and a prompt's lives as long as the
+    /// prompt: binding a buffer wires all of it, and 2,048 rows take 1.6 GB
+    /// that the weights every token needs can use.
+    private let rowScratch: DeepSeekScratch
+    /// The one the current pass uses.
+    private var scratch: DeepSeekScratch
 
-    // FP32 scratch, `rowCapacity` rows each.
-    private let stream, mixes, attentionMix, mlpMix, input, normed, rounded, output: MTLBuffer
-    private let queryLow, query, attended, keyValue, outputLow, pooledRow, pooledScore: MTLBuffer
-    private let indexQuery, indexWeight, routerScores: MTLBuffer
-    private let gathered, gate, up, activation, down: MTLBuffer
-    private let engramRows: [MTLBuffer]
-    private let windowTable, pooledTable, groupTable: MTLBuffer
-    private let scores, selected, slots, pairRow, pairWeight: MTLBuffer
-    /// FP16 inputs of the batched products, and the grouped product's output.
-    private let halfInput, groupedOutput: MTLBuffer
+    private var scoreCapacity: Int { scratch.scoreCapacity }
+    private var stream: MTLBuffer { scratch.stream }
+    private var mixes: MTLBuffer { scratch.mixes }
+    private var attentionMix: MTLBuffer { scratch.attentionMix }
+    private var mlpMix: MTLBuffer { scratch.mlpMix }
+    private var input: MTLBuffer { scratch.input }
+    private var normed: MTLBuffer { scratch.normed }
+    private var rounded: MTLBuffer { scratch.rounded }
+    private var output: MTLBuffer { scratch.output }
+    private var queryLow: MTLBuffer { scratch.queryLow }
+    private var query: MTLBuffer { scratch.query }
+    private var attended: MTLBuffer { scratch.attended }
+    private var keyValue: MTLBuffer { scratch.keyValue }
+    private var outputLow: MTLBuffer { scratch.outputLow }
+    private var pooledRow: MTLBuffer { scratch.pooledRow }
+    private var pooledScore: MTLBuffer { scratch.pooledScore }
+    private var indexQuery: MTLBuffer { scratch.indexQuery }
+    private var indexWeight: MTLBuffer { scratch.indexWeight }
+    private var routerScores: MTLBuffer { scratch.routerScores }
+    private var gathered: MTLBuffer { scratch.gathered }
+    private var gate: MTLBuffer { scratch.gate }
+    private var up: MTLBuffer { scratch.up }
+    private var activation: MTLBuffer { scratch.activation }
+    private var down: MTLBuffer { scratch.down }
+    private var engramRows: [MTLBuffer] { scratch.engramRows }
+    private var windowTable: MTLBuffer { scratch.windowTable }
+    private var pooledTable: MTLBuffer { scratch.pooledTable }
+    private var groupTable: MTLBuffer { scratch.groupTable }
+    private var scores: MTLBuffer { scratch.scores }
+    private var selected: MTLBuffer { scratch.selected }
+    private var slots: MTLBuffer { scratch.slots }
+    private var pairRow: MTLBuffer { scratch.pairRow }
+    private var pairWeight: MTLBuffer { scratch.pairWeight }
+    private var halfInput: MTLBuffer { scratch.halfInput }
+    private var groupedOutput: MTLBuffer { scratch.groupedOutput }
 
     /// Work and expert reads the current layer has started and not finished.
     private var inFlight: [MTLCommandBuffer] = []
@@ -253,53 +282,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             model: model, device: device,
             capacity: max(DeepSeekConfig.minimumSharedExperts(topK: config.topKExperts), model.effectiveExpertCacheSlotCount)) : nil
 
-        func buffer(_ count: Int, _ label: String, stride: Int = 4) throws -> MTLBuffer {
-            guard let buffer = device.makeBuffer(length: max(4, count) * stride, options: .storageModeShared) else {
-                throw ModelError.residentBufferWrapFailed
-            }
-            buffer.label = "deepseek." + label
-            return buffer
-        }
-        let rows = rowCapacity
-        let coefficients = deepseek.streams * (deepseek.streams + 2)
-        let pooled = deepseek.kvSourceLayers.isEmpty ? 0 : deepseek.indexTopK
-        scoreCapacity = max(heads * (config.slidingWindow + pooled), maxContext, 8 << 20)
-        stream = try buffer(rows * deepseek.streams * hidden, "stream")
-        mixes = try buffer(rows * (coefficients + 1), "mixes")
-        attentionMix = try buffer(rows * coefficients, "attentionMix")
-        mlpMix = try buffer(rows * coefficients, "mlpMix")
-        input = try buffer(rows * hidden, "input")
-        normed = try buffer(rows * hidden, "normed")
-        rounded = try buffer(rows * hidden, "rounded")
-        output = try buffer(rows * hidden, "output")
-        queryLow = try buffer(rows * deepseek.queryRank, "queryLow")
-        // Also holds an Engram layer's keys and value, before the query is needed.
-        query = try buffer(rows * max(heads * headDim, (deepseek.streams + 1) * hidden), "query")
-        attended = try buffer(rows * heads * headDim, "attended")
-        keyValue = try buffer(rows * headDim, "keyValue")
-        outputLow = try buffer(rows * lowWidth, "outputLow")
-        pooledRow = try buffer(rows * headDim, "pooledRow")
-        pooledScore = try buffer(rows * headDim, "pooledScore")
-        indexQuery = try buffer(rows * deepseek.indexHeads * deepseek.indexHeadDim, "indexQuery")
-        indexWeight = try buffer(rows * max(deepseek.indexHeads, deepseek.indexHeadDim), "indexWeight")
-        routerScores = try buffer(rows * config.numExperts, "routerScores")
-        gathered = try buffer(rows * hidden, "gathered")
-        gate = try buffer(rows * intermediate, "gate")
-        up = try buffer(rows * intermediate, "up")
-        activation = try buffer(rows * intermediate, "activation")
-        down = try buffer(rows * hidden, "down")
-        engramRows = try deepseek.engramLayers.map { try buffer(rows * engramWidth, "engram.\($0)") }
-        windowTable = try buffer(rows * deepseek.ropeHeadDim, "windowTable")
-        pooledTable = try buffer(rows * deepseek.ropeHeadDim, "pooledTable")
-        groupTable = try buffer(rows * deepseek.ropeHeadDim, "groupTable")
-        scores = try buffer(scoreCapacity, "scores")
-        selected = try buffer(rows * pooled, "selected")
-        slots = try buffer(rows * (config.slidingWindow + pooled), "slots")
-        pairRow = try buffer(rows * config.topKExperts, "pairRow")
-        pairWeight = try buffer(rows * config.topKExperts, "pairWeight")
-        let batchedRows = batched == nil ? 0 : rows
-        halfInput = try buffer(batchedRows * max(tiles ? heads * headDim : 0, engramWidth, hidden), "halfInput", stride: 2)
-        groupedOutput = try buffer(batchedRows * lowWidth, "groupedOutput")
+        rowScratch = try DeepSeekScratch(device: device, config: config, rows: 1, maxContext: maxContext, batched: false)
+        scratch = rowScratch
         if let residency = model.residentBuffers.residency { context.queue.addResidencySet(residency) }
     }
 
@@ -406,9 +390,16 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         guard tokens.count <= maxContext - startPosition else {
             throw PrefillError.chunkedUnsupported("DeepSeek prefill exceeds maxContext \(maxContext)")
         }
+        let all = Array(tokens), rows = min(rowCapacity, all.count)
+        if rows > 1 {
+            scratch = try DeepSeekScratch(device: context.device, config: config, rows: rows,
+                                          maxContext: maxContext, batched: batched != nil)
+        }
         prefillClock.active = true
-        defer { prefillClock.active = false }
-        let all = Array(tokens)
+        defer {
+            prefillClock.active = false
+            scratch = rowScratch
+        }
         var done = 0
         while done < all.count {
             try Task.checkCancellation()
@@ -629,6 +620,9 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                                                       count: rows * deepseek.streams * config.hiddenSize))
             }
         }
+        // The next pass starts with the first layers again.
+        if !inFlight.isEmpty { totalCb2Nanos &+= try settle() }
+        model.residentBuffers.finishDenseLayer(config.numLayers - 1)
         guard emitHead else {
             totalCb2Nanos &+= try commitAndWait(pass)
             return
@@ -649,9 +643,15 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         var pass = start
         let views = layers[layer], hidden = config.hiddenSize
         if model.stagesDenseLayers {
-            // The staging buffer still holds the layer before, whose shared
-            // expert may be running. `pass` only reads routed experts.
+            // `pass` only reads routed experts, so what is in flight is all
+            // that reads the layer before.
             if !inFlight.isEmpty { totalCb2Nanos &+= try settle() }
+            if layer > 0 { model.residentBuffers.finishDenseLayer(layer - 1) }
+            // The routed experts can run while this layer's weights arrive.
+            if !model.residentBuffers.denseLayerIsReady(layer) {
+                commit(pass)
+                pass = try InklingPass(context.queue)
+            }
             let began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             try model.prepareDenseLayer(layer)
             totalIoNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began
@@ -968,6 +968,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                     throw error
                 }
                 held.append(arrived)
+                model.residentBuffers.finishDenseLayer(layer)
                 if index + 1 < batches.count {
                     try Task.checkCancellation()
                     reading = try pool.begin(layer: layer, experts: batches[index + 1].map(\.expert))

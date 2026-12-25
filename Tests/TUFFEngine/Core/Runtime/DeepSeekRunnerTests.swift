@@ -36,11 +36,11 @@ import TUFFValidationSupport
         let model: Model
         let logits: MTLBuffer
 
-        init() throws {
+        init(denseResidency: DenseResidencyPolicy = .resident) throws {
             directory = try DeepSeekToySynthetic.write()
             context = try MetalContext()
             model = try Model.load(directoryURL: directory, device: context.device,
-                                   expecting: DeepSeekToySynthetic.config)
+                                   expecting: DeepSeekToySynthetic.config, denseResidency: denseResidency)
             logits = context.device.makeBuffer(length: 128, options: .storageModeShared)!
         }
         deinit { try? FileManager.default.removeItem(at: directory) }
@@ -95,6 +95,28 @@ import TUFFValidationSupport
                 #expect(try await toy.read(blocks, start..<end) == expected[end - 1], "\(start)..<\(end)")
             }
         }
+    }
+
+    /// Layers read ahead into shared buffers give the bits resident ones do,
+    /// from one token or block to the next and after a cancelled block.
+    @Test(arguments: [[], [0, 2], Array(1..<DeepSeekToySynthetic.config.numLayers)], [true, false])
+    func streamedLayersGiveTheSameBits(resident: [Int], pool: Bool) async throws {
+        func logits(_ policy: DenseResidencyPolicy) async throws -> [[Float]] {
+            let toy = try Toy(denseResidency: policy)
+            #expect(toy.model.stagesDenseLayers == (policy != .resident))
+            let runner = try toy.runner(pool: pool)
+            var all = [try await toy.read(runner, 0..<20)]
+            for position in 20..<24 { all.append(try await toy.step(runner, position)) }
+            let task = Task { _ = try await toy.read(runner, 24..<50) }
+            runner.afterLayer = { layer, _ in if layer == 3 { task.cancel() } }
+            _ = try? await task.value
+            runner.afterLayer = nil
+            all.append(try await toy.read(runner, 24..<50))
+            for position in 50..<54 { all.append(try await toy.step(runner, position)) }
+            return all
+        }
+        let streamed = try await logits(.bounded(residentLayers: Set(resident)))
+        #expect(streamed == (try await logits(.resident)))
     }
 
     @Test(arguments: [32, 128]) func batchedBlocksMatchThePublisher(block: Int) async throws {
