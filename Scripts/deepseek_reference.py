@@ -10,7 +10,7 @@ That makes it slow and small: the released model runs in a few GB.
 TOKENS.json holds {"tokens": [...], "positions": [...]}; OUT.json gets the ten
 largest logits at those positions, or all of them for the toy. `--toy` uses
 the test model's shape (DeepSeekToySynthetic) instead of the released one, and
-`--layers DIR` also saves the four streams after every layer.
+`--layers DIR` also saves the four streams and their mix after every layer.
 """
 import argparse, json, os, struct, sys, types
 
@@ -295,6 +295,8 @@ def main():
             if options.layers:
                 os.makedirs(options.layers, exist_ok=True)
                 output[0][0].float().numpy().tofile(os.path.join(options.layers, f"{number}.f32"))
+                # The next block's input is folded with these.
+                output[1][0].float().numpy().tofile(os.path.join(options.layers, f"{number}.mix.f32"))
         layer.register_forward_hook(hook)
     with torch.inference_mode():
         _, logits, _ = net(torch.tensor([tokens]), 0)

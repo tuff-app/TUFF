@@ -94,7 +94,9 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     private let scoreCapacity: Int
 
     // FP32 scratch, `rowCapacity` rows each.
-    private let stream, mixes, attentionMix, mlpMix, input, normed, rounded, output: MTLBuffer
+    private let stream, mixes, attentionMix, input, normed, rounded, output: MTLBuffer
+    /// Internal for tests, which give a layer the publisher's own input.
+    let mlpMix: MTLBuffer
     private let queryLow, query, attended, keyValue, outputLow, pooledRow, pooledScore: MTLBuffer
     private let indexQuery, indexWeight, routerScores: MTLBuffer
     private let gathered, gate, up, activation, down: MTLBuffer

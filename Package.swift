@@ -309,6 +309,7 @@ let package = Package(
                 .copy("Runtime/Vision/Fixtures/images"),
                 .copy("Kernels/Fixtures/qwen4exp"),
                 .copy("Runtime/Fixtures/deepseek_toy_reference.json"),
+                .copy("Runtime/Fixtures/deepseek_reference.json"),
             ]
         ),
         .testTarget(
