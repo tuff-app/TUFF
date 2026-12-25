@@ -95,7 +95,6 @@ final class DeepSeekExpertPool: @unchecked Sendable {
     /// Guards the slots and the stream, which the GPU's completion handlers
     /// and the reads also change.
     private let state = NSCondition()
-    private var stream: Stream?
     private let queue = OperationQueue()
     private let metricsLock = NSLock()
     private var metrics = ExpertReadMetrics()
@@ -284,7 +283,6 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         dropGuesses(except: nil)
         // Dropped guesses may still be writing. They do not need `state`.
         for slot in slots { slot.read?.group.wait() }
-        self.stream = stream
         metricsLock.lock()
         metrics.demandRequests += UInt64(experts.count)
         metricsLock.unlock()
@@ -320,7 +318,6 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         stream.stopped = true
         while stream.partsLeft.contains(where: { $0 > 0 }) { state.wait() }
         letGo(stream, stream.slots.indices)
-        if self.stream === stream { self.stream = nil }
     }
 
     /// `state` is held.

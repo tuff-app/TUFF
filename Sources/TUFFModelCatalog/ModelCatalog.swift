@@ -1569,7 +1569,7 @@ public enum TUFFModelCatalog {
             manifestModelID: "mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp",
             approximateDownloadBytes: 423_100_000_000, installedBytes: 421_800_000_000, reserveBytes: 10 * oneGiB),
         hardware: .init(minimumUnifiedMemoryBytes: 16 * oneGiB),
-        memory: .init(qualifiedDefaultWorkingSetBytes: 11_900_000_000,
+        memory: .init(qualifiedDefaultWorkingSetBytes: 10_300_000_000,
             expertCacheBytesPerSlot: 18_808_832,
             kvCache: .init(fullAttentionBytesPerToken: 3_200)),
         qualification: .qualified,
