@@ -51,6 +51,10 @@ public struct MTPBlockPolicy: Sendable, Equatable {
 
     static let warmupScalarSteps = 2
     static let roundsBeforeJudging = 3
+    /// The same for a head that drafts by confidence, declined drafts
+    /// included. These cost little, and the first few say little: two of them
+    /// after one good round would stop a head that pays.
+    static let draftsBeforeJudging = 8
     static let firstPauseTokens = 32
     static let longestPauseTokens = 512
     /// Decode steps per baseline probe, and rounds between probes. While MTP
@@ -248,7 +252,7 @@ public struct MTPBlockPolicy: Sendable, Equatable {
         recentTokens = recentTokens * 0.9 + Double(tokens)
         rounds += 1
         guard mode == .auto else { return }
-        if rounds >= Self.roundsBeforeJudging, let cost = nanosPerToken(), let scalarNanos, cost > scalarNanos {
+        if let cost = nanosPerToken(), let scalarNanos, cost > scalarNanos {
             pause()
             return
         }
@@ -275,8 +279,9 @@ public struct MTPBlockPolicy: Sendable, Equatable {
         return ranked.sorted { $0.nanosPerToken < $1.nanosPerToken }
     }
 
+    /// Nil until there is enough to judge by.
     private func nanosPerToken() -> Double? {
-        if byConfidence { return recentTokens > 0 ? recentNanos / recentTokens : nil }
+        if byConfidence { return rounds >= Self.draftsBeforeJudging ? recentNanos / recentTokens : nil }
         return rankedSizes().first?.nanosPerToken
     }
 

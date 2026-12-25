@@ -47,18 +47,29 @@ import Testing
         }
         #expect(winning.pauses == 0 && winning.block == 3)
 
+        // Two declined drafts after a good round are not enough to judge by.
+        var early = policy()
+        early.recordRound(block: 3, nanos: 290, committed: 3)
+        for _ in 0..<2 {
+            early.recordDeclined(nanos: 20)
+            early.recordScalar(nanos: 100)
+        }
+        while !early.isEnabled { early.recordScalar(nanos: 100) }
+        #expect(early.pauses == 0)
+
         // Declined drafts alone cost time and win nothing.
         var losing = policy()
-        for _ in 0..<3 {
-            #expect(losing.isEnabled)
+        for _ in 0..<MTPBlockPolicy.draftsBeforeJudging {
+            while !losing.isEnabled { losing.recordScalar(nanos: 100) }
+            #expect(losing.pauses == 0)
             losing.recordDeclined(nanos: 20)
-            losing.recordScalar(nanos: 100)
         }
         #expect(losing.pauses == 1 && !losing.isEnabled && losing.allowsLookupOnly)
-        // The step after the last declined draft counts toward the pause.
-        for _ in 0..<31 { losing.recordScalar(nanos: 100) }
+        for _ in 0..<MTPBlockPolicy.firstPauseTokens { losing.recordScalar(nanos: 100) }
         #expect(losing.isEnabled)
-        for _ in 0..<3 { losing.recordRound(block: 4, nanos: 300, committed: 2) }
+        for _ in 0..<MTPBlockPolicy.draftsBeforeJudging {
+            losing.recordRound(block: 4, nanos: 300, committed: 2)
+        }
         #expect(losing.pauses == 2)
         // The next reply finishes the pause first.
         let next = MTPBlockPolicy(mode: .auto, maximumBlock: 6, byConfidence: true, memory: losing.memory)
