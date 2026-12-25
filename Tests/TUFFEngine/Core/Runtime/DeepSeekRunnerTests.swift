@@ -425,4 +425,15 @@ import TUFFValidationSupport
         #expect(guessed.kvBackedTokenIDs == expected)
         #expect(guessed.speculative.acceptedTokens > 0 && guessed.speculative.rejectedTokens > 0)
     }
+
+    /// Releasing the previous layer's expert batches before guessing keeps
+    /// multi-row verification read-ahead active even when the pool is full.
+    @Test func checkedBlockReleasesPreviousLayerBeforeGuessing() async throws {
+        let toy = try Toy(), tokens = DeepSeekToySynthetic.tokens
+        let runner = try toy.runner(pool: true)
+        _ = try await Self.check(runner, toy, Array(tokens[0..<8]), at: 0)
+        try await runner.commitSpeculativePrefix(8)
+        let stats = runner.lookaheadStats
+        #expect(stats.readsIssued > 4, "expected read-ahead across multiple layers, got \(stats.readsIssued)")
+    }
 }

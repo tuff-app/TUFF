@@ -68,4 +68,34 @@ import TUFFModelMetadata
         }
         #expect(try Data(contentsOf: receipt) == before)
     }
+    @Test func customDeepSeekCheckpointUsesSharedPoolAndAllowsMissingChatTemplate() throws {
+        let custom = AppCustomCheckpoint(
+            id: "custom-00000000-0000-0000-0000-000000000002",
+            name: "DeepSeek V4.1 Flash 1017",
+            sourcePath: "/tmp/deepseek-1017.gturbo",
+            templateID: .deepseekV41Flash,
+            sourceIndexSHA256: String(repeating: "c", count: 64),
+            manifestSHA256: String(repeating: "d", count: 64),
+            installedBytes: 421_800_000_000)
+        let descriptor = custom.descriptor
+        #expect(descriptor.family == .deepseekV41)
+        #expect(descriptor.chatDialect == .deepseek)
+        #expect(descriptor.usesExpertCache)
+        #expect(descriptor.usefulExpertCacheSlotCounts.contains(512))
+        #expect(!descriptor.supportsImageInput)
+        let layout = try #require(AppAutomaticMemoryPlanner.predictedLayout(
+            for: AppModelInstallDescriptor(catalog: TUFFModelCatalog.deepseekV41Flash)))
+        let plan16 = try #require(AppAutomaticMemoryPlanner.plan(
+            for: descriptor,
+            on: .init(unifiedMemoryBytes: 16 << 30, macOSMajorVersion: 26, appleSiliconGeneration: 2),
+            layoutSummary: layout))
+        #expect(plan16.expertCacheSlots == 16)
+        #expect(plan16.residentLayerCount == 40)
+        let plan32 = try #require(AppAutomaticMemoryPlanner.plan(
+            for: descriptor,
+            on: .init(unifiedMemoryBytes: 32 << 30, macOSMajorVersion: 26, appleSiliconGeneration: 2),
+            layoutSummary: layout))
+        #expect(plan32.expertCacheSlots == 512)
+        #expect(plan32.residentLayerCount == 40)
+    }
 }

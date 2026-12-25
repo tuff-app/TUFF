@@ -532,6 +532,10 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             do { try checkCommandBufferError(commandBuffer) } catch { if failure == nil { failure = error } }
             if let guess, commandBuffer === guess.commandBuffer {
                 self.guess = nil
+                // Every command buffer that read the previous layer's experts
+                // has now completed, so free those slots before guessing needs them.
+                for batch in held { pool?.release(batch) }
+                held.removeAll()
                 if failure == nil {
                     let scores = scratch.guessScores.contents().assumingMemoryBound(to: Float.self)
                     let routed = (0..<guess.rows).map {
