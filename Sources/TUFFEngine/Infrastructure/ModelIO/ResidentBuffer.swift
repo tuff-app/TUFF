@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import Metal
+import Synchronization
 
 /// One `mmap`'d window of `model_weights.bin`, wrapped in an `MTLBuffer`.
 final class ResidentBuffer {
@@ -84,6 +85,36 @@ final class ResidentBuffer {
         self.fileOffset = fileOffset
         self.residentSize = residentSize
         self.mappedLength = mappedLen
+    }
+
+    private var mapping: UnsafeMutableRawPointer {
+        buffer.contents() - Int(fileOffset % UInt64(getpagesize()))
+    }
+
+    /// Frees the memory behind the buffer. Whatever is read from it later
+    /// comes from the file again. Only for a shared mapping, which cannot hold
+    /// anything the file does not.
+    func dropPages() {
+        // Pages that are still wired stay until the system wants them.
+        _ = msync(mapping, mappedLength, MS_INVALIDATE)
+    }
+
+    /// Reads the whole buffer into memory, several parts at a time: one fault
+    /// after another leaves most of the SSD idle.
+    func loadPages() {
+        let part = 4 << 20, page = Int(getpagesize())
+        nonisolated(unsafe) let base = mapping
+        // Keeps the compiler from dropping the loads.
+        let total = Atomic<UInt8>(0)
+        DispatchQueue.concurrentPerform(iterations: (mappedLength + part - 1) / part) { index in
+            let start = index * part, count = min(part, mappedLength - start)
+            _ = posix_madvise(base + start, count, POSIX_MADV_WILLNEED)
+            var sum: UInt8 = 0
+            for offset in stride(from: start, to: start + count, by: page) {
+                sum &+= base.load(fromByteOffset: offset, as: UInt8.self)
+            }
+            total.wrappingAdd(sum, ordering: .relaxed)
+        }
     }
 }
 
@@ -277,6 +308,27 @@ final class ResidentBufferSet {
     /// its last use, so a runner attaches it to its command queue.
     let residency: MTLResidencySet?
     deinit { residency?.endResidency() }
+
+    /// Frees the memory of a tensor that nothing will read for a while, and
+    /// returns how many bytes that is. 0, and nothing happens, if the weights
+    /// are not kept resident or the tensor shares its region with others.
+    func lend(tensorName: String) -> Int {
+        guard let residency, let region = regionByTensorName[tensorName],
+              regionByTensorName.values.count(where: { $0 == region }) == 1 else { return 0 }
+        residency.removeAllocation(buffers[region].buffer)
+        residency.commit()
+        buffers[region].dropPages()
+        return buffers[region].mappedLength
+    }
+
+    /// Reads a lent tensor again and keeps it resident as before.
+    func takeBack(tensorName: String) {
+        guard let residency, let region = regionByTensorName[tensorName] else { return }
+        buffers[region].loadPages()
+        residency.addAllocation(buffers[region].buffer)
+        residency.commit()
+        residency.requestResidency()
+    }
 
     func resolve(tensorName: String) throws -> ResolvedEntry {
         if let resolved = denseLayers?.resolve(tensorName) { return resolved }

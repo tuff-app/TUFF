@@ -151,6 +151,44 @@ import Darwin
         }
     }
 
+    /// A tensor with a region to itself can be let go and read again. One that
+    /// shares its region is kept.
+    @Test func lentTensorsComeBackUnchanged() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gturbo-resident-lent-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let start = 137, large = Int(ResidentBufferSet.preferredRegionBytes) + 5_000
+        #expect(FileManager.default.createFile(atPath: url.path, contents: nil))
+        let file = try FileHandle(forWritingTo: url)
+        let marks = [start, start + large / 2, start + large - 1, start + large, start + large + 99]
+        try file.truncate(atOffset: UInt64(start + large + 100))
+        for (value, offset) in marks.enumerated() {
+            try file.seek(toOffset: UInt64(offset))
+            try file.write(contentsOf: Data([UInt8(value + 1)]))
+        }
+        try file.close()
+
+        let entries = [Self.entry("large", weights: (UInt64(start), UInt64(large))),
+                       Self.entry("a", weights: (UInt64(start + large), 50)),
+                       Self.entry("b", weights: (UInt64(start + large + 50), 50))]
+        let set = try ResidentBufferSet(
+            fileURL: url,
+            index: ResidentIndex(header: ResidentIndexHeader(indexSize: UInt64(start), residentSize: UInt64(large + 100),
+                                                             entryCount: 3),
+                                 entries: Dictionary(uniqueKeysWithValues: entries.map { ($0.name, $0) })),
+            device: device, splitsRegions: true, keepsResident: true)
+        #expect(set.lend(tensorName: "a") == 0)
+        let lent = set.lend(tensorName: "large")
+        #expect(lent >= large)
+        set.takeBack(tensorName: "large")
+        for (value, offset) in marks.enumerated() {
+            let view = try set.resolve(tensorName: offset < start + large ? "large" : "a")
+            let byte = view.buffer.contents().load(fromByteOffset: offset - Int(view.regionFileOffset), as: UInt8.self)
+            #expect(byte == UInt8(value + 1), "offset \(offset)")
+        }
+    }
+
     @Test func followsCallerSelectedSymlinkToRegularFile() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let directory = FileManager.default.temporaryDirectory
