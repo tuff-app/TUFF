@@ -34,9 +34,12 @@ final class DeepSeekExpertPool: @unchecked Sendable {
 
     /// One expert on its way into a slot.
     fileprivate final class Read: Sendable {
+        /// Reads are done in about the order they are started.
+        let order: Int
         let group = DispatchGroup()
         let state = Mutex<(failure: Error?, dropped: Bool)>((nil, false))
         var isRunning: Bool { group.wait(timeout: .now()) == .timedOut }
+        init(order: Int) { self.order = order }
     }
 
     private struct Slot {
@@ -69,6 +72,7 @@ final class DeepSeekExpertPool: @unchecked Sendable {
     /// Slots pinned for `guess`.
     private var guessed: [Int] = []
     private var clock = 0
+    private var started = 0
     private let queue = OperationQueue()
     private let metricsLock = NSLock()
     private var metrics = ExpertReadMetrics()
@@ -161,7 +165,8 @@ final class DeepSeekExpertPool: @unchecked Sendable {
     private func start(_ file: LayerFile, layer: Int, expert: Int, slot: Int, guess: Bool) {
         // A dropped guess may still be writing here.
         slots[slot].read?.group.wait()
-        let read = Read()
+        let read = Read(order: started)
+        started += 1
         slots[slot].layer = layer
         slots[slot].expert = expert
         slots[slot].lastUse = clock
@@ -210,17 +215,34 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         metricsLock.lock()
         metrics.demandRequests += UInt64(experts.count)
         metricsLock.unlock()
-        return Batch(layer: layer, experts: experts, slots: chosen, reads: chosen.compactMap { slots[$0].read })
+        return Batch(layer: layer, experts: experts, slots: chosen, reads: chosen.map { slots[$0].read! })
+    }
+
+    func buffer(_ batch: Batch, _ index: Int) -> MTLBuffer { slots[batch.slots[index]].buffer }
+
+    /// Waits until one of the batch's experts at `indices` is here, or its
+    /// read has failed, which `check` finds.
+    func waitForAny(_ batch: Batch, of indices: [Int]) -> Int {
+        if let ready = indices.first(where: { !batch.reads[$0].isRunning }) { return ready }
+        let next = indices.min { batch.reads[$0].order < batch.reads[$1].order }!
+        batch.reads[next].group.wait()
+        return next
+    }
+
+    /// Throws if a read of the batch failed. Waits for all of them.
+    func check(_ batch: Batch) throws {
+        for read in batch.reads { read.group.wait() }
+        guard let failure = batch.reads.lazy.compactMap({ $0.state.withLock { $0.failure } }).first else { return }
+        // What the failed read left behind must not be taken for an expert.
+        for slot in batch.slots { slots[slot].layer = -1 }
+        throw failure
     }
 
     /// Waits for a batch's reads and returns its experts in the order asked for.
     func wait(_ batch: Batch) throws -> [MTLBuffer] {
-        for read in batch.reads { read.group.wait() }
-        if let failure = batch.reads.lazy.compactMap({ $0.state.withLock { $0.failure } }).first {
-            // What the failed read left behind must not be taken for an expert.
-            for slot in batch.slots { slots[slot].layer = -1 }
+        do { try check(batch) } catch {
             release(batch)
-            throw failure
+            throw error
         }
         return batch.slots.map { slots[$0].buffer }
     }

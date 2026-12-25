@@ -58,7 +58,8 @@ final class DeepSeekScratch {
         gate = try buffer(rows * intermediate, "gate")
         up = try buffer(rows * intermediate, "up")
         activation = try buffer(rows * intermediate, "activation")
-        down = try buffer(rows * hidden, "down")
+        // One row keeps each expert's output apart until all of them are there.
+        down = try buffer(max(rows, config.topKExperts) * hidden, "down")
         engramRows = try deepseek.engramLayers.map { try buffer(rows * engramWidth, "engram.\($0)") }
         windowTable = try buffer(rows * deepseek.ropeHeadDim, "windowTable")
         pooledTable = try buffer(rows * deepseek.ropeHeadDim, "pooledTable")

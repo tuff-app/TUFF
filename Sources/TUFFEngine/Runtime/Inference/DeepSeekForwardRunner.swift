@@ -136,6 +136,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     /// Work and expert reads the current layer has started and not finished.
     private var inFlight: [MTLCommandBuffer] = []
     private var held: [DeepSeekExpertPool.Batch] = []
+    /// The last layer whose own weights the GPU is done with.
+    private var finishedLayer = -1
     /// The command buffer that scores a layer's experts ahead of its attention.
     private var guess: (commandBuffer: MTLCommandBuffer, layer: Int)?
     /// The blocks the candidate layer left for the index layers after it, by row.
@@ -467,20 +469,20 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     /// The input has been rounded.
     private func project(_ pass: InklingPass, _ matrix: Matrix, input: MTLBuffer, output: MTLBuffer,
                          outRows: Int, columns: Int, rows: Int) {
-        product(pass, fourBit: false, codes: matrix.codes, scales: matrix.scales, input: input, output: output,
+        product(pass, fourBit: false, codes: matrix.codes, scales: matrix.scales, input: input, output: (output, 0),
                 outRows: outRows, columns: columns, rows: rows)
     }
 
     private func product(_ pass: InklingPass, fourBit: Bool, codes: (MTLBuffer, Int), scales: (MTLBuffer, Int),
-                         input: MTLBuffer, output: MTLBuffer, outRows: Int, columns: Int, rows: Int) {
+                         input: MTLBuffer, output: (MTLBuffer, Int), outRows: Int, columns: Int, rows: Int) {
         if rows > 1, let batched {
             kernels.threads(pass, "ds_to_half", [.buffer(input), .buffer(halfInput)], grid: (rows * columns, 1, 1))
             batched.encode(pass, fourBit: fourBit, codes: codes, scales: scales, x: (halfInput, 0),
-                           y: (output, 0), m: rows, n: outRows, k: columns)
+                           y: output, m: rows, n: outRows, k: columns)
             return
         }
         kernels.groups(pass, fourBit ? "ds_mxfp4_gemv" : "ds_mxfp8_gemv",
-                       [.buffer(codes.0, codes.1), .buffer(scales.0, scales.1), .buffer(input), .buffer(output),
+                       [.buffer(codes.0, codes.1), .buffer(scales.0, scales.1), .buffer(input), .buffer(output.0, output.1),
                         .u32(columns), .u32(outRows)] + (fourBit ? [] : [.u32(outRows)]),
                        grid: (outRows, rows), threads: 32)
     }
@@ -619,6 +621,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         candidates = []
         pooledSlots = 0
         indexed = false
+        finishedLayer = -1
 
         var pass = try InklingPass(context.queue)
         for layer in 0..<config.numLayers {
@@ -633,8 +636,10 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             }
         }
         // The next pass starts with the first layers again.
-        if !inFlight.isEmpty { totalCb2Nanos &+= try settle() }
-        model.residentBuffers.finishDenseLayer(config.numLayers - 1)
+        if finishedLayer != config.numLayers - 1 {
+            totalCb2Nanos &+= try settle()
+            finishDenseLayer(config.numLayers - 1)
+        }
         guard emitHead else {
             totalCb2Nanos &+= try commitAndWait(pass)
             return
@@ -649,6 +654,17 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         totalHeadNanos &+= try commitAndWait(pass)
     }
 
+    private func finishDenseLayer(_ layer: Int) {
+        model.residentBuffers.finishDenseLayer(layer)
+        finishedLayer = layer
+    }
+
+    /// `last` is the last command buffer that reads the layer.
+    private func finishDenseLayer(_ layer: Int, after last: MTLCommandBuffer) {
+        last.waitUntilCompleted()
+        finishDenseLayer(layer)
+    }
+
     /// `pass` already holds the end of the layer before; the returned one holds
     /// this layer's experts and is committed by whatever comes next.
     private func layer(_ layer: Int, rows: Int, startPosition: Int, pass start: InklingPass) async throws -> InklingPass {
@@ -656,9 +672,11 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         let views = layers[layer], hidden = config.hiddenSize
         if model.stagesDenseLayers {
             // `pass` only reads routed experts, so what is in flight is all
-            // that reads the layer before.
-            if !inFlight.isEmpty { totalCb2Nanos &+= try settle() }
-            if layer > 0 { model.residentBuffers.finishDenseLayer(layer - 1) }
+            // that can be reading the layer before.
+            if finishedLayer != layer - 1 {
+                totalCb2Nanos &+= try settle()
+                finishDenseLayer(layer - 1)
+            }
             // The routed experts can run while this layer's weights arrive.
             if !model.residentBuffers.denseLayerIsReady(layer) {
                 commit(pass)
@@ -909,10 +927,10 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
 
     /// Gated product of one expert over `rows` rows of `input`, into `output`.
     private func expert(_ pass: InklingPass, fourBit: Bool, gate gateWeights: Matrix, up upWeights: Matrix,
-                        down downWeights: Matrix, input: MTLBuffer, weights: InklingArgument?, output: MTLBuffer, rows: Int) {
+                        down downWeights: Matrix, input: MTLBuffer, weights: InklingArgument?, output: (MTLBuffer, Int), rows: Int) {
         let hidden = config.hiddenSize, intermediate = config.moeIntermediateSize
         for (matrix, target) in [(gateWeights, gate), (upWeights, up)] {
-            product(pass, fourBit: fourBit, codes: matrix.codes, scales: matrix.scales, input: input, output: target,
+            product(pass, fourBit: fourBit, codes: matrix.codes, scales: matrix.scales, input: input, output: (target, 0),
                     outRows: intermediate, columns: hidden, rows: rows)
         }
         kernels.threads(pass, "ds_expert_activation",
@@ -930,8 +948,9 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         // The shared expert needs no reads, so it runs while the others arrive.
         var pass = try InklingPass(context.queue)
         expert(pass, fourBit: false, gate: views.sharedGate, up: views.sharedUp, down: views.sharedDown,
-               input: rounded, weights: nil, output: output, rows: rows)
+               input: rounded, weights: nil, output: (output, 0), rows: rows)
         commit(pass)
+        let shared = pass.commandBuffer
         pass = try InklingPass(context.queue)
 
         let logits = routerScores.contents().assumingMemoryBound(to: Float.self)
@@ -955,27 +974,59 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             }
         }
 
+        let hidden = config.hiddenSize
+        func routedExpert(_ blob: (MTLBuffer, Int), input: MTLBuffer, start: Int, output: (MTLBuffer, Int), rows: Int) {
+            func matrix(_ codes: Int, _ scales: Int) -> Matrix {
+                Matrix(codes: (blob.0, blob.1 + codes), scales: (blob.0, blob.1 + scales))
+            }
+            expert(pass, fourBit: true, gate: matrix(offsets.gate, offsets.gateScales),
+                   up: matrix(offsets.up, offsets.upScales), down: matrix(offsets.down, offsets.downScales),
+                   input: input, weights: .buffer(pairWeight, start * 4), output: output, rows: rows)
+        }
         func encode(_ batch: ArraySlice<(expert: Int, start: Int, count: Int)>, _ blobs: [(MTLBuffer, Int)]) {
-            let hidden = config.hiddenSize
             for (group, blob) in zip(batch, blobs) {
-                func matrix(_ codes: Int, _ scales: Int) -> Matrix {
-                    Matrix(codes: (blob.0, blob.1 + codes), scales: (blob.0, blob.1 + scales))
-                }
                 let index = InklingArgument.buffer(pairRow, group.start * 4)
                 if rows > 1 {
                     kernels.threads(pass, "ds_gather_rows",
                                     [.buffer(rounded), index, .buffer(gathered), .u32(hidden)],
                                     grid: (hidden, group.count, 1))
                 }
-                expert(pass, fourBit: true, gate: matrix(offsets.gate, offsets.gateScales),
-                       up: matrix(offsets.up, offsets.upScales), down: matrix(offsets.down, offsets.downScales),
-                       input: rows > 1 ? gathered : rounded, weights: .buffer(pairWeight, group.start * 4),
-                       output: down, rows: group.count)
+                routedExpert(blob, input: rows > 1 ? gathered : rounded, start: group.start, output: (down, 0),
+                             rows: group.count)
                 kernels.threads(pass, "ds_scatter_add", [.buffer(down), index, .buffer(output), .u32(hidden)],
                                 grid: (hidden, group.count, 1))
             }
         }
 
+        if let pool, rows == 1 {
+            // Each expert runs as soon as it is here, so the GPU has little
+            // left to do once the last one is. Their outputs are added in the
+            // order of a block's, whichever came first.
+            let reading = try pool.begin(layer: layer, experts: groups.map(\.expert))
+            held.append(reading)
+            var waiting = Array(groups.indices)
+            while !waiting.isEmpty {
+                let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                let index = pool.waitForAny(reading, of: waiting)
+                noteRead(since: start)
+                waiting.removeAll { $0 == index }
+                routedExpert((pool.buffer(reading, index), 0), input: rounded, start: index,
+                             output: (down, index * hidden * 4), rows: 1)
+                if !waiting.isEmpty {
+                    commit(pass)
+                    pass = try InklingPass(context.queue)
+                }
+            }
+            try pool.check(reading)
+            for index in groups.indices {
+                kernels.threads(pass, "ds_scatter_add",
+                                [.buffer(down, index * hidden * 4), .buffer(pairRow, index * 4), .buffer(output),
+                                 .u32(hidden)], grid: (hidden, 1, 1))
+            }
+            if model.stagesDenseLayers { finishDenseLayer(layer, after: shared) }
+            noteReads(pool)
+            return pass
+        }
         if let pool {
             // One batch is read while the one before it is computed.
             let size = pool.capacity / 2
@@ -991,7 +1042,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                     throw error
                 }
                 held.append(arrived)
-                model.residentBuffers.finishDenseLayer(layer)
+                finishDenseLayer(layer)
                 if index + 1 < batches.count {
                     try Task.checkCancellation()
                     reading = try pool.begin(layer: layer, experts: batches[index + 1].map(\.expert))
@@ -1002,11 +1053,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                     pass = try InklingPass(context.queue)
                 }
             }
-            let metrics = pool.readMetrics
-            totalRoutedExpertReads = metrics.demandReads
-            totalRoutedExpertBytes = metrics.demandBytes
-            totalRoutedExpertCacheMisses = metrics.demandReads
-            totalRoutedExpertCacheHits = metrics.demandRequests - metrics.demandReads
+            noteReads(pool)
             return pass
         }
 
@@ -1037,6 +1084,14 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             next += batch.count
         }
         return pass
+    }
+
+    private func noteReads(_ pool: DeepSeekExpertPool) {
+        let metrics = pool.readMetrics
+        totalRoutedExpertReads = metrics.demandReads
+        totalRoutedExpertBytes = metrics.demandBytes
+        totalRoutedExpertCacheMisses = metrics.demandReads
+        totalRoutedExpertCacheHits = metrics.demandRequests - metrics.demandReads
     }
 
     private func noteRead(since start: UInt64) {
