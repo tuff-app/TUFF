@@ -97,7 +97,7 @@ final class DeepSeekMTPHead: @unchecked Sendable {
         embedding = try model.resident(name: "language_model.model.embed_tokens.weight")
         head = try model.resident(name: "language_model.lm_head.weight")
 
-        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC)
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw LoadError.unreadable("\(url.lastPathComponent): errno \(errno)") }
         var keepsFile = false
         defer { if !keepsFile { close(descriptor) } }
@@ -301,8 +301,19 @@ final class DeepSeekMTPHead: @unchecked Sendable {
         static func read<Bits>(_ descriptor: Int32, at offset: Int, count: Int) throws -> [Bits] {
             let bytes = count * MemoryLayout<Bits>.stride
             return try Array(unsafeUninitializedCapacity: count) { target, initialized in
-                guard pread(descriptor, target.baseAddress, bytes, off_t(offset)) == bytes else {
+                guard let base = target.baseAddress else {
+                    if bytes == 0 { initialized = 0; return }
                     throw LoadError.unreadable("read of \(bytes) bytes failed")
+                }
+                let raw = UnsafeMutableRawPointer(base)
+                var done = 0
+                while done < bytes {
+                    let read = pread(descriptor, raw + done, bytes - done, off_t(offset + done))
+                    if read < 0, errno == EINTR { continue }
+                    guard read > 0 else {
+                        throw LoadError.unreadable("read of \(bytes) bytes failed")
+                    }
+                    done += read
                 }
                 initialized = count
             }

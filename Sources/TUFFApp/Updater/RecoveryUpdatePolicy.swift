@@ -8,7 +8,7 @@ public struct TUFFDataVersions: Equatable, Sendable {
     public init(chats: Int, appSettings: Int, backgroundSettings: Int) {
         self.chats = chats; self.appSettings = appSettings; self.backgroundSettings = backgroundSettings
     }
-    public static let current = TUFFDataVersions(chats: 3, appSettings: 7, backgroundSettings: 1)
+    public static let current = TUFFDataVersions(chats: 4, appSettings: 7, backgroundSettings: 1)
 }
 
 public struct RecoveryUpdateMetadata: Equatable, Sendable {
