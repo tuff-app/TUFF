@@ -93,16 +93,18 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     /// Scores one dispatch may write, in floats.
     private let scoreCapacity: Int
 
-    // FP32 scratch, `rowCapacity` rows each.
-    private let stream, mixes, attentionMix, mlpMix, input, normed, rounded, output: MTLBuffer
-    private let queryLow, query, attended, keyValue, outputLow, pooledRow, pooledScore: MTLBuffer
-    private let indexQuery, indexWeight, routerScores: MTLBuffer
-    private let gathered, gate, up, activation, down: MTLBuffer
-    private let engramRows: [MTLBuffer]
-    private let windowTable, pooledTable, groupTable: MTLBuffer
-    private let scores, selected, slots, pairRow, pairWeight: MTLBuffer
+    // FP32 scratch, `scratchRows` rows each. Set by `makeScratch`.
+    private var scratchRows = 0
+    private var stream, mixes, attentionMix, mlpMix, input, normed, rounded, output: MTLBuffer!
+    private var queryLow, query, attended, keyValue, outputLow, pooledRow, pooledScore: MTLBuffer!
+    private var indexQuery, indexWeight, routerScores: MTLBuffer!
+    private var gathered, gate, up, activation, down: MTLBuffer!
+    private var engramRows: [MTLBuffer] = []
+    private var windowTable, pooledTable, groupTable: MTLBuffer!
+    private let scores: MTLBuffer
+    private var selected, slots, pairRow, pairWeight: MTLBuffer!
     /// FP16 inputs of the batched products, and the grouped product's output.
-    private let halfInput, groupedOutput: MTLBuffer
+    private var halfInput, groupedOutput: MTLBuffer!
 
     /// Work and expert reads the current layer has started and not finished.
     private var inFlight: [MTLCommandBuffer] = []
@@ -254,6 +256,32 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             model: model, device: device,
             capacity: max(DeepSeekConfig.minimumSharedExperts(topK: config.topKExperts), model.effectiveExpertCacheSlotCount)) : nil
 
+        let pooled = deepseek.kvSourceLayers.isEmpty ? 0 : deepseek.indexTopK
+        scoreCapacity = max(heads * (config.slidingWindow + pooled), maxContext, 8 << 20)
+        guard let scores = device.makeBuffer(length: scoreCapacity * 4, options: .storageModeShared) else {
+            throw ModelError.residentBufferWrapFailed
+        }
+        scores.label = "deepseek.scores"
+        self.scores = scores
+        try makeScratch(rows: 1)
+        if let residency = model.residentBuffers.residency { context.queue.addResidencySet(residency) }
+    }
+
+    /// Makes the buffers fit a block of `rows`. The whole of a buffer takes
+    /// memory once the GPU has used it, about 0.7 MB a row, so short prompts
+    /// and decode do not keep what a long block needs. No GPU work is pending.
+    private func makeScratch(rows wanted: Int) throws {
+        let smallest = min(32, rowCapacity)
+        var rows = smallest
+        while rows < wanted { rows *= 2 }
+        rows = min(rows, rowCapacity)
+        // The end of a long prompt keeps the buffers of the blocks before it.
+        guard rows > scratchRows || (wanted == 1 && scratchRows > smallest) else { return }
+        let device = context.device, hidden = config.hiddenSize, headDim = config.headDim, heads = config.numHeads
+        let intermediate = config.moeIntermediateSize
+        let engramWidth = deepseek.engramRowsPerToken * deepseek.engramHeadDim
+        let lowWidth = deepseek.outputGroups * deepseek.outputRank
+        scratchRows = 0
         func buffer(_ count: Int, _ label: String, stride: Int = 4) throws -> MTLBuffer {
             guard let buffer = device.makeBuffer(length: max(4, count) * stride, options: .storageModeShared) else {
                 throw ModelError.residentBufferWrapFailed
@@ -261,10 +289,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             buffer.label = "deepseek." + label
             return buffer
         }
-        let rows = rowCapacity
         let coefficients = deepseek.streams * (deepseek.streams + 2)
         let pooled = deepseek.kvSourceLayers.isEmpty ? 0 : deepseek.indexTopK
-        scoreCapacity = max(heads * (config.slidingWindow + pooled), maxContext, 8 << 20)
         stream = try buffer(rows * deepseek.streams * hidden, "stream")
         mixes = try buffer(rows * (coefficients + 1), "mixes")
         attentionMix = try buffer(rows * coefficients, "attentionMix")
@@ -293,15 +319,14 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         windowTable = try buffer(rows * deepseek.ropeHeadDim, "windowTable")
         pooledTable = try buffer(rows * deepseek.ropeHeadDim, "pooledTable")
         groupTable = try buffer(rows * deepseek.ropeHeadDim, "groupTable")
-        scores = try buffer(scoreCapacity, "scores")
         selected = try buffer(rows * pooled, "selected")
         slots = try buffer(rows * (config.slidingWindow + pooled), "slots")
         pairRow = try buffer(rows * config.topKExperts, "pairRow")
         pairWeight = try buffer(rows * config.topKExperts, "pairWeight")
         let batchedRows = batched == nil ? 0 : rows
-        halfInput = try buffer(batchedRows * max(tiles ? heads * headDim : 0, engramWidth, hidden), "halfInput", stride: 2)
+        halfInput = try buffer(batchedRows * max(heads * headDim, engramWidth, hidden), "halfInput", stride: 2)
         groupedOutput = try buffer(batchedRows * lowWidth, "groupedOutput")
-        if let residency = model.residentBuffers.residency { context.queue.addResidencySet(residency) }
+        scratchRows = rows
     }
 
     deinit {
@@ -615,6 +640,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     private func run(tokens: [Int32], startPosition: Int, emitHead: Bool, logits: MTLBuffer) async throws {
         let rows = tokens.count
         try state.ensureCapacity(through: startPosition + rows, queue: context.queue)
+        try makeScratch(rows: rows)
         try prepare(tokens: tokens, startPosition: startPosition)
         candidates = []
         pooledSlots = 0
@@ -696,7 +722,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         var pass = start
         let hidden = config.hiddenSize, headDim = config.headDim, heads = config.numHeads
         let rank = deepseek.queryRank, window = config.slidingWindow, ring = state.ringCapacity
-        let table = views.ratio == 0 ? windowTable : pooledTable
+        let table: MTLBuffer = views.ratio == 0 ? windowTable : pooledTable
         round(pass, normed, into: rounded, width: hidden, rows: rows)
 
         project(pass, views.queryDown, input: rounded, output: queryLow, outRows: rank, columns: hidden, rows: rows)
@@ -800,7 +826,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                             [.buffer(pooling.values), .buffer(pooling.scores), .buffer(pooledRow), .u32(headDim),
                              .u32(ratio), .u32(first), .u32(ring)], grid: (headDim, count, 1))
         }
-        let table = ratio == 1 ? pooledTable : groupTable
+        let table: MTLBuffer = ratio == 1 ? pooledTable : groupTable
         norm(pass, pooledRow, weight: views.norm, width: headDim, rows: count)
         // The key comes from the row before it is rotated.
         dense(pass, views.key, input: pooledRow, output: indexWeight, outRows: keyDim, columns: headDim, rows: count)
@@ -891,7 +917,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     private func expert(_ pass: InklingPass, fourBit: Bool, gate gateWeights: Matrix, up upWeights: Matrix,
                         down downWeights: Matrix, input: MTLBuffer, weights: InklingArgument?, output: MTLBuffer, rows: Int) {
         let hidden = config.hiddenSize, intermediate = config.moeIntermediateSize
-        for (matrix, target) in [(gateWeights, gate), (upWeights, up)] {
+        for (matrix, target) in [(gateWeights, gate), (upWeights, up)] as [(Matrix, MTLBuffer)] {
             product(pass, fourBit: fourBit, codes: matrix.codes, scales: matrix.scales, input: input, output: target,
                     outRows: intermediate, columns: hidden, rows: rows)
         }
