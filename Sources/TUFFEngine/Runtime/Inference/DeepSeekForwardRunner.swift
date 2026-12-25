@@ -136,6 +136,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     /// Work and expert reads the current layer has started and not finished.
     private var inFlight: [MTLCommandBuffer] = []
     private var held: [DeepSeekExpertPool.Batch] = []
+    /// The command buffer that scores a layer's experts ahead of its attention.
+    private var guess: (commandBuffer: MTLCommandBuffer, layer: Int)?
     /// The blocks the candidate layer left for the index layers after it, by row.
     private var candidates: [[Bool]?] = []
     /// Pooled slots of the current index, and whether an index chose them.
@@ -436,6 +438,16 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             if gpu > 0 { totalGPULayerNanos &+= UInt64(gpu * 1e9) }
             totalGPULayerCommandBuffers &+= 1
             do { try checkCommandBufferError(commandBuffer) } catch { if failure == nil { failure = error } }
+            if let guess, commandBuffer === guess.commandBuffer {
+                self.guess = nil
+                if failure == nil {
+                    let scores = scratch.guessScores.contents().assumingMemoryBound(to: Float.self)
+                    do {
+                        try pool?.guess(layer: guess.layer,
+                                        experts: route(scores, bias: layers[guess.layer].routerBias).map(\.expert))
+                    } catch { failure = error }
+                }
+            }
         }
         inFlight.removeAll()
         for batch in held { pool?.release(batch) }
@@ -670,6 +682,17 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         // A block's input is folded with the coefficients of the block before.
         mix(pass, views.attentionMixer, into: attentionMix, rows: rows)
         collapse(pass, mlpMix, rows: rows)
+        if rows == 1, pool != nil {
+            // Attention seldom changes which experts score best, so reading
+            // those can start now instead of leaving the SSD idle until the
+            // router has run. The router still decides what is used.
+            norm(pass, input, weight: views.mlpNorm, into: gathered, width: hidden, rows: 1)
+            dense(pass, views.router, input: gathered, output: scratch.guessScores, outRows: config.numExperts,
+                  columns: hidden, rows: 1)
+            commit(pass)
+            guess = (pass.commandBuffer, layer)
+            pass = try InklingPass(context.queue)
+        }
         norm(pass, input, weight: views.attentionNorm, into: normed, width: hidden, rows: rows)
         pass = try attention(views, layer: layer, rows: rows, startPosition: startPosition, pass: pass)
         expand(pass, attentionMix, rows: rows)
