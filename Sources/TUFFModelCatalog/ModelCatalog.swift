@@ -1561,7 +1561,7 @@ public enum TUFFModelCatalog {
         id: .deepseekV41Flash, selector: "deepseek-v4.1-flash", aliases: ["deepseek-v41-flash", "deepseek-flash"],
         apiModelID: "deepseek-v4.1-flash",
         displayName: "DeepSeek V4.1 Flash Q4", shortName: "DeepSeek V4.1 Flash",
-        summary: "552B mixture-of-experts model. Text only for now. Streams its experts and needs 400 GB of disk. Very slow on a 16 GB Mac.",
+        summary: "552B mixture-of-experts model. Text only for now. Streams its experts and needs 422 GB of disk. Under one token a second on a 16 GB Mac.",
         family: .deepseekV41, architecture: .deepseekV41Flash, installDirectoryName: "deepseek-v4.1-flash.gturbo",
         source: .init(repoID: "mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp",
             revision: "5e2a5e838c9ab26be3567667428da2a04256b116",
@@ -1569,10 +1569,10 @@ public enum TUFFModelCatalog {
             manifestModelID: "mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp",
             approximateDownloadBytes: 423_100_000_000, installedBytes: 421_800_000_000, reserveBytes: 10 * oneGiB),
         hardware: .init(minimumUnifiedMemoryBytes: 16 * oneGiB),
-        memory: .init(qualifiedDefaultWorkingSetBytes: 9_600_000_000,
+        memory: .init(qualifiedDefaultWorkingSetBytes: 11_900_000_000,
             expertCacheBytesPerSlot: 18_808_832,
             kvCache: .init(fullAttentionBytesPerToken: 3_200)),
-        qualification: .requiresRealModelValidation,
+        qualification: .qualified,
         runtimeDefaults: TUFFModelRuntimeDefaults(expertCacheSlots: 16, temperature: 1.0, topK: 0, topP: 0.95),
         capabilities: [.textGeneration, .reasoning], reasoningControl: .toggle)
 

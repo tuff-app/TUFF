@@ -36,6 +36,8 @@ import Testing
             #expect(TUFFModelCatalog.model(selector: model.selector)?.id == model.id)
             #expect(model.qualification == .qualified)
         }
+        // The app and the server refuse a listed model that is not.
+        #expect(TUFFModelCatalog.all.allSatisfy { $0.qualification == .qualified })
         #expect(TUFFModelCatalog.default.maintenanceStatus == .maintained)
         #expect(TUFFModelCatalog.gemma4_12B_QAT.displayName == "Gemma 4 12B QAT")
         #expect(TUFFModelCatalog.gemma4_12B_QAT.summary.contains("8-bit QAT"))
