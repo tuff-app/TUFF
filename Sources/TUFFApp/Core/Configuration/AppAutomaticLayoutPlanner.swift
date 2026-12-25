@@ -42,19 +42,6 @@ enum AppAutomaticLayoutPlanner {
         return max(summary.minimumDenseStagingBytes, largest * UInt64(buffers))
     }
 
-    /// The order layers are kept in memory, largest first. DeepSeek reads a
-    /// streamed layer during the layers before it, so among equals the ones
-    /// left out are spread over the model instead of being its last.
-    static func denseOrder(_ summary: ModelWeightLayoutSummary) -> [Int] {
-        let bytes = summary.layout.denseGroupBytes
-        guard summary.architectureID == ModelVariant.deepseekV41Flash.rawValue else {
-            return bytes.indices.sorted { bytes[$0] > bytes[$1] }
-        }
-        let bits = Int.bitWidth - max(1, bytes.count - 1).leadingZeroBitCount
-        func reversed(_ index: Int) -> Int { (0..<bits).reduce(0) { $0 << 1 | (index >> $1) & 1 } }
-        return bytes.indices.sorted { (bytes[$0], reversed($0)) > (bytes[$1], reversed($1)) }
-    }
-
     static func estimate(catalog: TUFFModelDescriptor, summary: ModelWeightLayoutSummary,
                          context: Int, slots: Int, chunk: Int,
                          densePolicy: DenseResidencyPolicy, retainedBytes: UInt64 = ConversationRetentionBudget.defaultCapBytes,
@@ -123,7 +110,9 @@ enum AppAutomaticLayoutPlanner {
         guard contexts.allSatisfy({ $0 > 0 && $0 <= catalog.maximumContextTokens }) else { return [] }
         let slots = weights.expertLayers.isEmpty ? [catalog.runtimeDefaults.expertCacheSlots]
             : descriptor.usefulExpertCacheSlotCounts
-        let denseOrder = denseOrder(summary)
+        let denseOrder = weights.denseGroupBytes.indices.sorted {
+            weights.denseGroupBytes[$0] > weights.denseGroupBytes[$1]
+        }
         let groupCounts = Array(0...denseOrder.count)
         var result: [Candidate] = []
         let chunks = Set(AppRuntimeOptions.allowedPrefillChunkTokens.filter { $0 <= recommendedChunk } + [recommendedChunk]).sorted()
