@@ -233,6 +233,7 @@ public func runRawCompletion(producer: any LogitProducer,
         ? producer as? any MTPDraftingRunner : nil
     var mtpPolicy = MTPBlockPolicy(
         mode: config.speculative.mode, maximumBlock: 6,
+        byConfidence: mtpBoundaryRunner?.draftsByConfidence == true,
         memory: mtpBoundaryRunner?.mtpPolicyMemory)
     defer { mtpBoundaryRunner?.mtpPolicyMemory = mtpPolicy.memory }
     let fusedGreedy = fusedRunner?.usesFusedGreedyHead == true
@@ -661,7 +662,9 @@ public func runRawCompletion(producer: any LogitProducer,
         try Task.checkCancellation()
 
         if speculativeEnabled,
-           mtpBoundaryRunner != nil ? mtpPolicy.isEnabled : speculativeController.isEnabled,
+           mtpBoundaryRunner != nil
+               ? mtpPolicy.isEnabled || mtpPolicy.allowsLookupOnly
+               : speculativeController.isEnabled,
            generated < config.maxNewTokens,
            let draftProducer,
            let speculativeVerifier {
@@ -672,6 +675,7 @@ public func runRawCompletion(producer: any LogitProducer,
             guard blockTokens > 0 else { continue }
             let mtpProducer = draftProducer as? MTPDraftTokenProducer
             mtpProducer?.lookupLimit = min(mtpPolicy.maximumBlock, remaining)
+            mtpProducer?.headLimit = mtpPolicy.headLimit.map { min($0, remaining) }
             let draftStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             if sampledSpeculation {
                 // The token plain decode draws next. An MTP head drafts after
@@ -879,6 +883,13 @@ public func runRawCompletion(producer: any LogitProducer,
                 }
             }
             speculativeFallbackDecodes += 1
+            if let limit = mtpProducer?.headLimit, limit > 1 {
+                mtpPolicy.recordDeclined(nanos: draftWallNanos)
+                if speculativeTrace {
+                    FileHandle.standardError.write(Data(String(
+                        format: "[spec declined] draft=%.2fms\n", Double(draftWallNanos) / 1e6).utf8))
+                }
+            }
         }
 
         // A sampled step's cost includes its draw, which a round pays for

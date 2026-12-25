@@ -125,7 +125,7 @@ public enum MetalKernelGroup: String, CaseIterable, Sendable, Comparable {
         case .prismHadamard: ["prism_hadamard", "prism_affine2_gemm"]
         case .flint: ["flint"]
         case .inkling: ["inkling"]
-        case .deepseek: ["deepseek"]
+        case .deepseek: ["deepseek", "deepseek_mtp"]
         case .vision: ["vision"]
         }
     }
@@ -442,6 +442,7 @@ public final class MetalContext: @unchecked Sendable {
         "flint": "Metal/Flint",
         "inkling": "Metal/Inkling",
         "deepseek": "Metal/DeepSeek",
+        "deepseek_mtp": "Metal/DeepSeek",
         "rmsnorm": "Metal/Primitives",
         "rope": "Metal/Primitives",
         "tensorops": "Metal/TensorCore",

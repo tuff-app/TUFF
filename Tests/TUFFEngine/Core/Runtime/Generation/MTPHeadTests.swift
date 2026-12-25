@@ -21,6 +21,52 @@ import Testing
         #expect(policy.block == 3)
     }
 
+    /// A head that drafts by confidence is judged by what its rounds and its
+    /// declined drafts took, and keeps its own block size.
+    @Test func judgesAHeadThatDraftsByConfidence() {
+        func policy() -> MTPBlockPolicy {
+            var policy = MTPBlockPolicy(mode: .auto, maximumBlock: 6, byConfidence: true)
+            #expect(!policy.isEnabled && !policy.allowsLookupOnly && policy.headLimit == 0)
+            policy.recordScalar(nanos: 100)
+            policy.recordScalar(nanos: 100)
+            #expect(policy.isEnabled && policy.headLimit == 6 && policy.block == 3)
+            return policy
+        }
+        // Rounds that pay for the drafts that are declined between them.
+        var winning = policy()
+        for _ in 0..<30 {
+            while !winning.isEnabled {
+                #expect(winning.allowsLookupOnly && winning.headLimit == 0)
+                winning.recordScalar(nanos: 100)
+            }
+            winning.recordRound(block: 5, nanos: 300, committed: 4)
+            if winning.isEnabled {
+                winning.recordDeclined(nanos: 20)
+                winning.recordScalar(nanos: 100)
+            }
+        }
+        #expect(winning.pauses == 0 && winning.block == 3)
+
+        // Declined drafts alone cost time and win nothing.
+        var losing = policy()
+        for _ in 0..<3 {
+            #expect(losing.isEnabled)
+            losing.recordDeclined(nanos: 20)
+            losing.recordScalar(nanos: 100)
+        }
+        #expect(losing.pauses == 1 && !losing.isEnabled && losing.allowsLookupOnly)
+        // The step after the last declined draft counts toward the pause.
+        for _ in 0..<31 { losing.recordScalar(nanos: 100) }
+        #expect(losing.isEnabled)
+        for _ in 0..<3 { losing.recordRound(block: 4, nanos: 300, committed: 2) }
+        #expect(losing.pauses == 2)
+        // The next reply finishes the pause first.
+        let next = MTPBlockPolicy(mode: .auto, maximumBlock: 6, byConfidence: true, memory: losing.memory)
+        #expect(!next.isEnabled && next.allowsLookupOnly)
+        // Other heads are not affected.
+        #expect(warmed().headLimit == nil && !warmed().allowsLookupOnly)
+    }
+
     @Test func growsWhenDraftsAreAcceptedAndVerificationIsCheap() {
         var policy = warmed()
         for _ in 0..<12 {
@@ -335,6 +381,19 @@ import Testing
         let proposal = try await producer.propose(history: [1, 2, 3, 4, 5, 6], maxTokens: 3, startPosition: 6)
         #expect(!producer.lastProposalFromLookup)
         #expect(proposal.tokenIDs == [7, 99, 99])
+    }
+
+    /// A head with a limit of its own leaves lookup as it is without a head.
+    @Test func theHeadsLimitDoesNotChangeLookup() async throws {
+        let producer = MTPDraftTokenProducer(runner: FakeRunner())
+        producer.lookupLimit = 6
+        for limit in [0, 1, 6] {
+            producer.headLimit = limit
+            let copied = try await producer.propose(history: history, maxTokens: 3, startPosition: history.count)
+            #expect(producer.lastProposalFromLookup && copied.tokenIDs == [7, 1, 2, 3])
+            let drafted = try await producer.propose(history: [1, 2, 3, 4, 5, 6], maxTokens: 3, startPosition: 6)
+            #expect(drafted.count == (limit < 2 ? 0 : limit))
+        }
     }
 
     @Test func backsOffAfterMissesAndRunsLongWhileLanding() async throws {

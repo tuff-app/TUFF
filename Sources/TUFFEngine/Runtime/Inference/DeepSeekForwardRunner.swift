@@ -109,6 +109,9 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     /// Checked tokens that are in the sequence but not committed yet.
     private var checked: (start: Int, count: Int)?
     private(set) var pendingSpeculativeToken: Int32?
+    /// Nil until a request drafts and the head is installed.
+    private(set) var mtpHead: DeepSeekMTPHead?
+    private var mtpLoadAttempted = false
 
     private var scoreCapacity: Int { scratch.scoreCapacity }
     private var stream: MTLBuffer { scratch.stream }
@@ -326,6 +329,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     func reset() {
         state.reset()
         checked = nil
+        mtpHead?.reset()
     }
 
     var continuationPosition: Int { state.position }
@@ -495,16 +499,34 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         self.checked = nil
     }
 
-    /// There is no drafting head yet, so drafts only come from prompt lookup.
-    func prepareMTPDrafting() -> Bool { true }
+    /// Without a head, drafts only come from prompt lookup.
+    func prepareMTPDrafting() -> Bool {
+        if !mtpLoadAttempted, let url = model.mtpHeadURL {
+            mtpLoadAttempted = true
+            do {
+                try loadMTPHead(url: url)
+            } catch {
+                FileHandle.standardError.write(Data("MTP head not loaded: \(error)\n".utf8))
+            }
+        }
+        return true
+    }
+    /// `residentLayers` overrides whether the head's layers stay in memory.
+    func loadMTPHead(url: URL, residentLayers: Bool? = nil) throws {
+        mtpHead = try DeepSeekMTPHead(url: url, model: model, context: context, kernels: kernels,
+                                      residentLayers: residentLayers)
+    }
     func resetMTPDrafting() { pendingSpeculativeToken = nil }
     func proposeMTP(history: [Int32], maxTokens: Int, startPosition: Int) async throws -> DraftProposal {
-        DraftProposal(tokenIDs: [])
+        guard let mtpHead, let pending = pendingSpeculativeToken, checked == nil, startPosition == state.position,
+              pending >= 0, Int(pending) < config.vocabSize else { return DraftProposal(tokenIDs: []) }
+        let drafts = try mtpHead.draft(pending: pending, position: startPosition, limit: maxTokens - 1, scratch: rowScratch)
+        return DraftProposal(tokenIDs: drafts.isEmpty ? [] : [pending] + drafts)
     }
     func setSpeculativeBoundaryToken(_ token: Int32) { pendingSpeculativeToken = token }
+    var draftsByConfidence: Bool { mtpHead != nil }
     var mtpPolicyMemory: MTPBlockPolicy.Memory? {
-        get { nil }
-        set {}
+        didSet { if mtpHead == nil { mtpPolicyMemory = nil } }
     }
 
     /// A wrong draft costs more than half a token's reads here. Matches shorter
@@ -867,6 +889,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                 first += count
             }
         }
+
+        mtpHead?.tap(pass, layer: layer, stream: stream, rows: rows, startPosition: startPosition)
 
         // A block's input is folded with the coefficients of the block before.
         mix(pass, views.attentionMixer, into: attentionMix, rows: rows)

@@ -114,4 +114,80 @@ import TUFFTestSupport
                                             config: RuntimeConfiguration().prefillConfig, into: logits, onProgress: { _ in })
         #expect(seen == model.config.numLayers)
     }
+
+    struct Drafts: Decodable {
+        let positions: [Int]
+        let drafts: [[Int32]]
+        let confidence: [[Float]]
+    }
+
+    /// Drafts of the released head against the publisher's `forward_spec`,
+    /// from the publisher's own inputs. `TUFF_DEEPSEEK_HEAD` is the converted
+    /// head. A rounding that goes the other way can change a draft whose
+    /// runner-up is close, and with it the ones after it.
+    @Test(.enabled(if: laneProvides("TUFF_DEEPSEEK_OUTPUT") && laneProvides("TUFF_DEEPSEEK_LAYERS")
+                       && laneProvides("TUFF_DEEPSEEK_HEAD")))
+    func draftsMatchThePublisher() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let layers = environment["TUFF_DEEPSEEK_LAYERS"] else { return }
+        let folder = URL(fileURLWithPath: layers), config = ArchConfig.deepseekV41Flash
+        let tokens = try JSONDecoder().decode(
+            Reference.self, from: Data(contentsOf: folder.appendingPathComponent("tokens.json"))).tokens
+        // A layer's input is the output of the one before it.
+        let inputs = try config.deepseek.draftTargetLayers.map { layer in
+            try Data(contentsOf: folder.appendingPathComponent("\(layer - 1).f32"))
+                .withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        }
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/deepseek_draft_reference.json")
+        let expected = try JSONDecoder().decode(Drafts.self, from: Data(contentsOf: url))
+        let width = config.deepseek.streams * config.hiddenSize
+        let result = try Self.compareDrafts(tokens: tokens, expected: expected) { layer, row in
+            inputs[layer][(row * width)..<((row + 1) * width)]
+        }
+        #expect(result.first * 10 >= expected.positions.count * 9, "\(result)")
+        #expect(result.confidence < 0.02, "\(result)")
+    }
+
+    /// Rows with the expected first draft and with all five, and the mean
+    /// difference in the first confidence. `input` gives a target layer's
+    /// streams at a position.
+    private static func compareDrafts(tokens: [Int32], expected: Drafts,
+                                      input: (_ layer: Int, _ row: Int) -> ArraySlice<Float>) throws
+        -> (first: Int, all: Int, confidence: Float) {
+        let environment = ProcessInfo.processInfo.environment
+        let config = ArchConfig.deepseekV41Flash, targets = config.deepseek.draftTargetLayers
+        let context = try MetalContext()
+        try context.prepareKernelGroups(MetalKernelGroup.required(for: config))
+        let model = try Model.load(directoryURL: URL(fileURLWithPath: environment["TUFF_DEEPSEEK_OUTPUT"]!),
+                                   device: context.device, expecting: config, denseResidency: .bounded(residentLayers: []))
+        let head = try DeepSeekMTPHead(url: URL(fileURLWithPath: environment["TUFF_DEEPSEEK_HEAD"]!), model: model,
+                                       context: context, kernels: DeepSeekKernels(context: context))
+        head.leastConfidence = 0
+        let scratch = try DeepSeekScratch(device: context.device, config: config, rows: DeepSeekScratch.checkedRows,
+                                          maxContext: 1_024, batched: false)
+        var seen = 0, result = (first: 0, all: 0, confidence: Float(0))
+        for (index, position) in expected.positions.enumerated() {
+            while seen < position {
+                let rows = min(DeepSeekScratch.checkedRows, position - seen)
+                for (at, layer) in targets.enumerated() {
+                    let stream = (0..<rows).flatMap { input(at, seen + $0) }
+                    scratch.stream.contents().copyMemory(from: stream, byteCount: stream.count * 4)
+                    let pass = try InklingPass(context.queue)
+                    head.tap(pass, layer: layer, stream: scratch.stream, rows: rows, startPosition: seen)
+                    pass.endEncoding()
+                    pass.commandBuffer.commit()
+                    pass.commandBuffer.waitUntilCompleted()
+                    try checkCommandBufferError(pass.commandBuffer)
+                }
+                seen += rows
+            }
+            let drafts = try head.draft(pending: tokens[position], position: position, limit: 5, scratch: scratch)
+            #expect(drafts.count == 5)
+            if drafts.first == expected.drafts[index][0] { result.first += 1 }
+            if drafts == expected.drafts[index] { result.all += 1 }
+            result.confidence += abs(head.lastConfidence[0] - expected.confidence[index][0]) / Float(expected.positions.count)
+        }
+        return result
+    }
 }

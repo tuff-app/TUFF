@@ -928,6 +928,7 @@ extension ModelForwardRunner: MTPDraftingRunner {
     public var pendingSpeculativeToken: Int32? { draftingRunner?.pendingSpeculativeToken }
 
     public var shortestLookupMatch: Int { draftingRunner?.shortestLookupMatch ?? 3 }
+    public var draftsByConfidence: Bool { draftingRunner?.draftsByConfidence ?? false }
 
     public var mtpPolicyMemory: MTPBlockPolicy.Memory? {
         get { draftingRunner?.mtpPolicyMemory }

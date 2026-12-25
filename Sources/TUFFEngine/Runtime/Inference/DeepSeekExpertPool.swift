@@ -72,7 +72,7 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         var read: Read?
     }
 
-    private struct LayerFile {
+    struct LayerFile {
         let descriptor: Int32
         let offsets: [UInt64]
         let bytes: Int
@@ -85,7 +85,8 @@ final class DeepSeekExpertPool: @unchecked Sendable {
     private static let readBytes = 2 << 20
 
     let capacity: Int
-    private let model: Model
+    /// Nil when every layer's file was given.
+    private let model: Model?
     private let slotBytes: Int
     private var slots: [Slot] = []
     private var files: [LayerFile?]
@@ -117,17 +118,29 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         return (precision, lookaheadIssued)
     }
 
-    init(model: Model, device: MTLDevice, capacity: Int) throws {
+    convenience init(model: Model, device: MTLDevice, capacity: Int) throws {
+        try self.init(model: model, files: Array(repeating: nil, count: model.config.numLayers),
+                      experts: model.config.numExperts, expertBytes: Int(model.packedExpertsLayout.expertStride),
+                      device: device, capacity: capacity)
+    }
+
+    /// A pool over other files, which it closes once this returns without an error.
+    convenience init(files: [LayerFile], device: MTLDevice, capacity: Int) throws {
+        try self.init(model: nil, files: files, experts: files.map(\.offsets.count).max() ?? 0,
+                      expertBytes: files.map(\.bytes).max() ?? 0, device: device, capacity: capacity)
+    }
+
+    private init(model: Model?, files: [LayerFile?], experts: Int, expertBytes: Int, device: MTLDevice,
+                 capacity: Int) throws {
         self.model = model
         self.capacity = capacity
-        files = Array(repeating: nil, count: model.config.numLayers)
-        counts = Array(repeating: Array(repeating: 0, count: model.config.numExperts),
-                       count: model.config.numLayers)
+        counts = Array(repeating: Array(repeating: 0, count: experts), count: files.count)
         queue.name = "tuff.deepseek.expert-reads"
         queue.maxConcurrentOperationCount = Self.readers
         queue.qualityOfService = .userInitiated
         let page = Int(getpagesize())
-        slotBytes = (Int(model.packedExpertsLayout.expertStride) + page - 1) / page * page
+        slotBytes = (expertBytes + page - 1) / page * page
+        self.files = Array(repeating: nil, count: files.count)
         for index in 0..<capacity {
             var raw: UnsafeMutableRawPointer?
             guard posix_memalign(&raw, page, slotBytes) == 0, let pointer = raw else {
@@ -143,6 +156,8 @@ final class DeepSeekExpertPool: @unchecked Sendable {
             buffer.label = "deepseek.expert.\(index)"
             slots.append(Slot(pointer: pointer, buffer: buffer))
         }
+        // Last, so a failed `init` leaves the descriptors to the caller.
+        self.files = files
     }
 
     deinit {
@@ -152,6 +167,7 @@ final class DeepSeekExpertPool: @unchecked Sendable {
 
     private func file(_ layer: Int) throws -> LayerFile {
         if let file = files[layer] { return file }
+        guard let model else { throw ModelError.indexCorrupt(detail: "no expert file for layer \(layer)") }
         let descriptor = try model.openVerifiedExpertFile(layer: layer)
         _ = fcntl(descriptor, F_NOCACHE, 1)
         _ = fcntl(descriptor, F_RDAHEAD, 0)
