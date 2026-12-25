@@ -107,6 +107,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     /// Work and expert reads the current layer has started and not finished.
     private var inFlight: [MTLCommandBuffer] = []
     private var held: [DeepSeekExpertPool.Batch] = []
+    private var expertStream: DeepSeekExpertPool.Stream?
     /// The blocks the candidate layer left for the index layers after it, by row.
     private var candidates: [[Bool]?] = []
     /// Pooled slots of the current index, and whether an index chose them.
@@ -449,6 +450,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         inFlight.removeAll()
         for batch in held { pool?.release(batch) }
         held.removeAll()
+        if let expertStream { pool?.finish(expertStream) }
+        expertStream = nil
         if let failure { throw failure }
         return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start
     }
@@ -953,6 +956,29 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             }
         }
 
+        if let pool, rows > 1 {
+            // Experts are computed as they arrive, a few to a command buffer,
+            // and their buffers go back to the pool as each one completes.
+            let reading = try pool.start(layer: layer, experts: groups.map(\.expert))
+            expertStream = reading
+            var done = 0
+            while done < groups.count {
+                try Task.checkCancellation()
+                let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                let (range, blobs) = try pool.next(reading, limit: max(1, pool.capacity / 4))
+                noteRead(since: start)
+                encode(groups[range], blobs.map { ($0, 0) })
+                pass.commandBuffer.addCompletedHandler { _ in pool.release(reading, range) }
+                done = range.upperBound
+                if done < groups.count {
+                    commit(pass)
+                    pass = try InklingPass(context.queue)
+                }
+            }
+            noteReads(of: pool)
+            return pass
+        }
+
         if let pool {
             // One batch is read while the one before it is computed.
             let size = pool.capacity / 2
@@ -978,11 +1004,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                     pass = try InklingPass(context.queue)
                 }
             }
-            let metrics = pool.readMetrics
-            totalRoutedExpertReads = metrics.demandReads
-            totalRoutedExpertBytes = metrics.demandBytes
-            totalRoutedExpertCacheMisses = metrics.demandReads
-            totalRoutedExpertCacheHits = metrics.demandRequests - metrics.demandReads
+            noteReads(of: pool)
             return pass
         }
 
@@ -1013,6 +1035,14 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             next += batch.count
         }
         return pass
+    }
+
+    private func noteReads(of pool: DeepSeekExpertPool) {
+        let metrics = pool.readMetrics
+        totalRoutedExpertReads = metrics.demandReads
+        totalRoutedExpertBytes = metrics.demandBytes
+        totalRoutedExpertCacheMisses = metrics.demandReads
+        totalRoutedExpertCacheHits = metrics.demandRequests - metrics.demandReads
     }
 
     private func noteRead(since start: UInt64) {
