@@ -16,22 +16,6 @@ using namespace metal;
 constant constexpr uint kDSRowThreads = 256;
 constant constexpr uint kDSRowSimdGroups = kDSRowThreads / 32;
 
-// E2M1 (FP4) codes as a table, sign in bit 3.
-constant float kDSE2M1[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-                              -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
-
-// E4M3 (FP8): sign, four exponent bits biased by 7, three mantissa bits.
-static inline float ds_e4m3(uint code) {
-    const uint exponent = (code >> 3) & 15u;
-    const uint mantissa = code & 7u;
-    const uint sign = (code & 128u) << 24;
-    if (exponent == 0u) {
-        const float magnitude = float(mantissa) * 0.001953125f;
-        return sign != 0u ? -magnitude : magnitude;
-    }
-    return as_type<float>(sign | ((exponent + 120u) << 23) | (mantissa << 20));
-}
-
 // UE8M0: a power of two.
 static inline float ds_e8m0(uint code) { return as_type<float>(max(code, 1u) << 23); }
 
@@ -105,11 +89,60 @@ kernel void ds_act_quant(
 }
 
 // ---------------------------------------------------------------------------
-// Products. y[row][r] = W[r] . x[row]. One threadgroup of one SIMD group per
-// output value. `group_rows` output rows share one input run of `columns`
-// values: all of them for a plain matrix, 1,024 for the grouped output
-// projection, whose eight blocks each read their own eighth of the row.
+// Products. y[row][r] = W[r] . x[row]. A threadgroup of one SIMD group
+// computes 4 runs of kDSRun outputs, which share the loads of the row.
+//
+// Every output is added up in one fixed order: lane L of the SIMD group sums
+// pieces L, L + 32, L + 64 ... of the matrix row one after the other, and
+// simd_sum adds the lanes. Activations are rounded between products, so
+// another order can end in other logits.
+//
+// Codes are read through FP16, whose fields line up with theirs: an E4M3 code
+// becomes 2^-8 of its value and an E2M1 code 2^-14, and the sum is scaled
+// back. Powers of two do not change what is rounded away.
 // ---------------------------------------------------------------------------
+constant constexpr uint kDSRun = 2;
+constant constexpr uint kDSOutputs = 4 * kDSRun;
+
+struct DSRun { float v[kDSRun]; };
+
+// The two codes in the low bytes of a word's halves.
+static inline float2 ds_e4m3_pair(uint w) {
+    return float2(as_type<half2>(((w & 0x007F007Fu) << 7) | ((w & 0x00800080u) << 8)));
+}
+
+static inline float2 ds_e2m1_pair(uint w) {
+    return float2(as_type<half2>(((w & 0x00070007u) << 9) | ((w & 0x00080008u) << 12)));
+}
+
+// 32 columns of one run of outputs, scales included.
+static inline DSRun ds_mxfp8_piece(device const uchar* codes, device const uchar* scales, device const float* x,
+                                   thread const uint* rows, uint columns, uint piece) {
+    device const packed_float4* v = (device const packed_float4*)(x + piece * 32u);
+    DSRun dot;
+    for (uint q = 0u; q < kDSRun; ++q) dot.v[q] = 0.0f;
+    for (uint j = 0u; j < 8u; ++j) {
+        const float4 a = float4(v[j]);
+        float2 even[kDSRun], odd[kDSRun];
+        for (uint q = 0u; q < kDSRun; ++q) {
+            const uint word = ((device const uint*)(codes + size_t(rows[q]) * columns + piece * 32u))[j];
+            even[q] = ds_e4m3_pair(word);
+            odd[q] = ds_e4m3_pair(word >> 8);
+        }
+        for (uint q = 0u; q < kDSRun; ++q) dot.v[q] = fma(even[q].x, a[0], dot.v[q]);
+        for (uint q = 0u; q < kDSRun; ++q) dot.v[q] = fma(odd[q].x, a[1], dot.v[q]);
+        for (uint q = 0u; q < kDSRun; ++q) dot.v[q] = fma(even[q].y, a[2], dot.v[q]);
+        for (uint q = 0u; q < kDSRun; ++q) dot.v[q] = fma(odd[q].y, a[3], dot.v[q]);
+    }
+    for (uint q = 0u; q < kDSRun; ++q)
+        dot.v[q] *= ds_e8m0(uint(scales[size_t(rows[q]) * (columns / 32u) + piece]));
+    return dot;
+}
+
+// `group_rows` output rows, a multiple of kDSOutputs unless there is only one
+// group, share one input run of `columns` values: all of them for a plain
+// matrix, 1,024 for the grouped output projection, whose eight blocks each
+// read their own eighth of the row.
 kernel void ds_mxfp8_gemv(
     device const uchar* codes [[buffer(0)]],
     device const uchar* scales [[buffer(1)]],
@@ -120,20 +153,43 @@ kernel void ds_mxfp8_gemv(
     constant uint& group_rows [[buffer(6)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-    const uint r = tg.x, row = tg.y;
-    const uint groups = (out_rows + group_rows - 1u) / group_rows;
-    device const uchar* c = codes + size_t(r) * columns;
-    device const uchar* s = scales + size_t(r) * (columns / 32u);
-    device const float* v = x + (size_t(row) * groups + r / group_rows) * columns;
-    float acc = 0.0f;
-    const uint blocks = columns / 32u;
-    for (uint b = lane; b < blocks; b += 32u) {
-        float dot = 0.0f;
-        for (uint j = 0u; j < 32u; ++j) dot = fma(ds_e4m3(uint(c[b * 32u + j])), v[b * 32u + j], dot);
-        acc = fma(ds_e8m0(uint(s[b])), dot, acc);
+    const uint first = tg.x * kDSOutputs, row = tg.y;
+    if (first >= out_rows) return;
+    const uint groups = (out_rows + group_rows - 1u) / group_rows, pieces = columns / 32u;
+    device const float* v = x + (size_t(row) * groups + first / group_rows) * columns;
+    // Eight pieces left over would keep 8 lanes busy and 24 waiting. They are
+    // spread over all lanes, one run each, and handed to the lanes that add them.
+    const uint spread = pieces % 32u == 8u ? 8u : 0u;
+    DSRun acc[4];
+    uint rows[4][kDSRun];
+    for (uint r = 0u; r < 4u; ++r) {
+        // Past the last output, the last one again; not stored.
+        for (uint q = 0u; q < kDSRun; ++q) {
+            rows[r][q] = min(first + r * kDSRun + q, out_rows - 1u);
+            acc[r].v[q] = 0.0f;
+        }
+        for (uint piece = lane; piece < pieces - spread; piece += 32u) {
+            const DSRun part = ds_mxfp8_piece(codes, scales, v, rows[r], columns, piece);
+            for (uint q = 0u; q < kDSRun; ++q) acc[r].v[q] += part.v[q];
+        }
     }
-    acc = simd_sum(acc);
-    if (lane == 0u) y[size_t(row) * out_rows + r] = acc;
+    if (spread != 0u) {
+        const uint slot = lane % 8u;
+        const DSRun part = ds_mxfp8_piece(codes, scales, v, rows[lane / 8u], columns, pieces - 8u + slot);
+        for (uint r = 0u; r < 4u; ++r) {
+            for (uint q = 0u; q < kDSRun; ++q) {
+                const float value = simd_shuffle(part.v[q], ushort(r * 8u + slot));
+                if (lane < 8u) acc[r].v[q] += value;
+            }
+        }
+    }
+    device float* out = y + size_t(row) * out_rows + first;
+    for (uint r = 0u; r < 4u; ++r) {
+        for (uint q = 0u; q < kDSRun; ++q) {
+            const float total = simd_sum(acc[r].v[q]) * 256.0f;
+            if (lane == 0u && first + r * kDSRun + q < out_rows) out[r * kDSRun + q] = total;
+        }
+    }
 }
 
 kernel void ds_mxfp4_gemv(
@@ -145,44 +201,41 @@ kernel void ds_mxfp4_gemv(
     constant uint& out_rows [[buffer(5)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-    const uint r = tg.x, row = tg.y;
-    const uint words = columns / 8u;
-    device const uint* c = codes + size_t(r) * words;
-    device const uchar* s = scales + size_t(r) * (columns / 32u);
-    device const float* v = x + size_t(row) * columns;
-    float acc = 0.0f;
-    for (uint w = lane; w < words; w += 32u) {
-        const uint packed = c[w];
-        const packed_float4 a = ((device const packed_float4*)(v + w * 8u))[0];
-        const packed_float4 b = ((device const packed_float4*)(v + w * 8u))[1];
-        float dot = kDSE2M1[packed & 15u] * a[0];
-        dot = fma(kDSE2M1[(packed >> 4) & 15u], a[1], dot);
-        dot = fma(kDSE2M1[(packed >> 8) & 15u], a[2], dot);
-        dot = fma(kDSE2M1[(packed >> 12) & 15u], a[3], dot);
-        dot = fma(kDSE2M1[(packed >> 16) & 15u], b[0], dot);
-        dot = fma(kDSE2M1[(packed >> 20) & 15u], b[1], dot);
-        dot = fma(kDSE2M1[(packed >> 24) & 15u], b[2], dot);
-        dot = fma(kDSE2M1[(packed >> 28) & 15u], b[3], dot);
-        acc = fma(ds_e8m0(uint(s[w / 4u])), dot, acc);
+    const uint first = tg.x * kDSOutputs, row = tg.y, words = columns / 8u;
+    if (first >= out_rows) return;
+    device const packed_float4* v = (device const packed_float4*)(x + size_t(row) * columns);
+    device float* out = y + size_t(row) * out_rows + first;
+    for (uint r = 0u; r < 4u; ++r) {
+        uint rows[kDSRun];
+        float acc[kDSRun];
+        for (uint q = 0u; q < kDSRun; ++q) {
+            rows[q] = min(first + r * kDSRun + q, out_rows - 1u);
+            acc[q] = 0.0f;
+        }
+        for (uint w = lane; w < words; w += 32u) {
+            const float4 a = float4(v[w * 2u]), b = float4(v[w * 2u + 1u]);
+            float2 pairs[4][kDSRun];
+            for (uint q = 0u; q < kDSRun; ++q) {
+                const uint word = codes[size_t(rows[q]) * words + w];
+                for (uint k = 0u; k < 4u; ++k) pairs[k][q] = ds_e2m1_pair(word >> (4u * k));
+            }
+            float dot[kDSRun];
+            for (uint q = 0u; q < kDSRun; ++q) dot[q] = pairs[0][q].x * a[0];
+            for (uint k = 1u; k < 4u; ++k)
+                for (uint q = 0u; q < kDSRun; ++q) dot[q] = fma(pairs[k][q].x, a[k], dot[q]);
+            for (uint k = 0u; k < 4u; ++k)
+                for (uint q = 0u; q < kDSRun; ++q) dot[q] = fma(pairs[k][q].y, b[k], dot[q]);
+            for (uint q = 0u; q < kDSRun; ++q)
+                acc[q] = fma(ds_e8m0(uint(scales[size_t(rows[q]) * (columns / 32u) + w / 4u])), dot[q], acc[q]);
+        }
+        for (uint q = 0u; q < kDSRun; ++q) {
+            const float total = simd_sum(acc[q]) * 16384.0f;
+            if (lane == 0u && first + r * kDSRun + q < out_rows) out[r * kDSRun + q] = total;
+        }
     }
-    acc = simd_sum(acc);
-    if (lane == 0u) y[size_t(row) * out_rows + r] = acc;
 }
 
-template <typename W, typename Y>
-static inline void ds_dense_gemv(device const W* weights, device const float* x, device Y* y,
-                                 uint columns, uint out_rows, uint2 tg, uint lane) {
-    const uint r = tg.x, row = tg.y;
-    device const W* w = weights + size_t(r) * columns;
-    device const float* v = x + size_t(row) * columns;
-    float acc = 0.0f;
-    for (uint i = lane * 4u; i < columns; i += 128u) {
-        for (uint j = 0u; j < 4u && i + j < columns; ++j) acc = fma(float(w[i + j]), v[i + j], acc);
-    }
-    acc = simd_sum(acc);
-    if (lane == 0u) y[size_t(row) * out_rows + r] = Y(acc);
-}
-
+// One output to a threadgroup; a lane takes 4 consecutive columns at a time.
 kernel void ds_bf16_gemv(
     device const bfloat* weights [[buffer(0)]],
     device const float* x [[buffer(1)]],
@@ -191,18 +244,51 @@ kernel void ds_bf16_gemv(
     constant uint& out_rows [[buffer(4)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-    ds_dense_gemv(weights, x, y, columns, out_rows, tg, lane);
+    const uint r = tg.x, row = tg.y;
+    device const bfloat* w = weights + size_t(r) * columns;
+    device const float* v = x + size_t(row) * columns;
+    float acc = 0.0f;
+    for (uint i = lane * 4u; i < columns; i += 128u) {
+        for (uint j = 0u; j < 4u && i + j < columns; ++j) acc = fma(float(w[i + j]), v[i + j], acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) y[size_t(row) * out_rows + r] = acc;
 }
 
+// The vocabulary head: ds_bf16_gemv's sums, several outputs to a threadgroup.
+// For the much smaller matrices of that kernel this is slower.
 kernel void ds_bf16_gemv_half(
-    device const bfloat* weights [[buffer(0)]],
+    device const packed_ushort4* weights [[buffer(0)]],
     device const float* x [[buffer(1)]],
     device half* y [[buffer(2)]],
     constant uint& columns [[buffer(3)]],
     constant uint& out_rows [[buffer(4)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-    ds_dense_gemv(weights, x, y, columns, out_rows, tg, lane);
+    const uint first = tg.x * kDSOutputs, row = tg.y, quads = columns / 4u;
+    if (first >= out_rows) return;
+    device const packed_float4* v = (device const packed_float4*)(x + size_t(row) * columns);
+    device half* out = y + size_t(row) * out_rows + first;
+    for (uint r = 0u; r < 4u; ++r) {
+        uint rows[kDSRun];
+        float acc[kDSRun];
+        for (uint q = 0u; q < kDSRun; ++q) {
+            rows[q] = min(first + r * kDSRun + q, out_rows - 1u);
+            acc[q] = 0.0f;
+        }
+        for (uint i = lane; i < quads; i += 32u) {
+            const float4 a = float4(v[i]);
+            float4 w[kDSRun];
+            for (uint q = 0u; q < kDSRun; ++q)
+                w[q] = float4(as_type<bfloat4>(ushort4(weights[size_t(rows[q]) * quads + i])));
+            for (uint j = 0u; j < 4u; ++j)
+                for (uint q = 0u; q < kDSRun; ++q) acc[q] = fma(w[q][j], a[j], acc[q]);
+        }
+        for (uint q = 0u; q < kDSRun; ++q) {
+            const float total = simd_sum(acc[q]);
+            if (lane == 0u && first + r * kDSRun + q < out_rows) out[r * kDSRun + q] = half(total);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -670,6 +756,32 @@ kernel void ds_scatter_add(
     constant uint& width [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]]) {
     y[size_t(index[gid.y]) * width + gid.x] += x[size_t(gid.y) * width + gid.x];
+}
+
+// The next layer's input as ds_scatter_add, ds_hc_post and ds_hc_pre will make
+// it, but without expert `missing` of the `experts` whose outputs `added` has
+// room for. Only good for guessing. Leaves the streams as they are.
+kernel void ds_partial_input(
+    device const float* stream [[buffer(0)]],
+    device const float* coefficients [[buffer(1)]],
+    device const float* output [[buffer(2)]],
+    device const float* added [[buffer(3)]],
+    device float* x [[buffer(4)]],
+    constant uint& width [[buffer(5)]],
+    constant uint& streams [[buffer(6)]],
+    constant uint& experts [[buffer(7)]],
+    constant uint& missing [[buffer(8)]],
+    uint i [[thread_position_in_grid]]) {
+    const uint n = streams;
+    float value = output[i];
+    for (uint e = 0u; e < experts; ++e) value += e == missing ? 0.0f : added[size_t(e) * width + i];
+    float total = 0.0f;
+    for (uint k = 0u; k < n; ++k) {
+        float next = coefficients[n + k] * value;
+        for (uint j = 0u; j < n; ++j) next = fma(coefficients[2u * n + j * n + k], stream[size_t(j) * width + i], next);
+        total = fma(coefficients[k], next, total);
+    }
+    x[i] = total;
 }
 
 // ---------------------------------------------------------------------------

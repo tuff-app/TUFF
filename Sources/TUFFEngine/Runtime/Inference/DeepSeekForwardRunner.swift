@@ -155,6 +155,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     private var finishedLayer = -1
     /// The command buffer that scores a layer's experts ahead of its attention.
     private var guess: (commandBuffer: MTLCommandBuffer, layer: Int, rows: Int)?
+    /// The last layer whose experts were guessed during the layer before it.
+    private var guessedLayer = -1
     private var expertStream: DeepSeekExpertPool.Stream?
     /// The blocks the candidate layer left for the index layers after it, by row.
     private var candidates: [[Bool]?] = []
@@ -541,25 +543,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                     self.expertStream = nil
                 }
                 if failure == nil {
-                    let scores = scratch.guessScores.contents().assumingMemoryBound(to: Float.self)
-                    let routed = (0..<guess.rows).map {
-                        route(scores + $0 * config.numExperts, bias: layers[guess.layer].routerBias)
-                    }
-                    // Every row's best one, then every row's second, deduplicated in order.
-                    // Prefill streams experts in ascending ID order, so sort ascending there
-                    // to hit pre-warmed slots before later experts evict them.
-                    var seen: Set<Int> = []
-                    var predicted = (0..<config.topKExperts).flatMap { rank in
-                        routed.map { $0[rank].expert }
-                    }.filter { seen.insert($0).inserted }
-                    if !likeDecode { predicted.sort() }
-                    do {
-                        if let pool {
-                            try pool.guess(layer: guess.layer, experts: predicted)
-                        } else {
-                            try model.adviseAllRoutedExperts(layer: guess.layer, experts: predicted)
-                        }
-                    } catch { failure = error }
+                    do { try readGuessed(layer: guess.layer, rows: guess.rows) } catch { failure = error }
                 }
             }
         }
@@ -616,7 +600,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         kernels.groups(pass, fourBit ? "ds_mxfp4_gemv" : "ds_mxfp8_gemv",
                        [.buffer(codes.0, codes.1), .buffer(scales.0, scales.1), .buffer(input.0, input.1),
                         .buffer(output.0, output.1), .u32(columns), .u32(outRows)] + (fourBit ? [] : [.u32(outRows)]),
-                       grid: (outRows, rows), threads: 32)
+                       grid: (DeepSeekKernels.productGroups(outRows), rows), threads: 32)
     }
 
     private func dense(_ pass: InklingPass, _ weights: InklingArgument, input: (MTLBuffer, Int), output: MTLBuffer,
@@ -788,6 +772,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         pooledSlots = 0
         indexed = false
         finishedLayer = -1
+        guessedLayer = -1
 
         var pass = try InklingPass(context.queue)
         for layer in 0..<config.numLayers {
@@ -816,7 +801,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
              rows: logitRows)
         kernels.groups(pass, "ds_bf16_gemv_half",
                        [.buffer(head.buffer, Int(head.offset)), .buffer(normed), .buffer(logits), .u32(hidden),
-                        .u32(config.vocabSize)], grid: (config.vocabSize, logitRows), threads: 32)
+                        .u32(config.vocabSize)],
+                       grid: (DeepSeekKernels.productGroups(config.vocabSize), logitRows), threads: 32)
         totalHeadNanos &+= try commitAndWait(pass)
     }
 
@@ -887,14 +873,11 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         collapse(pass, mlpMix, rows: rows)
         let mappedLookahead = pool == nil && (try? model.routedExpertsAreMapped(layer: layer)) == true
         let guessRows = likeDecode ? rows : (rows < 512 && pool != nil ? min(rows, DeepSeekScratch.checkedRows, scratch.tileRows) : 0)
-        if guessRows > 0, guessesExperts, pool != nil || mappedLookahead {
+        if guessRows > 0, guessesExperts, guessedLayer != layer, pool != nil || mappedLookahead {
             // Attention seldom changes which experts score best, so reading
             // those can start now instead of leaving the SSD idle until the
             // router has run. The router still decides what is used.
-            norm(pass, input, weight: views.mlpNorm, into: gathered, width: hidden, rows: guessRows)
-            dense(pass, views.router, input: gathered, output: scratch.guessScores, outRows: config.numExperts,
-                  columns: hidden, rows: guessRows)
-            commit(pass)
+            encodeGuess(pass, from: input, layer: layer, rows: guessRows)
             guess = (pass.commandBuffer, layer, guessRows)
             pass = try InklingPass(context.queue)
         }
@@ -1007,7 +990,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                 let count = min(perDispatch, tileCount - first)
                 let queryOffset = first * heads * headDim * 4
                 let slotOffset = (tileStart + first) * slotCount * 4
-                if rows > 1, blockKernels {
+                if blockKernels {
                     kernels.groups(pass, "ds_attention_scores_block",
                                    [.buffer(query, queryOffset), .buffer(state.window[layer]), .buffer(pooledRows),
                                     .buffer(slots, slotOffset), .buffer(scores), .u32(headDim), .u32(heads),
@@ -1057,7 +1040,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             kernels.groups(pass, "ds_mxfp8_gemv",
                            [.buffer(matrix.codes.0, matrix.codes.1), .buffer(matrix.scales.0, matrix.scales.1),
                             .buffer(attended), .buffer(outputLow), .u32(width), .u32(groups * rank), .u32(rank)],
-                           grid: (groups * rank, rows), threads: 32)
+                           grid: (DeepSeekKernels.productGroups(groups * rank), rows), threads: 32)
             return
         }
         kernels.threads(pass, "ds_split_groups_half",
@@ -1137,7 +1120,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                 .buffer(indexQuery, first * heads * dim * 4), .buffer(indexWeight, first * heads * 4),
                 .buffer(source.keys), .buffer(scores), .u32(heads), .u32(dim), .u32(count),
                 .u32(startPosition + rowBase), .u32(source.ratio), .f32(scale)]
-            if totalRows > 1, blockKernels {
+            if blockKernels {
                 kernels.threads(pass, "ds_index_scores_block", arguments, grid: ((count + 3) / 4, batch, 1))
             } else {
                 kernels.threads(pass, "ds_index_scores", arguments, grid: (count, batch, 1))
@@ -1180,6 +1163,50 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         }
         let total = best.reduce(Float(0)) { $0 + $1.score } + 1e-20
         return best.map { ($0.expert, $0.score / total * Float(deepseek.routedScale)) }
+    }
+
+    /// Scores the experts of `layer` on a guess of its input and commits `pass`.
+    private func encodeGuess(_ pass: InklingPass, from input: MTLBuffer, layer: Int, rows: Int) {
+        let views = layers[layer]
+        norm(pass, input, weight: views.mlpNorm, into: gathered, width: config.hiddenSize, rows: rows)
+        dense(pass, views.router, input: gathered, output: scratch.guessScores, outRows: config.numExperts,
+              columns: config.hiddenSize, rows: rows)
+        commit(pass)
+    }
+
+    /// Starts reading the experts that `encodeGuess` scored best.
+    private func readGuessed(layer: Int, rows: Int) throws {
+        let scores = scratch.guessScores.contents().assumingMemoryBound(to: Float.self)
+        let routed = (0..<rows).map { route(scores + $0 * config.numExperts, bias: layers[layer].routerBias) }
+        // Every row's best one, then every row's second, deduplicated in order.
+        // Prefill streams experts in ascending ID order, so sort ascending there
+        // to hit pre-warmed slots before later experts evict them.
+        var seen: Set<Int> = []
+        var predicted = (0..<config.topKExperts).flatMap { rank in
+            routed.map { $0[rank].expert }
+        }.filter { seen.insert($0).inserted }
+        if !likeDecode { predicted.sort() }
+        if let pool {
+            try pool.guess(layer: layer, experts: predicted)
+        } else {
+            try model.adviseAllRoutedExperts(layer: layer, experts: predicted)
+        }
+    }
+
+    /// Guesses the experts of the layer after this one from everything but its
+    /// attention and the output of `missing`, the one expert of this layer that
+    /// is still being read. Commits `pass`.
+    private func guessNext(_ pass: InklingPass, layer: Int, experts: Int, missing: Int) throws {
+        kernels.threads(pass, "ds_partial_input",
+                        [.buffer(stream), .buffer(mlpMix), .buffer(output), .buffer(down), .buffer(gathered),
+                         .u32(config.hiddenSize), .u32(deepseek.streams), .u32(experts), .u32(missing)],
+                        grid: (config.hiddenSize, 1, 1))
+        encodeGuess(pass, from: gathered, layer: layer + 1, rows: 1)
+        pass.commandBuffer.waitUntilCompleted()
+        // `settle` reports a failure.
+        guard pass.commandBuffer.status == .completed else { return }
+        try readGuessed(layer: layer + 1, rows: 1)
+        guessedLayer = layer + 1
     }
 
     /// Gated product of one expert over `rows` rows of `input`, into `output`.
@@ -1333,7 +1360,13 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                         let group = groups[members[index]]
                         compute(group, (pool.buffer(reading[at], index), 0), output: (down, group.start * hidden * 4))
                     }
-                    if at + 1 < parts.count || !waiting.isEmpty {
+                    if rows == 1, waiting.count == 1, guessesExperts, layer + 1 < config.numLayers,
+                       model.residentBuffers.denseLayerIsReady(layer + 1) {
+                        // Asking for the next layer's experts while the last one of
+                        // this layer is read leaves the SSD no pause between them.
+                        try guessNext(pass, layer: layer, experts: groups.count, missing: members[waiting[0]])
+                        pass = try InklingPass(context.queue)
+                    } else if at + 1 < parts.count || !waiting.isEmpty {
                         commit(pass)
                         pass = try InklingPass(context.queue)
                     }

@@ -9,11 +9,14 @@ struct DeepSeekKernels {
         "ds_rms_norm", "ds_hc_project", "ds_hc_split", "ds_hc_pre", "ds_hc_post", "ds_engram_gate",
         "ds_rope", "ds_store_half", "ds_store_float", "ds_pool", "ds_index_scores", "ds_attention_slots",
         "ds_attention_scores", "ds_attention_mix", "ds_expert_activation", "ds_gather_rows",
-        "ds_gather_rows_half", "ds_from_half", "ds_scatter_add",
+        "ds_gather_rows_half", "ds_from_half", "ds_scatter_add", "ds_partial_input",
         "ds_to_half", "ds_split_groups_half", "ds_merge_groups",
         "ds_bf16_block", "ds_hc_project_block", "ds_hc_square", "ds_index_scores_block",
         "ds_attention_scores_block", "ds_attention_softmax", "ds_attention_mix_block",
     ]
+    /// Threadgroups of a one-row product: each computes kDSOutputs values.
+    static func productGroups(_ outputs: Int) -> Int { (outputs + 7) / 8 }
+
     private let pipelines: [String: MTLComputePipelineState]
 
     init(context: MetalContext) throws {

@@ -78,10 +78,11 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         let bytes: Int
     }
 
-    /// Concurrent reads. One read at a time leaves most of the SSD idle.
-    private static let readers = 12
+    /// Concurrent reads. One read at a time leaves most of the SSD idle; more
+    /// than it needs delays the first expert and reads more of wrong guesses.
+    private static let readers = 6
     /// Bytes per read.
-    private static let readBytes = 4 << 20
+    private static let readBytes = 2 << 20
 
     let capacity: Int
     private let model: Model
