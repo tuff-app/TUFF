@@ -83,6 +83,87 @@ import TUFFModelCatalog
         #expect(result.plan.outputs.first { $0.name == "mtp.layers.0.mlp.gate.weight" }?.shape == [2, 16])
     }
 
+    private static func headTensors(_ file: Data) throws -> (start: Int, metadata: [String: String], tensors: [String: (shape: [Int], start: Int, bytes: Data)]) {
+        let start = 8 + file.prefix(8).enumerated().reduce(0) { $0 | Int($1.element) << (8 * $1.offset) }
+        let header = try #require(try JSONSerialization.jsonObject(with: file[8..<start]) as? [String: Any])
+        var tensors: [String: (shape: [Int], start: Int, bytes: Data)] = [:]
+        for (name, value) in header where name != "__metadata__" {
+            let entry = try #require(value as? [String: Any]), range = try #require(entry["data_offsets"] as? [Int])
+            tensors[name] = (try #require(entry["shape"] as? [Int]), start + range[0],
+                             Data(file[(start + range[0])..<(start + range[1])]))
+        }
+        return (start, try #require(header["__metadata__"] as? [String: String]), tensors)
+    }
+
+    /// Nothing is quantized: every byte is the release's, but for the matrix it
+    /// stores widened to BF16, which must read back as the same values.
+    @Test func deepseekHeadKeepsEveryBit() async throws {
+        let directory = MTPHeadFixtures.temporaryDirectory("deepseek")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = try MTPHeadFixtures.deepseekFiles()
+        try MTPHeadFixtures.write(source.files, to: directory)
+        let reader = MTPFolderSourceReader(directory: directory)
+        let metadata = try await MTPHeadConverter.loadMetadata(format: .deepseekDSpark, fetcher: reader)
+        let plan = try MTPHeadConverter.plan(format: .deepseekDSpark, metadata: metadata, sourceLabel: "x")
+        let output = directory.appendingPathComponent("head.safetensors")
+        try MTPHeadConverter.convert(plan: plan, reader: reader, outputPath: output.path)
+        let file = try Data(contentsOf: output)
+        #expect(UInt64(file.count) == plan.fileSize)
+        let head = try Self.headTensors(file)
+        #expect(head.start % 16_384 == 0)
+        #expect(head.metadata["format"] == "tuff-deepseek-dspark" && head.metadata["target_layer_ids"] == "1,2")
+        #expect(head.metadata["expert_stride"] == "16384")
+
+        // The image router bias is neither downloaded nor written.
+        #expect(plan.sourceBytes == UInt64(source.tensors.values.reduce(0) { $0 + $1.count } - 8))
+        #expect(!head.tensors.keys.contains { $0.contains("bias_vl") })
+        for (name, bytes) in source.tensors where !name.hasPrefix("ffn.experts.") && !name.hasSuffix("bias_vl") {
+            let written = name == "markov_head.embed.weight" ? "markov.embed.weight" : "mtp.0." + name
+            if name != "attn.wo_a.weight" { #expect(head.tensors[written]?.bytes == bytes, "\(name)") }
+        }
+        // One page-aligned blob per expert: gate, up, down, codes before scales.
+        let experts = try #require(head.tensors["experts.0"])
+        #expect(experts.shape == [2, 16_384] && experts.start % 16_384 == 0)
+        for expert in 0..<2 {
+            var expected = Data()
+            for part in ["w1.weight", "w1.scales", "w3.weight", "w3.scales", "w2.weight", "w2.scales"] {
+                let bytes = source.tensors["ffn.experts." + part]!, size = bytes.count / 2
+                expected += bytes[(expert * size)..<((expert + 1) * size)]
+            }
+            expected += Data(count: 16_384 - expected.count)
+            #expect(experts.bytes[(expert * 16_384)..<((expert + 1) * 16_384)] == expected)
+        }
+        // The layer's tensors lie together, so it can be read in one go.
+        let layer = head.tensors.filter { $0.key.hasPrefix("mtp.0.") }.values
+        #expect(layer.map(\.start).max()! - layer.map(\.start).min()! < layer.reduce(0) { $0 + $1.bytes.count })
+
+        let codes = try #require(head.tensors["mtp.0.attn.wo_a.weight"]), scales = try #require(head.tensors["mtp.0.attn.wo_a.scales"])
+        #expect(codes.shape == [4, 16] && scales.shape == [4, 2])
+        let wide = [UInt8](source.tensors["attn.wo_a.weight"]!)
+        for index in 0..<256 {
+            let code = Int(codes.bytes[index]), exponent = code >> 3 & 15, fraction = Float(code & 7)
+            let magnitude = exponent == 0 ? fraction / 512 : (1 + fraction / 8) * powf(2, Float(exponent - 7))
+            let value = magnitude * powf(2, Float(scales.bytes[index / 32]) - 127)
+            let bits = UInt32(wide[2 * index]) << 16 | UInt32(wide[2 * index + 1]) << 24
+            #expect((code & 128 != 0 ? -value : value) == Float(bitPattern: bits))
+        }
+    }
+
+    @Test(arguments: ["ffn.experts.w2.scales", "markov_head.embed.weight"])
+    func deepseekHeadWithoutATensorIsRejected(missing: String) async throws {
+        let directory = MTPHeadFixtures.temporaryDirectory("deepseek-missing")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try MTPHeadFixtures.write(try MTPHeadFixtures.deepseekFiles().files, to: directory)
+        let whole = try await MTPHeadConverter.loadMetadata(
+            format: .deepseekDSpark, fetcher: MTPFolderSourceReader(directory: directory))
+        let name = "language_model.mtp.0." + missing
+        let metadata = MTPHeadSourceMetadata(config: whole.config, tensors: whole.tensors.filter { $0.key != name },
+                                             indexedNames: whole.indexedNames.filter { $0 != name })
+        #expect(throws: RepackError.self) {
+            _ = try MTPHeadConverter.plan(format: .deepseekDSpark, metadata: metadata, sourceLabel: "x")
+        }
+    }
+
     @Test(arguments: [
         #"{"w": {"dtype": "BF16", "shape": [2], "data_offsets": [-1, -1]}}"#,
         #"{"w": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 1e30]}}"#,

@@ -47,12 +47,31 @@ public protocol MTPDraftingRunner: AnyObject, Sendable {
     var pendingSpeculativeToken: Int32? { get }
     /// Fewest tokens a prompt-lookup match must cover to be worth drafting.
     var shortestLookupMatch: Int { get }
+    /// True when the head says itself how many of its drafts are worth
+    /// checking, down to none, instead of filling the block it is asked for.
+    var draftsByConfidence: Bool { get }
     /// The block policy's state at the end of the last completion.
     var mtpPolicyMemory: MTPBlockPolicy.Memory? { get set }
 }
 
 public extension MTPDraftingRunner {
     var shortestLookupMatch: Int { 3 }
+    var draftsByConfidence: Bool { false }
+}
+
+extension Model {
+    /// `TUFF_MTP_HEAD`, or `head.safetensors` in the `.mtp` folder beside the
+    /// model. `TUFF_MTP=off` turns the head off.
+    var mtpHeadURL: URL? {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["TUFF_MTP"] != "off" else { return nil }
+        if let path = environment["TUFF_MTP_HEAD"], path.hasPrefix("/") {
+            return URL(fileURLWithPath: path)
+        }
+        let addOn = modelDirectory.rootURL.deletingPathExtension().appendingPathExtension("mtp")
+            .appendingPathComponent("head.safetensors")
+        return FileManager.default.fileExists(atPath: addOn.path) ? addOn : nil
+    }
 }
 
 /// Drafts with the target's own multi-token prediction head, or with prompt
@@ -73,6 +92,9 @@ public final class MTPDraftTokenProducer: DraftTokenProducer, @unchecked Sendabl
     /// The most tokens a lookup round may propose (the verifier's block
     /// limit), set by the generation loop.
     public var lookupLimit = 0
+    /// The most tokens the head may propose, set by the generation loop when
+    /// that is not the block lookup is asked for. Below 2 the head is not run.
+    public var headLimit: Int?
     /// Whether the last proposal came from prompt lookup.
     public private(set) var lastProposalFromLookup = false
 
@@ -105,7 +127,9 @@ public final class MTPDraftTokenProducer: DraftTokenProducer, @unchecked Sendabl
                 lookupScore += 0.02
             }
         }
-        return try await runner.proposeMTP(history: history, maxTokens: maxTokens, startPosition: startPosition)
+        let limit = headLimit ?? maxTokens
+        if headLimit != nil, limit < 2 { return DraftProposal(tokenIDs: []) }
+        return try await runner.proposeMTP(history: history, maxTokens: limit, startPosition: startPosition)
     }
 
     /// How a lookup round went: `accepted` of its `drafts` were right.

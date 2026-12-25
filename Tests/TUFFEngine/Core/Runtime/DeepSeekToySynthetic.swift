@@ -36,8 +36,8 @@ enum DeepSeekToySynthetic {
             engramPadToken: 2, engramCompressedVocab: 60,
             engramMultipliers: [[126_560_461_023_577_221, 7_993_216_697_310_387, 59_388_597_491_149_395, 122_192_554_057_117_089],
                                 [45_461_718_510_489_333, 134_862_958_874_181_961, 17_965_265_960_519_337, 116_097_745_939_834_903]],
-            draftLayers: 0, draftBlock: 0, draftNoiseToken: 0, draftTargetLayers: [], draftMarkovRank: 0,
-            draftExperts: 0, draftTopK: 0))
+            draftLayers: 3, draftBlock: 5, draftNoiseToken: 63, draftTargetLayers: [5, 6, 7], draftMarkovRank: 16,
+            draftExperts: 8, draftTopK: 2))
 
     /// The last four tokens fold onto the first four.
     static let tokenMap: [Int32] = (0..<64).map { Int32($0 % 60) }
@@ -123,24 +123,101 @@ enum DeepSeekToySynthetic {
         }
     }
 
+    /// What the attention of the model's layers and of the drafter's has in common.
+    private static func addAttention(_ prefix: String, to source: inout Source) {
+        let ds = config.deepseek, attention = prefix + "attn."
+        let hidden = config.hiddenSize, headDim = config.headDim, wide = config.numHeads * headDim
+        let low = ds.outputGroups * ds.outputRank
+        source.fp32(attention + "attn_sink", [config.numHeads], spread: 1)
+        source.bf16(attention + "kv_norm.weight", [headDim], mean: 1, spread: 0.2)
+        source.bf16(attention + "q_norm.weight", [ds.queryRank], mean: 1, spread: 0.2)
+        source.mxfp8(attention + "wkv", rows: headDim, columns: hidden)
+        source.mxfp8(attention + "wq_a", rows: ds.queryRank, columns: hidden)
+        source.mxfp8(attention + "wq_b", rows: wide, columns: ds.queryRank)
+        source.mxfp8AsBF16(attention + "wo_a.weight", rows: low, columns: wide / ds.outputGroups)
+        source.mxfp8(attention + "wo_b", rows: hidden, columns: low)
+    }
+
+    /// The norms, the mixers and the feed-forward block of either.
+    private static func addRest(_ prefix: String, experts: Int, to source: inout Source) {
+        let ds = config.deepseek, hidden = config.hiddenSize, intermediate = config.moeIntermediateSize
+        source.bf16(prefix + "attn_norm.weight", [hidden], mean: 1, spread: 0.2)
+        source.bf16(prefix + "ffn_norm.weight", [hidden], mean: 1, spread: 0.2)
+        for block in ["attn", "ffn"] {
+            source.fp32(prefix + "hc_\(block)_fn", [ds.streams * (ds.streams + 2), ds.streams * hidden], spread: 0.05)
+            source.fp32(prefix + "hc_\(block)_base", [ds.streams * (ds.streams + 2)], spread: 0.5)
+            source.fp32(prefix + "hc_\(block)_scale", [3], mean: 1, spread: 0.2)
+        }
+        source.bf16(prefix + "ffn.gate.weight", [experts, hidden], spread: 0.1)
+        source.fp32(prefix + "ffn.gate.bias", [experts], spread: 0.05)
+        for (leaf, rows, columns) in [("w1", intermediate, hidden), ("w2", hidden, intermediate),
+                                      ("w3", intermediate, hidden)] {
+            source.mxfp8(prefix + "ffn.shared_experts.\(leaf)", rows: rows, columns: columns)
+            source.experts(prefix + "ffn.experts.\(leaf)", count: experts, rows: rows, columns: columns)
+        }
+    }
+
+    /// Writes a drafter with random weights as the release has it, converts it
+    /// and returns the head's file, in a new temporary folder.
+    static func writeHead() async throws -> URL {
+        let ds = config.deepseek, hidden = config.hiddenSize
+        var source = Source()
+        source.generator = SplitMix64(seed: 97)
+        for layer in 0..<ds.draftLayers {
+            let prefix = "mtp.\(layer)."
+            addAttention(prefix, to: &source)
+            addRest(prefix, experts: ds.draftExperts, to: &source)
+            if layer == 0 {
+                source.mxfp8(prefix + "main_proj", rows: hidden, columns: ds.draftTargetLayers.count * hidden)
+                source.bf16(prefix + "main_norm.weight", [hidden], mean: 1, spread: 0.2)
+            }
+            if layer == ds.draftLayers - 1 {
+                source.bf16(prefix + "norm.weight", [hidden], mean: 1, spread: 0.2)
+                source.bf16(prefix + "markov_head.embed.weight", [config.vocabSize, ds.draftMarkovRank], spread: 1)
+                source.bf16(prefix + "markov_head.head.weight", [config.vocabSize, ds.draftMarkovRank], spread: 0.3)
+                source.bf16(prefix + "confidence_head.proj.weight", [1, hidden + ds.draftMarkovRank], spread: 0.1)
+            }
+        }
+        let dtypes: [SourceTensor.Dtype: String] = [.bf16: "BF16", .fp32: "F32", .u32: "U32", .u8: "U8"]
+        let header = Dictionary(uniqueKeysWithValues: source.tensors.map { tensor in
+            (tensor.name, ["dtype": dtypes[tensor.dtype]!, "shape": tensor.shape.map(Int.init),
+                           "data_offsets": [Int(tensor.absoluteOffset), Int(tensor.absoluteOffset + tensor.sizeBytes)]] as [String: Any])
+        })
+        let json = try JSONSerialization.data(withJSONObject: header)
+        let text: [String: Any] = [
+            "hidden_size": hidden, "moe_intermediate_size": config.moeIntermediateSize, "vocab_size": config.vocabSize,
+            "num_nextn_predict_layers": ds.draftLayers, "dspark_block_size": ds.draftBlock,
+            "dspark_noise_token_id": ds.draftNoiseToken, "dspark_target_layer_ids": ds.draftTargetLayers,
+            "dspark_markov_rank": ds.draftMarkovRank, "dspark_n_routed_experts": ds.draftExperts,
+            "dspark_num_experts_per_tok": ds.draftTopK]
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("deepseek-toy-head-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for (name, data) in [
+            ("shard", withUnsafeBytes(of: UInt64(json.count).littleEndian) { Data($0) } + json + Data(source.bytes)),
+            ("config.json", try JSONSerialization.data(withJSONObject: ["model_type": "deepseek_v41", "text_config": text])),
+            ("model.safetensors.index.json", try JSONSerialization.data(withJSONObject: [
+                "weight_map": Dictionary(uniqueKeysWithValues: source.tensors.map { ($0.name, "shard") })]))] {
+            try data.write(to: directory.appendingPathComponent(name))
+        }
+        let reader = MTPFolderSourceReader(directory: directory)
+        let plan = try MTPHeadConverter.plan(
+            format: .deepseekDSpark, metadata: try await MTPHeadConverter.loadMetadata(format: .deepseekDSpark, fetcher: reader),
+            sourceLabel: "toy")
+        let head = directory.appendingPathComponent("head.safetensors")
+        try MTPHeadConverter.convert(plan: plan, reader: reader, outputPath: head.path)
+        return head
+    }
+
     private static func source() -> Source {
         let ds = config.deepseek
-        let hidden = config.hiddenSize, headDim = config.headDim, wide = config.numHeads * headDim
-        let intermediate = config.moeIntermediateSize, low = ds.outputGroups * ds.outputRank
+        let hidden = config.hiddenSize, headDim = config.headDim
         var source = Source()
         source.bf16("embed.weight", [config.vocabSize, hidden], spread: 1)
         source.bf16("head.weight", [config.vocabSize, hidden], spread: 0.3)
         source.bf16("norm.weight", [hidden], mean: 1, spread: 0.2)
         for layer in 0..<config.numLayers {
             let prefix = "layers.\(layer).", attention = prefix + "attn."
-            source.fp32(attention + "attn_sink", [config.numHeads], spread: 1)
-            source.bf16(attention + "kv_norm.weight", [headDim], mean: 1, spread: 0.2)
-            source.bf16(attention + "q_norm.weight", [ds.queryRank], mean: 1, spread: 0.2)
-            source.mxfp8(attention + "wkv", rows: headDim, columns: hidden)
-            source.mxfp8(attention + "wq_a", rows: ds.queryRank, columns: hidden)
-            source.mxfp8(attention + "wq_b", rows: wide, columns: ds.queryRank)
-            source.mxfp8AsBF16(attention + "wo_a.weight", rows: low, columns: wide / ds.outputGroups)
-            source.mxfp8(attention + "wo_b", rows: hidden, columns: low)
+            addAttention(prefix, to: &source)
             if ds.kvSourceLayers.contains(layer) {
                 source.bf16(attention + "compressor.wkv.weight", [headDim, hidden], spread: 0.1)
                 source.bf16(attention + "compressor.norm.weight", [headDim], mean: 1, spread: 0.2)
@@ -161,20 +238,7 @@ enum DeepSeekToySynthetic {
                              columns: ds.engramRowsPerToken * ds.engramHeadDim)
                 source.table(prefix + "engram.embed", rows: ds.engramRows[index], columns: ds.engramHeadDim)
             }
-            source.bf16(prefix + "attn_norm.weight", [hidden], mean: 1, spread: 0.2)
-            source.bf16(prefix + "ffn_norm.weight", [hidden], mean: 1, spread: 0.2)
-            for block in ["attn", "ffn"] {
-                source.fp32(prefix + "hc_\(block)_fn", [ds.streams * (ds.streams + 2), ds.streams * hidden], spread: 0.05)
-                source.fp32(prefix + "hc_\(block)_base", [ds.streams * (ds.streams + 2)], spread: 0.5)
-                source.fp32(prefix + "hc_\(block)_scale", [3], mean: 1, spread: 0.2)
-            }
-            source.bf16(prefix + "ffn.gate.weight", [config.numExperts, hidden], spread: 0.1)
-            source.fp32(prefix + "ffn.gate.bias", [config.numExperts], spread: 0.05)
-            for (leaf, rows, columns) in [("w1", intermediate, hidden), ("w2", hidden, intermediate),
-                                          ("w3", intermediate, hidden)] {
-                source.mxfp8(prefix + "ffn.shared_experts.\(leaf)", rows: rows, columns: columns)
-                source.experts(prefix + "ffn.experts.\(leaf)", count: config.numExperts, rows: rows, columns: columns)
-            }
+            addRest(prefix, experts: config.numExperts, to: &source)
         }
         return source
     }

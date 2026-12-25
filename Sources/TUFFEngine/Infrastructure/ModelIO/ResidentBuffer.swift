@@ -102,12 +102,12 @@ final class ResidentBuffer {
     /// Reads the whole buffer into memory, several parts at a time: one fault
     /// after another leaves most of the SSD idle.
     func loadPages() {
-        let part = 4 << 20, page = Int(getpagesize())
+        let part = 4 << 20, page = Int(getpagesize()), length = mappedLength
         nonisolated(unsafe) let base = mapping
         // Keeps the compiler from dropping the loads.
         let total = Atomic<UInt8>(0)
-        DispatchQueue.concurrentPerform(iterations: (mappedLength + part - 1) / part) { index in
-            let start = index * part, count = min(part, mappedLength - start)
+        DispatchQueue.concurrentPerform(iterations: (length + part - 1) / part) { index in
+            let start = index * part, count = min(part, length - start)
             _ = posix_madvise(base + start, count, POSIX_MADV_WILLNEED)
             var sum: UInt8 = 0
             for offset in stride(from: start, to: start + count, by: page) {

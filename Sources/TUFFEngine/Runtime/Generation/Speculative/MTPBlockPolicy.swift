@@ -25,6 +25,11 @@ import Foundation
 /// about 120 ms later), and one such sample kept the policy off a size that
 /// paid. Every `roundsBetweenExplores` rounds it runs one round a size
 /// above the best, so a size measured in bad conditions is measured again.
+///
+/// A head that drafts by confidence picks the size of each round itself, and
+/// some of its drafts are not worth checking at all. There is no size to
+/// learn then, and its rounds are judged as they come: by the time the last
+/// ones took per token, drafts that led to no round included.
 public struct MTPBlockPolicy: Sendable, Equatable {
     /// What one completion learned, carried to the next on the same model so
     /// it does not start from scratch.
@@ -46,6 +51,10 @@ public struct MTPBlockPolicy: Sendable, Equatable {
 
     static let warmupScalarSteps = 2
     static let roundsBeforeJudging = 3
+    /// The same for a head that drafts by confidence, declined drafts
+    /// included. These cost little, and the first few say little: two of them
+    /// after one good round would stop a head that pays.
+    static let draftsBeforeJudging = 8
     static let firstPauseTokens = 32
     static let longestPauseTokens = 512
     /// Decode steps per baseline probe, and rounds between probes. While MTP
@@ -59,6 +68,10 @@ public struct MTPBlockPolicy: Sendable, Equatable {
     static let roundsBetweenExplores = 16
 
     private let fixed: Bool
+    private let byConfidence: Bool
+    /// Wall time and tokens of the last rounds, older ones counting less.
+    private var recentNanos = 0.0
+    private var recentTokens = 0.0
     private var scalarNanos: Double?
     private var scalarSteps = 0
     private var roundNanos: [Int: Double] = [:]
@@ -77,9 +90,11 @@ public struct MTPBlockPolicy: Sendable, Equatable {
 
     /// `fixedBlock` pins the size (development override); otherwise the
     /// policy starts at three tokens and chooses up to `maximumBlock`.
+    /// `byConfidence` is for a head that chooses its rounds' sizes.
     public init(mode: SpeculativeDecodeMode, maximumBlock: Int, fixedBlock: Int? = nil,
-                memory: Memory? = nil) {
+                byConfidence: Bool = false, memory: Memory? = nil) {
         self.mode = mode
+        self.byConfidence = byConfidence
         if let fixedBlock {
             let pinned = min(max(fixedBlock, 2), 8)
             self.maximumBlock = pinned
@@ -118,7 +133,7 @@ public struct MTPBlockPolicy: Sendable, Equatable {
     public var memory: Memory {
         Memory(scalarNanos: scalarNanos, roundNanos: roundNanos, offered: offered,
                accepted: accepted, nextPause: nextPause, pauseRemaining: pauseRemaining,
-               losing: bestNanosPerToken().map { cost in
+               losing: nanosPerToken().map { cost in
                    scalarNanos.map { cost > $0 } ?? false } ?? false)
     }
 
@@ -127,6 +142,18 @@ public struct MTPBlockPolicy: Sendable, Equatable {
         guard mode != .off else { return false }
         if mode == .greedy { return true }
         return scalarSteps >= Self.warmupScalarSteps && pauseRemaining == 0 && probeRemaining == 0
+    }
+
+    /// Whether only the head is paused, or resting while decode is timed.
+    /// Prompt lookup, which such a head's rounds say nothing about, goes on.
+    public var allowsLookupOnly: Bool {
+        byConfidence && mode == .auto && scalarSteps >= Self.warmupScalarSteps && !isEnabled
+    }
+
+    /// The most tokens a head that drafts by confidence may propose, nil for others.
+    public var headLimit: Int? {
+        guard byConfidence else { return nil }
+        return isEnabled ? maximumBlock : 0
     }
 
     /// One plain decode step and its wall time.
@@ -141,7 +168,7 @@ public struct MTPBlockPolicy: Sendable, Equatable {
             if probeRemaining == 0 {
                 scalarNanos = probeSamples.reduce(0, +) / Double(probeSamples.count)
                 probeSamples.removeAll()
-                if let best = bestNanosPerToken(), let scalarNanos {
+                if let best = nanosPerToken(), let scalarNanos {
                     if best > scalarNanos {
                         pause()
                     }
@@ -163,6 +190,8 @@ public struct MTPBlockPolicy: Sendable, Equatable {
             offered = 0
             accepted = 0
             rounds = 0
+            recentNanos = 0
+            recentTokens = 0
             if !fixed { block = min(3, maximumBlock) }
         }
     }
@@ -172,6 +201,10 @@ public struct MTPBlockPolicy: Sendable, Equatable {
     public mutating func recordRound(block size: Int, nanos sample: UInt64, committed: Int) {
         guard mode != .off, size >= 2, committed >= 1 else { return }
         let value = max(Double(sample), 1)
+        if byConfidence {
+            recordRecent(nanos: value, tokens: committed)
+            return
+        }
         if fixed || timedSizes.contains(size) {
             roundNanos[size] = roundNanos[size].map { $0 * 0.6 + value * 0.4 } ?? value
         }
@@ -194,6 +227,10 @@ public struct MTPBlockPolicy: Sendable, Equatable {
             block += 1
             roundsSinceExplore = 0
         }
+        probeWhenDue()
+    }
+
+    private mutating func probeWhenDue() {
         roundsSinceProbe += 1
         let due = probesTaken == 0 ? Self.roundsBeforeJudging : probeGap
         if mode == .auto, roundsSinceProbe >= due {
@@ -201,6 +238,25 @@ public struct MTPBlockPolicy: Sendable, Equatable {
             probesTaken += 1
             roundsSinceProbe = 0
         }
+    }
+
+    /// A draft that took `nanos` and proposed nothing. The token it was for
+    /// is decoded on its own.
+    public mutating func recordDeclined(nanos sample: UInt64) {
+        guard byConfidence, mode != .off, let scalarNanos else { return }
+        recordRecent(nanos: Double(sample) + scalarNanos, tokens: 1)
+    }
+
+    private mutating func recordRecent(nanos: Double, tokens: Int) {
+        recentNanos = recentNanos * 0.9 + nanos
+        recentTokens = recentTokens * 0.9 + Double(tokens)
+        rounds += 1
+        guard mode == .auto else { return }
+        if let cost = nanosPerToken(), let scalarNanos, cost > scalarNanos {
+            pause()
+            return
+        }
+        probeWhenDue()
     }
 
     private mutating func pause() {
@@ -223,7 +279,11 @@ public struct MTPBlockPolicy: Sendable, Equatable {
         return ranked.sorted { $0.nanosPerToken < $1.nanosPerToken }
     }
 
-    private func bestNanosPerToken() -> Double? { rankedSizes().first?.nanosPerToken }
+    /// Nil until there is enough to judge by.
+    private func nanosPerToken() -> Double? {
+        if byConfidence { return rounds >= Self.draftsBeforeJudging ? recentNanos / recentTokens : nil }
+        return rankedSizes().first?.nanosPerToken
+    }
 
     @discardableResult
     private mutating func chooseBlock() -> Double? {

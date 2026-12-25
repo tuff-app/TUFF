@@ -142,6 +142,52 @@ enum MTPHeadFixtures {
                 "model.safetensors.index.json": index]
     }
 
+    // MARK: DeepSeek V4.1
+
+    /// One drafter layer with two experts, in the formats of the release:
+    /// packed codes as U32 and U8, and one BF16 matrix that holds MXFP8 values.
+    static let deepseekConfig = #"{"model_type": "deepseek_v41", "text_config": {"hidden_size": 64, "moe_intermediate_size": 32, "vocab_size": 8, "num_nextn_predict_layers": 1, "dspark_block_size": 5, "dspark_noise_token_id": 7, "dspark_target_layer_ids": [1, 2], "dspark_markov_rank": 4, "dspark_n_routed_experts": 2, "dspark_num_experts_per_tok": 1}}"#
+    static let deepseekTensors: [(name: String, dtype: String, shape: [Int])] = [
+        ("attn.wo_a.weight", "BF16", [4, 64]), ("attn.wkv.weight", "U32", [8, 16]), ("attn.wkv.scales", "U8", [8, 2]),
+        ("attn.attn_sink", "F32", [2]), ("attn_norm.weight", "BF16", [64]),
+        ("ffn.gate.bias", "F32", [2]), ("ffn.gate.bias_vl", "F32", [2]),
+        ("ffn.experts.w1.weight", "U32", [2, 32, 8]), ("ffn.experts.w1.scales", "U8", [2, 32, 2]),
+        ("ffn.experts.w2.weight", "U32", [2, 64, 4]), ("ffn.experts.w2.scales", "U8", [2, 64, 1]),
+        ("ffn.experts.w3.weight", "U32", [2, 32, 8]), ("ffn.experts.w3.scales", "U8", [2, 32, 2]),
+        ("markov_head.embed.weight", "BF16", [8, 4]), ("markov_head.head.weight", "BF16", [8, 4]),
+    ]
+
+    /// The files, and every tensor's bytes by its name after `mtp.0.`.
+    static func deepseekFiles() throws -> (files: [String: Data], tensors: [String: Data]) {
+        var generator = LCG(state: 4), body = Data(), tensors: [String: Data] = [:]
+        var header: [String: Any] = [:], map: [String: String] = [:]
+        for (name, dtype, shape) in deepseekTensors {
+            let count = shape.reduce(1, *)
+            var bytes = Data()
+            if name == "attn.wo_a.weight" {
+                // Halves up to 7.5: E4M3 values times a power of two.
+                for _ in 0..<count {
+                    let bits = UInt16((Float(Int(generator.next() >> 16) % 31 - 15) / 2).bitPattern >> 16)
+                    bytes += [UInt8(bits & 255), UInt8(bits >> 8)]
+                }
+            } else {
+                for _ in 0..<count * ["U8": 1, "BF16": 2][dtype, default: 4] {
+                    bytes.append(UInt8(generator.next() >> 16 & 255))
+                }
+            }
+            header["language_model.mtp.0." + name] = [
+                "dtype": dtype, "shape": shape, "data_offsets": [body.count, body.count + bytes.count]]
+            map["language_model.mtp.0." + name] = "model-1.safetensors"
+            tensors[name] = bytes
+            body += bytes
+        }
+        let json = try JSONSerialization.data(withJSONObject: header)
+        let shard = withUnsafeBytes(of: UInt64(json.count).littleEndian) { Data($0) } + json + body
+        let index = try JSONSerialization.data(withJSONObject: ["weight_map": map])
+        return (["config.json": Data(deepseekConfig.utf8), "model.safetensors.index.json": index,
+                 "model-1.safetensors": shard], tensors)
+    }
+
     static func write(_ files: [String: Data], to directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         for (name, data) in files { try data.write(to: directory.appendingPathComponent(name)) }

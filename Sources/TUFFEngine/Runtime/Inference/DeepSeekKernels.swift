@@ -2,7 +2,7 @@ import Foundation
 import Metal
 import TUFFFormat
 
-/// The compute pipelines of `deepseek.metal`.
+/// The compute pipelines of `deepseek.metal` and `deepseek_mtp.metal`.
 struct DeepSeekKernels {
     static let names = [
         "ds_act_quant", "ds_mxfp8_gemv", "ds_mxfp4_gemv", "ds_bf16_gemv", "ds_bf16_gemv_half",
@@ -13,6 +13,7 @@ struct DeepSeekKernels {
         "ds_to_half", "ds_split_groups_half", "ds_merge_groups",
         "ds_bf16_block", "ds_hc_project_block", "ds_hc_square", "ds_index_scores_block",
         "ds_attention_scores_block", "ds_attention_softmax", "ds_attention_mix_block",
+        "ds_mtp_tap",
     ]
     /// The products of several rows that share the loads of the weights, one
     /// pipeline for each number of rows.

@@ -175,6 +175,7 @@ extension LeasedModelRunner: MTPDraftingRunner {
     public var pendingSpeculativeToken: Int32? { runner.pendingSpeculativeToken }
 
     public var shortestLookupMatch: Int { runner.shortestLookupMatch }
+    public var draftsByConfidence: Bool { runner.draftsByConfidence }
 
     public var mtpPolicyMemory: MTPBlockPolicy.Memory? {
         get { runner.mtpPolicyMemory }

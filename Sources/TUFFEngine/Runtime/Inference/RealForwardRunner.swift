@@ -1445,20 +1445,6 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     public var mtpPolicyMemory: MTPBlockPolicy.Memory?
     private var rewindingSpeculativeBlock = false
 
-    /// `TUFF_MTP_HEAD`, or `head.safetensors` in the `.mtp` folder beside the
-    /// model. `TUFF_MTP=off` turns the head off.
-    private var mtpHeadURL: URL? {
-        let environment = ProcessInfo.processInfo.environment
-        guard environment["TUFF_MTP"] != "off" else { return nil }
-        if let path = environment["TUFF_MTP_HEAD"], path.hasPrefix("/") {
-            return URL(fileURLWithPath: path)
-        }
-        let root = model.modelDirectory.rootURL
-        let addOn = root.deletingPathExtension().appendingPathExtension("mtp")
-            .appendingPathComponent("head.safetensors")
-        return FileManager.default.fileExists(atPath: addOn.path) ? addOn : nil
-    }
-
     /// Values the tap keeps per position: the residual, which for a
     /// hyper-connection model is every stream.
     var mtpTapWidth: Int {
@@ -1594,7 +1580,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         if mtpDrafter != nil || gemmaDrafter != nil || qwen4Drafter != nil { return true }
         if cfg.hyperConnection.isEnabled {
             guard !mtpLoadAttempted, Self.hyperConnectionVerifies(cfg), !cfg.routerScaled,
-                  speculativeRowsAvailable, let url = mtpHeadURL else { return false }
+                  speculativeRowsAvailable, let url = model.mtpHeadURL else { return false }
             mtpLoadAttempted = true
             do {
                 let drafter = try makeQwen4Drafter(url: url)
@@ -1612,7 +1598,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             }
         }
         if cfg.family == .gemma4 {
-            guard !mtpLoadAttempted, speculativeRowsAvailable, let url = mtpHeadURL else { return false }
+            guard !mtpLoadAttempted, speculativeRowsAvailable, let url = model.mtpHeadURL else { return false }
             mtpLoadAttempted = true
             do {
                 guard let drafter = try prepareGemmaDrafter(url: url),
@@ -1634,7 +1620,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         guard !mtpLoadAttempted,
               cfg.family == .qwen36, moe == nil, cfg.attnOutputGate,
               !cfg.hyperConnection.isEnabled, qwenSparseAttention == nil,
-              speculativeRowsAvailable, let url = mtpHeadURL else { return false }
+              speculativeRowsAvailable, let url = model.mtpHeadURL else { return false }
         mtpLoadAttempted = true
         do {
             let weights = try QwenMTPHeadWeights(

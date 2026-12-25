@@ -105,10 +105,9 @@ final class NgramTableReader {
     /// leaves more than half of it idle.
     private static let readers = 32
 
-    private static func forEach(_ count: Int, _ body: (Int) -> Void) {
+    private static func forEach(_ count: Int, _ body: @Sendable (Int) -> Void) {
         guard count > 1_024 else { return DispatchQueue.concurrentPerform(iterations: count, execute: body) }
         withoutActuallyEscaping(body) { body in
-            nonisolated(unsafe) let body = body
             let group = DispatchGroup()
             for reader in 0..<readers {
                 DispatchQueue.global(qos: .userInitiated).async(group: group) {
