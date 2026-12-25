@@ -3,9 +3,9 @@ import Darwin
 import Metal
 import Synchronization
 
-/// One reusable layer allocation. Views remain stable, but their contents are
-/// valid only between prepare(layer:) and the next preparation. The runner
-/// must finish GPU work before it calls prepare again.
+/// Reusable layer allocations. Views remain stable, but their contents are
+/// valid only between prepare(layer:) and finish(layer:), or the next
+/// preparation. The runner must finish a layer's GPU work before either.
 final class DenseLayerStorage {
     struct Slice: Equatable {
         let name: String
@@ -17,10 +17,28 @@ final class DenseLayerStorage {
         let layers: [Int: [Slice]]
         let stagingBytes: UInt64
     }
+    /// One layer's read into its buffer.
+    private final class Read: Sendable {
+        let layer: Int
+        let group = DispatchGroup()
+        let failure = Mutex<Int32>(0)
+        init(layer: Int) { self.layer = layer }
+    }
+    /// Buffers whole layers take turns in: one is computed while the next
+    /// layer is read into the other.
+    private static let wholeLayerBuffers = 2
+    /// Concurrent reads of whole layers. One at a time leaves most of the SSD idle.
+    private static let readers = 4
+    private static let readBytes = 4 << 20
+
     let plan: Plan
-    let buffer: MTLBuffer
+    let buffers: [MTLBuffer]
+    /// The layers that share each buffer, in the order they run.
+    private let turns: [[Int]]
+    private var reads: [Read?]
+    private let queue = OperationQueue()
     private let fd: Int32
-    private let slicesByName: [String: Slice]
+    private let slicesByName: [String: (slice: Slice, buffer: Int)]
     private var preparedLayer: Int?
     private(set) var logicalBytesRead: UInt64 = 0
     /// Page-aligned file range of each layer, when layers are read whole.
@@ -109,14 +127,26 @@ final class DenseLayerStorage {
         } else {
             (plan, spans) = (packed, [:])
         }
-        guard plan.stagingBytes > 0,
-              let allocation = device.makeBuffer(length: Int(plan.stagingBytes),
-                                                 options: .storageModeShared) else {
-            throw ModelError.residentBufferWrapFailed
+        guard plan.stagingBytes > 0 else { throw ModelError.residentBufferWrapFailed }
+        let layers = plan.layers.keys.sorted(), stagingBytes = Int(plan.stagingBytes)
+        let count = readsWholeLayers ? min(Self.wholeLayerBuffers, layers.count) : 1
+        turns = (0..<count).map { first in stride(from: first, to: layers.count, by: count).map { layers[$0] } }
+        buffers = try turns.map { _ in
+            guard let allocation = device.makeBuffer(length: stagingBytes, options: .storageModeShared) else {
+                throw ModelError.residentBufferWrapFailed
+            }
+            allocation.label = "dense.layer-staging"
+            return allocation
         }
-        buffer = allocation
-        buffer.label = "dense.layer-staging"
-        slicesByName = Dictionary(uniqueKeysWithValues: plan.layers.values.flatMap { $0 }.map { ($0.name, $0) })
+        reads = turns.map { _ in nil }
+        queue.name = "tuff.dense-layer-reads"
+        queue.maxConcurrentOperationCount = Self.readers
+        queue.qualityOfService = .userInitiated
+        var named: [String: (slice: Slice, buffer: Int)] = [:]
+        for (index, layers) in turns.enumerated() {
+            for layer in layers { for slice in plan.layers[layer]! { named[slice.name] = (slice, index) } }
+        }
+        slicesByName = named
         fd = fcntl(fileDescriptor, F_DUPFD_CLOEXEC, 0)
         guard fd >= 0 else { throw ModelError.posixFailed(call: "dup dense weights", errno: errno) }
         // Staging already owns a bounded copy. A second file-system cache
@@ -126,30 +156,44 @@ final class DenseLayerStorage {
         }
     }
 
-    deinit { close(fd) }
+    deinit {
+        for read in reads { read?.group.wait() }
+        close(fd)
+    }
 
     func resolve(_ name: String) -> ResidentBufferSet.ResolvedEntry? {
-        guard let slice = slicesByName[name] else { return nil }
-        return .init(buffer: buffer,
+        guard let (slice, buffer) = slicesByName[name] else { return nil }
+        return .init(buffer: buffers[buffer],
                      regionFileOffset: slice.sourceOffset, bufferOffset: slice.destinationOffset)
     }
 
+    /// Whether `prepare` would return at once.
+    func isReady(layer: Int) -> Bool {
+        guard spans[layer] != nil, let index = bufferIndex(layer) else { return plan.layers[layer] == nil }
+        guard let read = reads[index], read.layer == layer else { return false }
+        return read.group.wait(timeout: .now()) == .success
+    }
+
     func prepare(layer: Int) throws {
-        guard preparedLayer != layer, let slices = plan.layers[layer] else { return }
-        preparedLayer = nil
-        if let span = spans[layer] {
+        if let span = spans[layer], let index = bufferIndex(layer) {
             try Task.checkCancellation()
-            try readWhole(span)
-            logicalBytesRead &+= span.upperBound - span.lowerBound
-            preparedLayer = layer
+            let read = start(layer, span: span, into: index)
+            read.group.wait()
+            let code = read.failure.withLock { $0 }
+            guard code == 0 else {
+                reads[index] = nil
+                throw ModelError.posixFailed(call: "pread dense layer", errno: code)
+            }
             return
         }
+        guard preparedLayer != layer, let slices = plan.layers[layer] else { return }
+        preparedLayer = nil
         for slice in slices {
             var done: UInt64 = 0
             while done < slice.size {
                 try Task.checkCancellation()
                 let count = Int(min(slice.size - done, 1 << 20))
-                let result = pread(fd, buffer.contents().advanced(by: Int(slice.destinationOffset + done)),
+                let result = pread(fd, buffers[0].contents().advanced(by: Int(slice.destinationOffset + done)),
                                    count, off_t(slice.sourceOffset + done))
                 if result < 0 && errno == EINTR { continue }
                 guard result > 0 else {
@@ -162,27 +206,45 @@ final class DenseLayerStorage {
         preparedLayer = layer
     }
 
-    /// One read at a time leaves most of the SSD idle.
-    private func readWhole(_ span: Range<UInt64>) throws {
-        let part = 4 << 20, total = Int(span.upperBound - span.lowerBound)
-        let failure = Mutex<Int32>(0)
-        nonisolated(unsafe) let target = buffer.contents()
-        let descriptor = fd
-        DispatchQueue.concurrentPerform(iterations: (total + part - 1) / part) { index in
-            var at = index * part
-            let end = min(total, at + part)
-            while at < end {
-                let result = pread(descriptor, target + at, end - at, off_t(span.lowerBound) + off_t(at))
-                if result < 0 && errno == EINTR { continue }
-                guard result > 0 else {
-                    let code = result == 0 ? EIO : errno
-                    failure.withLock { $0 = code }
-                    return
+    /// The GPU is done with a whole layer, so its buffer takes the next one.
+    /// After the last layer that is the first of the next pass.
+    func finish(layer: Int) {
+        guard spans[layer] != nil, let index = bufferIndex(layer), reads[index]?.layer == layer,
+              let turn = turns[index].firstIndex(of: layer) else { return }
+        let next = turns[index][(turn + 1) % turns[index].count]
+        if let span = spans[next] { _ = start(next, span: span, into: index) }
+    }
+
+    private func bufferIndex(_ layer: Int) -> Int? { turns.firstIndex { $0.contains(layer) } }
+
+    /// Reads a layer into its buffer unless it is there or on its way.
+    private func start(_ layer: Int, span: Range<UInt64>, into index: Int) -> Read {
+        if let read = reads[index] {
+            if read.layer == layer { return read }
+            read.group.wait()
+        }
+        let read = Read(layer: layer), descriptor = fd, total = Int(span.upperBound - span.lowerBound)
+        nonisolated(unsafe) let buffer = buffers[index]
+        for start in stride(from: 0, to: total, by: Self.readBytes) {
+            read.group.enter()
+            queue.addOperation {
+                defer { read.group.leave() }
+                var at = start
+                let end = min(total, start + Self.readBytes)
+                while at < end {
+                    let result = pread(descriptor, buffer.contents() + at, end - at, off_t(span.lowerBound) + off_t(at))
+                    if result < 0 && errno == EINTR { continue }
+                    guard result > 0 else {
+                        let code = result == 0 ? EIO : errno
+                        read.failure.withLock { $0 = code }
+                        return
+                    }
+                    at += result
                 }
-                at += result
             }
         }
-        let code = failure.withLock { $0 }
-        guard code == 0 else { throw ModelError.posixFailed(call: "pread dense layer", errno: code) }
+        reads[index] = read
+        logicalBytesRead &+= UInt64(total)
+        return read
     }
 }

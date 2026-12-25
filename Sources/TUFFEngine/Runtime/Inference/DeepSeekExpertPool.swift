@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Metal
+import Synchronization
 import TUFFInferenceTypes
 
 /// Routed experts for a Mac whose memory they outgrow many times over.
@@ -22,14 +23,23 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         let layer: Int
         let experts: [Int]
         fileprivate let slots: [Int]
-        fileprivate let group = DispatchGroup()
-        fileprivate let lock = NSLock()
-        fileprivate var failure: Error?
-        fileprivate init(layer: Int, experts: [Int], slots: [Int]) {
+        fileprivate let reads: [Read]
+        fileprivate init(layer: Int, experts: [Int], slots: [Int], reads: [Read]) {
             self.layer = layer
             self.experts = experts
             self.slots = slots
+            self.reads = reads
         }
+    }
+
+    /// One expert on its way into a slot.
+    fileprivate final class Read: Sendable {
+        /// Reads are done in about the order they are started.
+        let order: Int
+        let group = DispatchGroup()
+        let state = Mutex<(failure: Error?, dropped: Bool)>((nil, false))
+        var isRunning: Bool { group.wait(timeout: .now()) == .timedOut }
+        init(order: Int) { self.order = order }
     }
 
     private struct Slot {
@@ -39,6 +49,8 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         var expert = -1
         var lastUse = 0
         var pins = 0
+        /// The read that filled it, or is filling it.
+        var read: Read?
     }
 
     private struct LayerFile {
@@ -57,7 +69,10 @@ final class DeepSeekExpertPool: @unchecked Sendable {
     private let slotBytes: Int
     private var slots: [Slot] = []
     private var files: [LayerFile?]
+    /// Slots pinned for `guess`.
+    private var guessed: [Int] = []
     private var clock = 0
+    private var started = 0
     private let queue = OperationQueue()
     private let metricsLock = NSLock()
     private var metrics = ExpertReadMetrics()
@@ -110,82 +125,143 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         return file
     }
 
+    /// Starts reading experts `layer` will probably ask for, likeliest first.
+    /// Its `begin` takes over the right ones and drops the others, so a wrong
+    /// guess costs SSD time and nothing else. Called from the runner only.
+    func guess(layer: Int, experts: [Int]) throws {
+        let file = try file(layer)
+        dropGuesses(except: nil)
+        clock += 1
+        for expert in experts where slot(layer: layer, expert: expert) == nil {
+            guard let slot = freeSlot(), slots[slot].read?.isRunning != true else { return }
+            slots[slot].pins += 1
+            guessed.append(slot)
+            start(file, layer: layer, expert: expert, slot: slot, guess: true)
+        }
+    }
+
+    private func dropGuesses(except wanted: (layer: Int, experts: [Int])?) {
+        for slot in guessed {
+            slots[slot].pins -= 1
+            if let wanted, slots[slot].layer == wanted.layer, wanted.experts.contains(slots[slot].expert) { continue }
+            guard let read = slots[slot].read, read.isRunning else { continue }
+            read.state.withLock { $0.dropped = true }
+            slots[slot].layer = -1
+        }
+        guessed.removeAll()
+    }
+
+    private func slot(layer: Int, expert: Int) -> Int? {
+        slots.firstIndex { $0.layer == layer && $0.expert == expert }
+    }
+
+    /// The least recently used slot nobody holds; one still being read into
+    /// for a dropped guess only if there is no other.
+    private func freeSlot() -> Int? {
+        let free = slots.indices.filter { slots[$0].pins == 0 }.sorted { slots[$0].lastUse < slots[$1].lastUse }
+        return free.first { slots[$0].read?.isRunning != true } ?? free.first
+    }
+
+    private func start(_ file: LayerFile, layer: Int, expert: Int, slot: Int, guess: Bool) {
+        // A dropped guess may still be writing here.
+        slots[slot].read?.group.wait()
+        let read = Read(order: started)
+        started += 1
+        slots[slot].layer = layer
+        slots[slot].expert = expert
+        slots[slot].lastUse = clock
+        slots[slot].read = read
+        nonisolated(unsafe) let target = slots[slot].pointer
+        let base = file.offsets[expert]
+        for at in stride(from: 0, to: file.bytes, by: Self.readBytes) {
+            let count = min(Self.readBytes, file.bytes - at)
+            read.group.enter()
+            queue.addOperation { [self] in
+                defer { read.group.leave() }
+                guard !read.state.withLock({ $0.dropped }) else { return }
+                do {
+                    try Self.read(file.descriptor, into: target + at, offset: base + UInt64(at), count: count)
+                    record(reads: at == 0 ? 1 : 0, bytes: count, guess: guess)
+                } catch {
+                    read.state.withLock { if $0.failure == nil { $0.failure = error } }
+                }
+            }
+        }
+    }
+
     /// Starts reading the experts of one layer that are not already here.
     /// Called from the runner only; never more than `capacity` pinned at once.
     func begin(layer: Int, experts: [Int]) throws -> Batch {
         let file = try file(layer)
+        dropGuesses(except: (layer, experts))
         clock += 1
-        var chosen: [Int] = [], misses: [(slot: Int, expert: Int)] = []
+        var chosen: [Int] = [], misses: [Int] = []
         for expert in experts {
-            if let hit = slots.firstIndex(where: { $0.layer == layer && $0.expert == expert }) {
-                chosen.append(hit)
-            } else {
-                guard let slot = slots.indices.filter({ slots[$0].pins == 0 })
-                    .min(by: { slots[$0].lastUse < slots[$1].lastUse }) else {
-                    for slot in chosen { slots[slot].pins -= 1 }
-                    // Nothing has been read into the slots claimed here.
-                    for miss in misses { slots[miss.slot].layer = -1 }
-                    throw ModelError.indexCorrupt(detail:
-                        "DeepSeek expert pool of \(capacity) is too small for \(experts.count) more experts")
-                }
-                slots[slot].layer = layer
-                slots[slot].expert = expert
-                chosen.append(slot)
-                misses.append((slot, expert))
+            let hit = slot(layer: layer, expert: expert)
+            guard let slot = hit ?? freeSlot() else {
+                for slot in chosen { slots[slot].pins -= 1 }
+                for slot in misses { slots[slot].layer = -1 }
+                throw ModelError.indexCorrupt(detail:
+                    "DeepSeek expert pool of \(capacity) is too small for \(experts.count) more experts")
             }
-            slots[chosen[chosen.count - 1]].pins += 1
-            slots[chosen[chosen.count - 1]].lastUse = clock
+            if hit == nil {
+                start(file, layer: layer, expert: expert, slot: slot, guess: false)
+                misses.append(slot)
+            }
+            chosen.append(slot)
+            slots[slot].pins += 1
+            slots[slot].lastUse = clock
         }
         metricsLock.lock()
         metrics.demandRequests += UInt64(experts.count)
         metricsLock.unlock()
-        let batch = Batch(layer: layer, experts: experts, slots: chosen)
-        for miss in misses {
-            nonisolated(unsafe) let target = slots[miss.slot].pointer
-            let base = file.offsets[miss.expert]
-            var start = 0
-            while start < file.bytes {
-                let at = start, count = min(Self.readBytes, file.bytes - start)
-                batch.group.enter()
-                queue.addOperation { [self] in
-                    defer { batch.group.leave() }
-                    do {
-                        try Self.read(file.descriptor, into: target + at, offset: base + UInt64(at), count: count)
-                        record(reads: at == 0 ? 1 : 0, bytes: count)
-                    } catch {
-                        batch.lock.lock()
-                        if batch.failure == nil { batch.failure = error }
-                        batch.lock.unlock()
-                    }
-                }
-                start += count
-            }
-        }
-        return batch
+        return Batch(layer: layer, experts: experts, slots: chosen, reads: chosen.map { slots[$0].read! })
+    }
+
+    func buffer(_ batch: Batch, _ index: Int) -> MTLBuffer { slots[batch.slots[index]].buffer }
+
+    /// Waits until one of the batch's experts at `indices` is here, or its
+    /// read has failed, which `check` finds.
+    func waitForAny(_ batch: Batch, of indices: [Int]) -> Int {
+        if let ready = indices.first(where: { !batch.reads[$0].isRunning }) { return ready }
+        let next = indices.min { batch.reads[$0].order < batch.reads[$1].order }!
+        batch.reads[next].group.wait()
+        return next
+    }
+
+    /// Throws if a read of the batch failed. Waits for all of them.
+    func check(_ batch: Batch) throws {
+        for read in batch.reads { read.group.wait() }
+        guard let failure = batch.reads.lazy.compactMap({ $0.state.withLock { $0.failure } }).first else { return }
+        // What the failed read left behind must not be taken for an expert.
+        for slot in batch.slots { slots[slot].layer = -1 }
+        throw failure
     }
 
     /// Waits for a batch's reads and returns its experts in the order asked for.
     func wait(_ batch: Batch) throws -> [MTLBuffer] {
-        batch.group.wait()
-        if let failure = batch.failure {
-            // What the failed read left behind must not be taken for an expert.
-            for slot in batch.slots { slots[slot].layer = -1 }
+        do { try check(batch) } catch {
             release(batch)
-            throw failure
+            throw error
         }
         return batch.slots.map { slots[$0].buffer }
     }
 
     /// Lets a batch's buffers be overwritten. Only once the GPU is done with them.
     func release(_ batch: Batch) {
-        batch.group.wait()
+        for read in batch.reads { read.group.wait() }
         for slot in batch.slots { slots[slot].pins -= 1 }
     }
 
-    private func record(reads: Int, bytes: Int) {
+    private func record(reads: Int, bytes: Int, guess: Bool) {
         metricsLock.lock()
-        metrics.demandReads += UInt64(reads)
-        metrics.demandBytes += UInt64(bytes)
+        if guess {
+            metrics.prefetchReads += UInt64(reads)
+            metrics.prefetchBytes += UInt64(bytes)
+        } else {
+            metrics.demandReads += UInt64(reads)
+            metrics.demandBytes += UInt64(bytes)
+        }
         metricsLock.unlock()
     }
 

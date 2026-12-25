@@ -136,9 +136,11 @@ final class ResidentBufferSet {
 
     private let denseLayers: DenseLayerStorage?
     var stagesDenseLayers: Bool { denseLayers != nil }
-    var denseStagingBytes: UInt64 { denseLayers?.plan.stagingBytes ?? 0 }
+    var denseStagingBytes: UInt64 { denseLayers.map { $0.plan.stagingBytes * UInt64($0.buffers.count) } ?? 0 }
     var streamedProjectionLayers: Set<Int> { Set(denseLayers?.plan.layers.keys.map { $0 } ?? []) }
     func prepareDenseLayer(_ layer: Int) throws { try denseLayers?.prepare(layer: layer) }
+    func denseLayerIsReady(_ layer: Int) -> Bool { denseLayers?.isReady(layer: layer) ?? true }
+    func finishDenseLayer(_ layer: Int) { denseLayers?.finish(layer: layer) }
 
     private let buffers: [ResidentBuffer]
     var metalBuffers: [MTLBuffer] { buffers.map(\.buffer) }
@@ -264,7 +266,7 @@ final class ResidentBufferSet {
             let set = try device.makeResidencySet(descriptor: MTLResidencySetDescriptor())
             let embedding = lookup["language_model.model.embed_tokens.weight"]
             for (index, region) in opened.enumerated() where index != embedding { set.addAllocation(region.buffer) }
-            if let denseLayers { set.addAllocation(denseLayers.buffer) }
+            for buffer in denseLayers?.buffers ?? [] { set.addAllocation(buffer) }
             set.commit()
             set.requestResidency()
             residency = set

@@ -42,6 +42,27 @@ import TUFFModelCatalog
         }
         #expect(AppAutomaticLayoutPlanner.runtimeWeights(layout, memoryBytes: 64 << 30) == layout.layout)
     }
+
+    /// Two streamed layers are in memory at a time, and the ones that are
+    /// streamed lie apart, so each is read while others are computed.
+    @Test func deepSeekStreamsSmallLayersThatLieApart() throws {
+        let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.deepseekV41Flash)
+        let layout = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: descriptor))
+        let bytes = layout.layout.denseGroupBytes, order = AppAutomaticLayoutPlanner.denseOrder(layout)
+        #expect(order.sorted() == Array(bytes.indices))
+        #expect(order.map { bytes[$0] } == bytes.sorted(by: >))
+        for count in 2...12 {
+            let streamed = order.suffix(count).sorted()
+            #expect(zip(streamed, streamed.dropFirst()).allSatisfy { $1 - $0 > 1 }, "\(streamed)")
+            #expect(AppAutomaticLayoutPlanner.stagingBytes(layout, streamed: streamed.map { bytes[$0] })
+                    >= 2 * streamed.map { bytes[$0] }.max()!)
+        }
+        #expect(AppAutomaticLayoutPlanner.stagingBytes(layout, streamed: []) == 0)
+        // The whole of it fits beside a useful context on a 16 GB Mac.
+        let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device(16),
+            profile: .balanced, layoutSummary: layout))
+        #expect(plan.residentLayerCount == bytes.count)
+    }
     private func device(
         _ gibibytes: UInt64,
         availableGibibytes: UInt64? = nil

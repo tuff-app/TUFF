@@ -35,6 +35,26 @@ enum AppAutomaticLayoutPlanner {
             rowAccessTables: weights.rowAccessTables)
     }
 
+    /// Room for streamed layers. DeepSeek reads one while it computes another.
+    static func stagingBytes(_ summary: ModelWeightLayoutSummary, streamed: [UInt64]) -> UInt64 {
+        guard let largest = streamed.max() else { return 0 }
+        let buffers = summary.architectureID == ModelVariant.deepseekV41Flash.rawValue ? min(2, streamed.count) : 1
+        return max(summary.minimumDenseStagingBytes, largest * UInt64(buffers))
+    }
+
+    /// The order layers are kept in memory, largest first. DeepSeek reads a
+    /// streamed layer during the layers before it, so among equals the ones
+    /// left out are spread over the model instead of being its last.
+    static func denseOrder(_ summary: ModelWeightLayoutSummary) -> [Int] {
+        let bytes = summary.layout.denseGroupBytes
+        guard summary.architectureID == ModelVariant.deepseekV41Flash.rawValue else {
+            return bytes.indices.sorted { bytes[$0] > bytes[$1] }
+        }
+        let bits = Int.bitWidth - max(1, bytes.count - 1).leadingZeroBitCount
+        func reversed(_ index: Int) -> Int { (0..<bits).reduce(0) { $0 << 1 | (index >> $1) & 1 } }
+        return bytes.indices.sorted { (bytes[$0], reversed($0)) > (bytes[$1], reversed($1)) }
+    }
+
     static func estimate(catalog: TUFFModelDescriptor, summary: ModelWeightLayoutSummary,
                          context: Int, slots: Int, chunk: Int,
                          densePolicy: DenseResidencyPolicy, retainedBytes: UInt64 = ConversationRetentionBudget.defaultCapBytes,
@@ -63,7 +83,7 @@ enum AppAutomaticLayoutPlanner {
             allocation: InferenceAllocation(residentDenseGroups: layers,
                 expertSlotsByLayer: weights.expertLayers.map { min(slots, $0.expertCount) },
                 contextTokens: context, scratchBytes: scratch,
-                stagingBytes: streamed.isEmpty ? 0 : max(summary.minimumDenseStagingBytes, streamed.max()!),
+                stagingBytes: stagingBytes(summary, streamed: streamed),
                 retainedStateBytes: retainedBytes,
                 hostAndHelperBytes: 1 << 30, transitionReserveBytes: kv.growthOverlapBytes,
                 residentRowsByTable: weights.rowAccessTables.map { _ in 0 }))
@@ -103,9 +123,7 @@ enum AppAutomaticLayoutPlanner {
         guard contexts.allSatisfy({ $0 > 0 && $0 <= catalog.maximumContextTokens }) else { return [] }
         let slots = weights.expertLayers.isEmpty ? [catalog.runtimeDefaults.expertCacheSlots]
             : descriptor.usefulExpertCacheSlotCounts
-        let denseOrder = weights.denseGroupBytes.indices.sorted {
-            weights.denseGroupBytes[$0] > weights.denseGroupBytes[$1]
-        }
+        let denseOrder = denseOrder(summary)
         let groupCounts = Array(0...denseOrder.count)
         var result: [Candidate] = []
         let chunks = Set(AppRuntimeOptions.allowedPrefillChunkTokens.filter { $0 <= recommendedChunk } + [recommendedChunk]).sorted()
@@ -124,9 +142,8 @@ enum AppAutomaticLayoutPlanner {
                         let layers = Set(denseOrder.prefix(count))
                         // Whole-page accounting can exceed the compact staged
                         // span. Reserving the larger value is conservative.
-                        let staging = denseOrder.count == count ? 0
-                            : max(summary.minimumDenseStagingBytes,
-                                weights.denseGroupBytes.enumerated().filter { !layers.contains($0.offset) }.map(\.element).max() ?? 0)
+                        let staging = stagingBytes(summary,
+                            streamed: denseOrder.dropFirst(count).map { weights.denseGroupBytes[$0] })
                         func allocation(retained: UInt64) -> InferenceAllocation { InferenceAllocation(residentDenseGroups: layers,
                             expertSlotsByLayer: weights.expertLayers.map { min(cache, $0.expertCount) },
                             contextTokens: context, scratchBytes: scratch, stagingBytes: staging,

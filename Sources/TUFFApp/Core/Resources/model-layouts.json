@@ -3895,6 +3895,277 @@
         "weightsSHA256": "4898b3ce3376b70719e3ff4314954b1065c62e471ab82106c8dd58d610c7e492"
       },
       "sourceIndexSHA256": "4bad7e8963ea62c61c6ac3d0d09c8368fbdb61a73e12d995fb76a29ae6b5712d"
+    },
+    "deepseek-v4.1-flash": {
+      "layout": {
+        "architectureID": "deepseek-v4.1-flash",
+        "layout": {
+          "denseGroupBytes": [
+            175308800,
+            337641472,
+            191774720,
+            175308800,
+            175308800,
+            175308800,
+            175308800,
+            175308800,
+            191774720,
+            175308800,
+            175308800,
+            175308800,
+            175308800,
+            175308800,
+            354107392,
+            175308800,
+            175308800,
+            175308800,
+            175308800,
+            175308800,
+            186515456,
+            175308800,
+            175308800,
+            175308800,
+            181075968,
+            175308800,
+            175308800,
+            175308800,
+            181075968,
+            175308800,
+            175308800,
+            175308800,
+            181075968,
+            175308800,
+            175308800,
+            175308800,
+            181075968,
+            175308800,
+            175308800,
+            175308800
+          ],
+          "expertLayers": [
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            },
+            {
+              "bytesPerExpert": 18808832,
+              "expertCount": 384,
+              "minimumSlots": 6
+            }
+          ],
+          "fixedResidentBytes": 1323843584,
+          "rowAccessTables": [
+            {
+              "bytesPerRow": 10240,
+              "maximumRowsPerToken": 1,
+              "rowCount": 129280
+            },
+            {
+              "bytesPerRow": 160,
+              "maximumRowsPerToken": 48,
+              "rowCount": 768022850
+            }
+          ]
+        },
+        "manifestSHA256": "e163d711c8f1d29df2d5f70ebc547ffa03541809dedaf2499363e0fa9f374163",
+        "minimumDenseStagingBytes": 353596172,
+        "modelID": "mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp",
+        "packedResidentPayloadBytes": 10053926912,
+        "schemaVersion": 1,
+        "weightsSHA256": "1bc47e2003af6faba6da33f23bee5e4b9d834d8f5f5bd8064d0a8cc905073bf0"
+      },
+      "sourceIndexSHA256": "a60f2d7edd006354a3723c32fe361348dffe207ff4e32d3b43b05c475b78507c"
     }
   },
   "schemaVersion": 1
