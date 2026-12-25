@@ -132,6 +132,8 @@ extension LeasedModelRunner: SpeculativeVerificationRunner {
         runner.supportsSampledSpeculativeVerification
     }
 
+    public var verifiesGreedyRequestsByLogits: Bool { runner.verifiesGreedyRequestsByLogits }
+
     public func verifySpeculativeBlockLogits(tokens: [Int32], startPosition: Int,
                                              rowLogits: MTLBuffer) async throws
         -> SpeculativeVerificationMetrics {
@@ -171,6 +173,8 @@ extension LeasedModelRunner: MTPDraftingRunner {
     }
 
     public var pendingSpeculativeToken: Int32? { runner.pendingSpeculativeToken }
+
+    public var shortestLookupMatch: Int { runner.shortestLookupMatch }
 
     public var mtpPolicyMemory: MTPBlockPolicy.Memory? {
         get { runner.mtpPolicyMemory }

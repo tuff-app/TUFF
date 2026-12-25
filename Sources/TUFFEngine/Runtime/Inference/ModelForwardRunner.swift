@@ -210,7 +210,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return false
         #endif
         case .inkling: return false
-        case .deepseek: return false
+        case .deepseek(let runner): return runner.automaticSpeculationCanPay
         }
     }
 
@@ -231,8 +231,9 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         #endif
         case .inkling:
             throw PrefillError.chunkedUnsupported("Inkling does not verify speculative blocks")
-        case .deepseek:
-            throw PrefillError.chunkedUnsupported("DeepSeek does not verify speculative blocks")
+        case .deepseek(let runner):
+            return try await runner.verifySpeculativeBlock(
+                tokens: tokens, startPosition: startPosition, into: logits)
         }
     }
 
@@ -245,8 +246,13 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         case .gptOss: return false
         #endif
         case .inkling: return false
-        case .deepseek: return false
+        case .deepseek(let runner): return runner.supportsSampledSpeculativeVerification
         }
+    }
+
+    public var verifiesGreedyRequestsByLogits: Bool {
+        if case .deepseek(let runner) = backend { return runner.verifiesGreedyRequestsByLogits }
+        return false
     }
 
     public func verifySpeculativeBlockLogits(tokens: [Int32],
@@ -265,8 +271,9 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         #endif
         case .inkling:
             throw PrefillError.chunkedUnsupported("Inkling does not verify speculative blocks")
-        case .deepseek:
-            throw PrefillError.chunkedUnsupported("DeepSeek does not verify speculative blocks")
+        case .deepseek(let runner):
+            return try await runner.verifySpeculativeBlockLogits(
+                tokens: tokens, startPosition: startPosition, rowLogits: rowLogits)
         }
     }
 
@@ -280,8 +287,7 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         #endif
         case .inkling:
             throw PrefillError.chunkedUnsupported("Inkling does not verify speculative blocks")
-        case .deepseek:
-            throw PrefillError.chunkedUnsupported("DeepSeek does not verify speculative blocks")
+        case .deepseek(let runner): try await runner.commitSpeculativePrefix(count)
         }
     }
 
@@ -898,29 +904,34 @@ extension ModelForwardRunner: PrefillPhaseReporting {
 
 #if !TUFF_ENGINE_GPT_OSS
 extension ModelForwardRunner: MTPDraftingRunner {
-    private var affineRunner: RealForwardRunner? {
-        if case .affine(let runner) = backend { return runner }
-        return nil
+    private var draftingRunner: (any MTPDraftingRunner)? {
+        switch backend {
+        case .affine(let runner): return runner
+        case .deepseek(let runner): return runner
+        default: return nil
+        }
     }
 
-    public func prepareMTPDrafting() -> Bool { affineRunner?.prepareMTPDrafting() ?? false }
+    public func prepareMTPDrafting() -> Bool { draftingRunner?.prepareMTPDrafting() ?? false }
 
-    public func resetMTPDrafting() { affineRunner?.resetMTPDrafting() }
+    public func resetMTPDrafting() { draftingRunner?.resetMTPDrafting() }
 
     public func proposeMTP(history: [Int32], maxTokens: Int, startPosition: Int) async throws -> DraftProposal {
-        guard let runner = affineRunner else { return DraftProposal(tokenIDs: []) }
+        guard let runner = draftingRunner else { return DraftProposal(tokenIDs: []) }
         return try await runner.proposeMTP(history: history, maxTokens: maxTokens, startPosition: startPosition)
     }
 
     public func setSpeculativeBoundaryToken(_ token: Int32) {
-        affineRunner?.setSpeculativeBoundaryToken(token)
+        draftingRunner?.setSpeculativeBoundaryToken(token)
     }
 
-    public var pendingSpeculativeToken: Int32? { affineRunner?.pendingSpeculativeToken }
+    public var pendingSpeculativeToken: Int32? { draftingRunner?.pendingSpeculativeToken }
+
+    public var shortestLookupMatch: Int { draftingRunner?.shortestLookupMatch ?? 3 }
 
     public var mtpPolicyMemory: MTPBlockPolicy.Memory? {
-        get { affineRunner?.mtpPolicyMemory }
-        set { affineRunner?.mtpPolicyMemory = newValue }
+        get { draftingRunner?.mtpPolicyMemory }
+        set { draftingRunner?.mtpPolicyMemory = newValue }
     }
 }
 #endif

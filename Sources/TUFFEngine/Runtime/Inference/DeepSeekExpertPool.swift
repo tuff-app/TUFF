@@ -253,12 +253,22 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         }
     }
 
+    /// The places of `experts` in the list, those already here or on their
+    /// way before the others.
+    func hereFirst(layer: Int, experts: [Int]) -> [Int] {
+        state.lock(); defer { state.unlock() }
+        let here = experts.map { slot(layer: layer, expert: $0) != nil }
+        return experts.indices.filter { here[$0] } + experts.indices.filter { !here[$0] }
+    }
+
     /// Starts reading the experts of one layer that are not already here.
-    /// Called from the runner only; never more than `capacity` pinned at once.
-    func begin(layer: Int, experts: [Int]) throws -> Batch {
+    /// Guesses among `all`, the experts the layer will ask for in the end, are
+    /// kept. Called from the runner only; never more than `capacity` pinned at
+    /// once.
+    func begin(layer: Int, experts: [Int], of all: [Int]? = nil) throws -> Batch {
         let file = try file(layer)
         state.lock(); defer { state.unlock() }
-        dropGuesses(except: (layer, experts))
+        dropGuesses(except: (layer, all ?? experts))
         noteDemand(layer: layer, experts: experts)
         clock += 1
         var chosen: [Int] = [], misses: [Int] = []

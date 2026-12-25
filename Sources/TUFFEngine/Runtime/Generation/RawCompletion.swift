@@ -216,9 +216,9 @@ public func runRawCompletion(producer: any LogitProducer,
     // greedy head, a sampled one with the logits rows. The head is loaded
     // before the prompt, so the prompt's last hidden rows are kept for it.
     // `TUFF_MTP=off` keeps prompt lookup.
-    let sampledSpeculation = !config.isPureGreedy
-    var draftProducer = draftProducer
     let mtpVerifier = producer as? any SpeculativeVerificationRunner
+    let sampledSpeculation = !config.isPureGreedy || mtpVerifier?.verifiesGreedyRequestsByLogits == true
+    var draftProducer = draftProducer
     if draftProducer != nil, multimodalInput == nil,
        sampledSpeculation
            ? mtpVerifier?.supportsSampledSpeculativeVerification == true

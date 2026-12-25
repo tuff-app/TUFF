@@ -10,6 +10,8 @@ final class DeepSeekScratch {
     /// batched-matmul tile) and 8 (the block kernels), so tiled execution is
     /// bit-identical to running all rows at once.
     static let maxTileRows = 256
+    /// Drafted tokens one pass can check, the pending one included.
+    static let checkedRows = 8
 
     /// Rows held by tiled intermediate buffers.
     let tileRows: Int
@@ -48,7 +50,8 @@ final class DeepSeekScratch {
         let pooled = deepseek.kvSourceLayers.isEmpty ? 0 : deepseek.indexTopK
         let tile = min(rows, max(1, maxTileRows))
         tileRows = tile
-        scoreCapacity = max(heads * (config.slidingWindow + pooled), maxContext, rows > 1 ? 4 << 20 : 0)
+        let perRowScores = max(heads * (config.slidingWindow + pooled), maxContext)
+        scoreCapacity = max(perRowScores, min(rows * perRowScores, 4 << 20))
         stream = try buffer(rows * deepseek.streams * hidden, "stream")
         mixes = try buffer(rows * (coefficients + 1), "mixes")
         attentionMix = try buffer(rows * coefficients, "attentionMix")
@@ -70,13 +73,13 @@ final class DeepSeekScratch {
         indexWeight = try buffer(max(rows * deepseek.indexHeadDim, tile * max(deepseek.indexHeads, deepseek.indexHeadDim)), "indexWeight")
         scoreTotals = try buffer(tile * heads, "scoreTotals")
         routerScores = try buffer(rows * config.numExperts, "routerScores")
-        guessScores = try buffer(config.numExperts, "guessScores")
+        guessScores = try buffer(min(rows, Self.checkedRows) * config.numExperts, "guessScores")
         gathered = try buffer(tile * hidden, "gathered")
         gate = try buffer(tile * intermediate, "gate")
         up = try buffer(tile * intermediate, "up")
         activation = try buffer(tile * intermediate, "activation")
-        // One row keeps each expert's output apart until all of them are there.
-        down = try buffer(max(tile, config.topKExperts) * hidden, "down")
+        // Decode keeps each expert's output apart until all of them are there.
+        down = try buffer(max(tile, min(rows, Self.checkedRows) * config.topKExperts) * hidden, "down")
         engramRows = try deepseek.engramLayers.map { try buffer(rows * engramWidth, "engram.\($0)", stride: 2) }
         windowTable = try buffer(rows * deepseek.ropeHeadDim, "windowTable")
         pooledTable = try buffer(rows * deepseek.ropeHeadDim, "pooledTable")

@@ -20,12 +20,15 @@ import TUFFInferenceTypes
 ///
 /// The same code runs one token (decode) or a block of prompt tokens. A
 /// block's products go through batched matmuls where the system has them, so
-/// a weight is read once for the block instead of once per token.
+/// a weight is read once for the block instead of once per token. Those round
+/// differently, so drafted tokens go through as a block of decode's own
+/// products: the reads are shared, and every row gets the bits it would get
+/// alone.
 ///
 /// The released checkpoint's experts are 270 GB. A token reads 240 of them,
 /// 4.5 GB, so on a Mac that cannot keep them in memory the SSD sets the pace.
 final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
-    ContinuableLogitProducer, @unchecked Sendable {
+    ContinuableLogitProducer, SpeculativeVerificationRunner, MTPDraftingRunner, @unchecked Sendable {
     /// An MXFP8 matrix.
     private struct Matrix {
         let codes: (MTLBuffer, Int)
@@ -81,7 +84,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     private let guessesExperts = ProcessInfo.processInfo.environment["TUFF_EXPERT_LOOKAHEAD"] != "off"
     private let layers: [LayerViews]
     private let offsets: ExpertOffsets
-    private let state: DeepSeekSequenceState
+    let state: DeepSeekSequenceState
     private let engramIndex: DeepSeekEngramIndex
     private let engramTable: NgramTableReader
     /// Nil when the Mac has room to leave expert caching to the file cache.
@@ -101,6 +104,11 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     private let rowScratch: DeepSeekScratch
     /// The one the current pass uses.
     private var scratch: DeepSeekScratch
+    /// Whether the current pass gives each row the arithmetic of decode.
+    private var likeDecode = true
+    /// Checked tokens that are in the sequence but not committed yet.
+    private var checked: (start: Int, count: Int)?
+    private(set) var pendingSpeculativeToken: Int32?
 
     private var scoreCapacity: Int { scratch.scoreCapacity }
     private var stream: MTLBuffer { scratch.stream }
@@ -146,7 +154,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     /// The last layer whose own weights the GPU is done with.
     private var finishedLayer = -1
     /// The command buffer that scores a layer's experts ahead of its attention.
-    private var guess: (commandBuffer: MTLCommandBuffer, layer: Int)?
+    private var guess: (commandBuffer: MTLCommandBuffer, layer: Int, rows: Int)?
     private var expertStream: DeepSeekExpertPool.Stream?
     /// The blocks the candidate layer left for the index layers after it, by row.
     private var candidates: [[Bool]?] = []
@@ -214,7 +222,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
 
         blockKernels = heads % 8 == 0 && heads <= 64 && headDim % 32 == 0 && deepseek.indexHeads % 4 == 0
 
-        state = try DeepSeekSequenceState(device: context.device, config: config, blockRows: rowCapacity,
+        state = try DeepSeekSequenceState(device: context.device, config: config,
+                                          blockRows: max(rowCapacity, DeepSeekScratch.checkedRows),
                                           maxContext: maxContext)
         windowRope = DeepSeekRope(dim: deepseek.ropeHeadDim, base: Float(config.ropeTheta))
         pooledRope = DeepSeekRope(dim: deepseek.ropeHeadDim, base: Float(deepseek.compressRopeTheta), yarn: yarn)
@@ -300,7 +309,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             model: model, device: device,
             capacity: max(DeepSeekConfig.minimumSharedExperts(topK: config.topKExperts), model.effectiveExpertCacheSlotCount)) : nil
 
-        rowScratch = try DeepSeekScratch(device: device, config: config, rows: 1, maxContext: maxContext, batched: false)
+        rowScratch = try DeepSeekScratch(device: device, config: config, rows: DeepSeekScratch.checkedRows,
+                                         maxContext: maxContext, batched: false)
         scratch = rowScratch
         if let residency = model.residentBuffers.residency { context.queue.addResidencySet(residency) }
     }
@@ -311,12 +321,15 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
 
     // MARK: Sequence
 
-    func reset() { state.reset() }
+    func reset() {
+        state.reset()
+        checked = nil
+    }
 
     var continuationPosition: Int { state.position }
 
     func prepareForContinuation(expectedPosition: Int) throws {
-        guard expectedPosition > 0, state.position == expectedPosition else {
+        guard expectedPosition > 0, state.position == expectedPosition, checked == nil else {
             throw PrefillError.prefillCursorMismatch(
                 "DeepSeek continuation expected position \(expectedPosition), current \(state.position)")
         }
@@ -326,6 +339,9 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     private var lookBack: [Int32] { Array(state.tokens.suffix(deepseek.engramMaxNgram - 1)) }
 
     private func capture(ringsOnly: Bool) throws -> RunnerStateSnapshot {
+        guard checked == nil else {
+            throw RunnerStateSnapshotError.unsupported("a speculative verification is in progress")
+        }
         var builder = RunnerStateSnapshotBuilder()
         state.addSnapshotRanges(to: &builder, position: state.position, ringsOnly: ringsOnly)
         return try builder.capture(owner: self, queue: context.queue,
@@ -341,6 +357,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         state.addSnapshotRanges(to: &builder, position: host.position, ringsOnly: ringsOnly)
         try builder.restore(snapshot, queue: context.queue)
         state.restored(position: host.position, lookBack: host.ngramContext)
+        checked = nil
     }
 
     var stateSnapshotByteEstimate: Int? { state.snapshotBytes() }
@@ -385,7 +402,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     // MARK: Entry points
 
     func produce(token: Int32, position: Int, into logits: MTLBuffer) async throws {
-        try await execute(tokens: [token], startPosition: position, emitHead: true, logits: logits)
+        try await execute(tokens: [token], startPosition: position, logitRows: 1, logits: logits)
     }
 
     func prefillChunked(tokens: ArraySlice<Int32>, startPosition: Int, outputMode: PrefillOutputMode,
@@ -425,7 +442,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             let count = min(rowCapacity, all.count - done)
             func run() async throws {
                 try await execute(tokens: Array(all[done..<(done + count)]), startPosition: startPosition + done,
-                                  emitHead: done + count == all.count, logits: logits)
+                                  logitRows: done + count == all.count ? 1 : 0, logits: logits)
             }
             if let chunkGate { try await chunkGate(run) } else { try await run() }
             for completed in (done + 1)...(done + count) { onProgress(completed) }
@@ -433,6 +450,64 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         }
         return PrefillResult(newPosition: startPosition + all.count, seed: .logitsWritten)
     }
+
+    // MARK: Drafts
+
+    var supportsSpeculativeVerification: Bool { false }
+    var verifiesGreedyRequestsByLogits: Bool { true }
+    var supportsSampledSpeculativeVerification: Bool { true }
+
+    /// Neighbouring tokens share experts, so a pass over several reads less
+    /// than a pass over each. With the experts in memory nothing is saved.
+    var automaticSpeculationCanPay: Bool { usesExpertPool }
+
+    func verifySpeculativeBlock(tokens: [Int32], startPosition: Int, into logits: MTLBuffer) async throws
+        -> SpeculativeVerificationResult {
+        throw PrefillError.chunkedUnsupported("DeepSeek verifies speculative blocks by their logits")
+    }
+
+    func verifySpeculativeBlockLogits(tokens: [Int32], startPosition: Int, rowLogits: MTLBuffer) async throws
+        -> SpeculativeVerificationMetrics {
+        guard (1...DeepSeekScratch.checkedRows).contains(tokens.count) else {
+            throw SpeculativeDecodingError.invalidBlockSize(requested: tokens.count, maximum: DeepSeekScratch.checkedRows)
+        }
+        let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let before = (totalGPULayerCommandBuffers, totalRoutedExpertReads, totalRoutedExpertBytes,
+                      totalRoutedExpertCacheHits, totalRoutedExpertCacheMisses)
+        try await execute(tokens: tokens, startPosition: startPosition, logitRows: tokens.count, logits: rowLogits)
+        checked = (startPosition, tokens.count)
+        return SpeculativeVerificationMetrics(
+            wallNanos: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start,
+            targetCommandBuffers: totalGPULayerCommandBuffers - before.0,
+            expertReads: totalRoutedExpertReads - before.1, expertBytes: totalRoutedExpertBytes - before.2,
+            expertCacheHits: totalRoutedExpertCacheHits - before.3,
+            expertCacheMisses: totalRoutedExpertCacheMisses - before.4)
+    }
+
+    func commitSpeculativePrefix(_ count: Int) async throws {
+        guard let checked else { throw SpeculativeDecodingError.noActiveTransaction }
+        guard (0...checked.count).contains(count) else {
+            throw SpeculativeDecodingError.invalidCommitCount(requested: count, processed: checked.count)
+        }
+        state.rewind(to: checked.start + count)
+        self.checked = nil
+    }
+
+    /// There is no drafting head yet, so drafts only come from prompt lookup.
+    func prepareMTPDrafting() -> Bool { true }
+    func resetMTPDrafting() { pendingSpeculativeToken = nil }
+    func proposeMTP(history: [Int32], maxTokens: Int, startPosition: Int) async throws -> DraftProposal {
+        DraftProposal(tokenIDs: [])
+    }
+    func setSpeculativeBoundaryToken(_ token: Int32) { pendingSpeculativeToken = token }
+    var mtpPolicyMemory: MTPBlockPolicy.Memory? {
+        get { nil }
+        set {}
+    }
+
+    /// A wrong draft costs more than half a token's reads here. Matches shorter
+    /// than six tokens are common in prose and JSON and mostly wrong.
+    var shortestLookupMatch: Int { 6 }
 
     // MARK: Command buffers
 
@@ -459,7 +534,14 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                 self.guess = nil
                 if failure == nil {
                     let scores = scratch.guessScores.contents().assumingMemoryBound(to: Float.self)
-                    let predicted = route(scores, bias: layers[guess.layer].routerBias).map(\.expert)
+                    let routed = (0..<guess.rows).map {
+                        route(scores + $0 * config.numExperts, bias: layers[guess.layer].routerBias)
+                    }
+                    // Every row's best one, then every row's second, deduplicated in order.
+                    var seen: Set<Int> = []
+                    let predicted = (0..<config.topKExperts).flatMap { rank in
+                        routed.map { $0[rank].expert }
+                    }.filter { seen.insert($0).inserted }
                     do {
                         if let pool {
                             try pool.guess(layer: guess.layer, experts: predicted)
@@ -477,6 +559,14 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         expertStream = nil
         if let failure { throw failure }
         return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start
+    }
+
+    /// Lets go of one batch of experts and keeps the others that are held.
+    private func settle(only batch: DeepSeekExpertPool.Batch) throws {
+        let others = held.filter { $0 !== batch }
+        held = [batch]
+        defer { held = others }
+        totalCb2Nanos &+= try settle()
     }
 
     private func commitAndWait(_ pass: InklingPass) throws -> UInt64 {
@@ -503,7 +593,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     private func product(_ pass: InklingPass, fourBit: Bool, codes: (MTLBuffer, Int), scales: (MTLBuffer, Int),
                          input: (MTLBuffer, Int), output: (MTLBuffer, Int), outRows: Int, columns: Int, rows: Int,
                          inputIsHalf: Bool = false) {
-        if rows > 1, let batched {
+        if rows > 1, !likeDecode, let batched {
             if !inputIsHalf {
                 kernels.threads(pass, "ds_to_half", [.buffer(input.0, input.1), .buffer(halfInput)],
                                 grid: (rows * columns, 1, 1))
@@ -605,26 +695,34 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
 
     // MARK: Forward
 
+    /// Writes the logits of the last `logitRows` rows. A block that wants all of
+    /// its rows' logits is a block of drafts, and each row gets decode's bits.
+    ///
     /// A block that is cancelled part way leaves the sequence at the block's
     /// first position: nothing it wrote is anything an earlier position reads.
     /// Any other failure drops the sequence.
-    private func execute(tokens: [Int32], startPosition: Int, emitHead: Bool, logits: MTLBuffer) async throws {
+    private func execute(tokens: [Int32], startPosition: Int, logitRows: Int, logits: MTLBuffer) async throws {
+        guard checked == nil else {
+            throw PrefillError.chunkedRunnerDirty("a speculative verification transaction is already active")
+        }
         guard startPosition == state.position else {
             throw PrefillError.prefillCursorMismatch(
                 "DeepSeek token position \(startPosition) != sequence position \(state.position)")
         }
-        guard tokens.count >= 1, tokens.count <= rowCapacity, tokens.count <= maxContext - startPosition else {
+        likeDecode = tokens.count == 1 || logitRows == tokens.count
+        guard tokens.count >= 1, tokens.count <= (likeDecode ? DeepSeekScratch.checkedRows : rowCapacity),
+              tokens.count <= maxContext - startPosition else {
             throw PrefillError.chunkedUnsupported(
                 "DeepSeek positions \(startPosition)..<\(startPosition + tokens.count) exceed maxContext \(maxContext)")
         }
         guard tokens.allSatisfy({ $0 >= 0 && Int($0) < config.vocabSize }) else {
             throw GeneratorError.invalidGenerationConfig("DeepSeek token ID is outside vocab \(config.vocabSize)")
         }
-        guard !emitHead || logits.length >= config.vocabSize * MemoryLayout<Float16>.stride else {
+        guard logits.length >= logitRows * config.vocabSize * MemoryLayout<Float16>.stride else {
             throw PrefillError.chunkedUnsupported("DeepSeek logits buffer is smaller than the vocabulary")
         }
         do {
-            try await run(tokens: tokens, startPosition: startPosition, emitHead: emitHead, logits: logits)
+            try await run(tokens: tokens, startPosition: startPosition, logitRows: logitRows, logits: logits)
             state.advance(tokens)
         } catch {
             // The GPU may still be reading experts and the caches.
@@ -670,7 +768,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         }
     }
 
-    private func run(tokens: [Int32], startPosition: Int, emitHead: Bool, logits: MTLBuffer) async throws {
+    private func run(tokens: [Int32], startPosition: Int, logitRows: Int, logits: MTLBuffer) async throws {
         let rows = tokens.count
         try state.ensureCapacity(through: startPosition + rows, queue: context.queue)
         try prepare(tokens: tokens, startPosition: startPosition)
@@ -696,17 +794,17 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             totalCb2Nanos &+= try settle()
             finishDenseLayer(config.numLayers - 1)
         }
-        guard emitHead else {
+        guard logitRows > 0 else {
             totalCb2Nanos &+= try commitAndWait(pass)
             return
         }
         let hidden = config.hiddenSize
         collapse(pass, mlpMix, rows: rows)
-        // Only the last row needs the vocabulary head.
-        norm(pass, input, offset: (rows - 1) * hidden * 4, weight: finalNorm, into: normed, width: hidden, rows: 1)
+        norm(pass, input, offset: (rows - logitRows) * hidden * 4, weight: finalNorm, into: normed, width: hidden,
+             rows: logitRows)
         kernels.groups(pass, "ds_bf16_gemv_half",
                        [.buffer(head.buffer, Int(head.offset)), .buffer(normed), .buffer(logits), .u32(hidden),
-                        .u32(config.vocabSize)], grid: (config.vocabSize, 1), threads: 32)
+                        .u32(config.vocabSize)], grid: (config.vocabSize, logitRows), threads: 32)
         totalHeadNanos &+= try commitAndWait(pass)
     }
 
@@ -776,15 +874,15 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         mix(pass, views.attentionMixer, into: attentionMix, rows: rows)
         collapse(pass, mlpMix, rows: rows)
         let mappedLookahead = pool == nil && (try? model.routedExpertsAreMapped(layer: layer)) == true
-        if rows == 1, guessesExperts, pool != nil || mappedLookahead {
+        if likeDecode, guessesExperts, pool != nil || mappedLookahead {
             // Attention seldom changes which experts score best, so reading
             // those can start now instead of leaving the SSD idle until the
             // router has run. The router still decides what is used.
-            norm(pass, input, weight: views.mlpNorm, into: gathered, width: hidden, rows: 1)
+            norm(pass, input, weight: views.mlpNorm, into: gathered, width: hidden, rows: rows)
             dense(pass, views.router, input: gathered, output: scratch.guessScores, outRows: config.numExperts,
-                  columns: hidden, rows: 1)
+                  columns: hidden, rows: rows)
             commit(pass)
-            guess = (pass.commandBuffer, layer)
+            guess = (pass.commandBuffer, layer, rows)
             pass = try InklingPass(context.queue)
         }
         norm(pass, input, weight: views.attentionNorm, into: normed, width: hidden, rows: rows)
@@ -818,7 +916,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         let table: MTLBuffer = views.ratio == 0 ? windowTable : pooledTable
         round(pass, normed, into: rounded, width: hidden, rows: rows)
 
-        let preconverted = rows > 1 && batched != nil
+        let preconverted = rows > 1 && !likeDecode && batched != nil
         if preconverted {
             kernels.threads(pass, "ds_to_half", [.buffer(rounded), .buffer(halfInput)],
                             grid: (rows * hidden, 1, 1))
@@ -936,7 +1034,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     private func projectGroups(_ pass: InklingPass, _ matrix: Matrix, rows: Int) {
         let groups = deepseek.outputGroups, rank = deepseek.outputRank
         let width = config.numHeads * config.headDim / groups
-        guard rows > 1, let batched else {
+        guard !likeDecode, let batched else {
             kernels.groups(pass, "ds_mxfp8_gemv",
                            [.buffer(matrix.codes.0, matrix.codes.1), .buffer(matrix.scales.0, matrix.scales.1),
                             .buffer(attended), .buffer(outputLow), .u32(width), .u32(groups * rank), .u32(rank)],
@@ -1071,7 +1169,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                         output: (MTLBuffer, Int), rows: Int, inputIsHalf: Bool = false) {
         let hidden = config.hiddenSize, intermediate = config.moeIntermediateSize
         let alreadyHalf: Bool
-        if rows > 1, batched != nil {
+        if rows > 1, !likeDecode, batched != nil {
             if !inputIsHalf {
                 kernels.threads(pass, "ds_to_half", [.buffer(input.0, input.1), .buffer(halfInput)],
                                 grid: (rows * hidden, 1, 1))
@@ -1142,6 +1240,21 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                    input: input, weights: .buffer(pairWeight, start * 4), output: output, rows: rows,
                    inputIsHalf: inputIsHalf)
         }
+        /// Computes one expert over the rows that chose it.
+        func compute(_ group: (expert: Int, start: Int, count: Int), _ blob: (MTLBuffer, Int), output: (MTLBuffer, Int)) {
+            if rows > 1 {
+                kernels.threads(pass, "ds_gather_rows",
+                                [.buffer(rounded), .buffer(pairRow, group.start * 4), .buffer(gathered), .u32(hidden)],
+                                grid: (hidden, group.count, 1))
+            }
+            routedExpert(blob, input: (rows > 1 ? gathered : rounded, 0), start: group.start, output: output,
+                         rows: group.count)
+        }
+        func add(_ group: (expert: Int, start: Int, count: Int), from output: (MTLBuffer, Int)) {
+            kernels.threads(pass, "ds_scatter_add",
+                            [.buffer(output.0, output.1), .buffer(pairRow, group.start * 4), .buffer(self.output),
+                             .u32(hidden)], grid: (hidden, group.count, 1))
+        }
         func encode(_ batch: ArraySlice<(expert: Int, start: Int, count: Int)>, _ blobs: [(MTLBuffer, Int)]) {
             for (group, blob) in zip(batch, blobs) {
                 var offset = 0
@@ -1150,7 +1263,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                     let start = group.start + offset
                     let index = InklingArgument.buffer(pairRow, start * 4)
                     if rows > 1 {
-                        if sub > 1, batched != nil {
+                        if sub > 1, !likeDecode, batched != nil {
                             kernels.threads(pass, "ds_gather_rows_half",
                                             [.buffer(rounded), index, .buffer(halfInput), .u32(hidden)],
                                             grid: (hidden, sub, 1))
@@ -1172,31 +1285,44 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             }
         }
 
-        if let pool, rows == 1 {
+        if let pool, likeDecode {
             // Each expert runs as soon as it is here, so the GPU has little
             // left to do once the last one is. Their outputs are added in the
-            // order of a block's, whichever came first.
-            let reading = try pool.begin(layer: layer, experts: groups.map(\.expert))
-            held.append(reading)
-            var waiting = Array(groups.indices)
-            while !waiting.isEmpty {
-                let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-                let index = pool.waitForAny(reading, of: waiting)
-                noteRead(since: start)
-                waiting.removeAll { $0 == index }
-                routedExpert((pool.buffer(reading, index), 0), input: (rounded, 0), start: index,
-                             output: (down, index * hidden * 4), rows: 1)
-                if !waiting.isEmpty {
-                    commit(pass)
-                    pass = try InklingPass(context.queue)
+            // order of their numbers, whichever came first.
+            let wanted = groups.map(\.expert)
+            let order = pool.hereFirst(layer: layer, experts: wanted)
+            // Several rows can want more experts than there are buffers. Then
+            // half of the buffers are read into while the others are used.
+            let size = order.count <= pool.capacity ? order.count : pool.capacity / 2
+            let parts = stride(from: 0, to: order.count, by: size).map { order[$0..<min(order.count, $0 + size)] }
+            var reading: [DeepSeekExpertPool.Batch] = []
+            func begin(_ part: ArraySlice<Int>) throws {
+                reading.append(try pool.begin(layer: layer, experts: part.map { wanted[$0] }, of: wanted))
+                held.append(reading[reading.count - 1])
+            }
+            for part in parts.prefix(2) { try begin(part) }
+            for (at, part) in parts.enumerated() {
+                let members = Array(part)
+                var waiting = Array(members.indices)
+                while !waiting.isEmpty {
+                    let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                    let index = pool.waitForAny(reading[at], of: waiting)
+                    noteRead(since: start)
+                    waiting.removeAll { $0 == index }
+                    let group = groups[members[index]]
+                    compute(group, (pool.buffer(reading[at], index), 0), output: (down, group.start * hidden * 4))
+                    if at + 1 < parts.count || !waiting.isEmpty {
+                        commit(pass)
+                        pass = try InklingPass(context.queue)
+                    }
+                }
+                try pool.check(reading[at])
+                if at + 2 < parts.count {
+                    try settle(only: reading[at])
+                    try begin(parts[at + 2])
                 }
             }
-            try pool.check(reading)
-            for index in groups.indices {
-                kernels.threads(pass, "ds_scatter_add",
-                                [.buffer(down, index * hidden * 4), .buffer(pairRow, index * 4), .buffer(output),
-                                 .u32(hidden)], grid: (hidden, 1, 1))
-            }
+            for group in groups { add(group, from: (down, group.start * hidden * 4)) }
             if model.stagesDenseLayers { finishDenseLayer(layer, after: shared) }
             noteReads(pool)
             return pass

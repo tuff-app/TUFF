@@ -255,4 +255,174 @@ import TUFFValidationSupport
             }
         }
     }
+
+    // MARK: Drafts
+
+    /// Checks `tokens` in one pass and returns every row's logits.
+    private static func check(_ runner: DeepSeekForwardRunner, _ toy: Toy, _ tokens: [Int32], at position: Int) async throws -> [[Float]] {
+        let rows = toy.context.device.makeBuffer(length: tokens.count * 128, options: .storageModeShared)!
+        _ = try await runner.verifySpeculativeBlockLogits(tokens: tokens, startPosition: position, rowLogits: rows)
+        let all = Fp16Buffer.read(rows, count: tokens.count * 64)
+        return (0..<tokens.count).map { Array(all[($0 * 64)..<(($0 + 1) * 64)]) }
+    }
+
+    /// Everything a later token can read, in the order of the sequence.
+    private static func visible(_ state: DeepSeekSequenceState) -> [[UInt16]] {
+        let position = state.position, ring = state.ringCapacity
+        func rows(_ buffer: MTLBuffer, _ positions: Range<Int>, halves: Int, wrap: Int) -> [UInt16] {
+            let values = buffer.contents().assumingMemoryBound(to: UInt16.self)
+            return positions.flatMap { at in (0..<halves).map { values[(at % wrap) * halves + $0] } }
+        }
+        let window = max(0, position - DeepSeekToySynthetic.config.slidingWindow + 1)..<position
+        var all = state.window.map { rows($0, window, halves: state.headDim, wrap: ring) }
+        for source in state.sources {
+            let pooled = position / source.ratio
+            all.append(rows(source.rows, 0..<pooled, halves: state.headDim, wrap: .max))
+            all.append(rows(source.keys, 0..<pooled, halves: state.keyDim, wrap: .max))
+            if let pooling = source.pooling {
+                let open = (pooled * source.ratio)..<position
+                all.append(rows(pooling.values, open, halves: state.headDim * 2, wrap: ring))
+                all.append(rows(pooling.scores, open, halves: state.headDim * 2, wrap: ring))
+            }
+        }
+        return all
+    }
+
+    /// Every row of a checked block has the bits decode writes, wherever the
+    /// block starts: before and across the end of the window, a pooled pair,
+    /// the first use of the index and of its blocks, and repeated n-grams.
+    @Test(arguments: [true, false], [DenseResidencyPolicy.resident, .bounded(residentLayers: [0, 2])])
+    func checkedRowsAreExactlyDecode(pool: Bool, dense: DenseResidencyPolicy) async throws {
+        let toy = try Toy(denseResidency: dense)
+        let decode = try toy.runner(pool: pool), runner = try toy.runner(pool: pool)
+        let tokens = DeepSeekToySynthetic.tokens
+        var expected: [[Float]] = []
+        for position in tokens.indices { expected.append(try await toy.step(decode, position)) }
+        for position in tokens.indices {
+            for count in [8, 3] where position + count <= tokens.count {
+                let rows = try await Self.check(runner, toy, Array(tokens[position..<position + count]), at: position)
+                for row in rows.indices { #expect(rows[row] == expected[position + row], "\(position) + \(row) of \(count)") }
+                try await runner.commitSpeculativePrefix(0)
+            }
+            // Go on from what a block left behind.
+            _ = try await Self.check(runner, toy, [tokens[position]], at: position)
+            try await runner.commitSpeculativePrefix(1)
+        }
+    }
+
+    /// Rejected drafts leave nothing behind, however many of a block stand.
+    @Test func rejectedDraftsLeaveNoTrace() async throws {
+        let toy = try Toy(), tokens = DeepSeekToySynthetic.tokens
+        let clean = try toy.runner(), drafted = try toy.runner()
+        var position = 0, kept = 0
+        while position < 58 {
+            let accepted = min(kept % 6, 58 - position)
+            kept += 1
+            let right = Array(tokens[position..<position + accepted])
+            let wrong = (0..<(6 - accepted)).map { Int32((Int(tokens[position]) + 7 * $0 + 1) % 64) }
+            let rows = try await Self.check(drafted, toy, right + wrong, at: position)
+            #expect(throws: (any Error).self) { try drafted.captureState() }
+            try await drafted.commitSpeculativePrefix(accepted)
+            for row in 0..<accepted { #expect(rows[row] == (try await toy.step(clean, position + row))) }
+            position += accepted
+            #expect(drafted.state.position == position && drafted.state.tokens == clean.state.tokens)
+            #expect(Self.visible(drafted.state) == Self.visible(clean.state), "after \(accepted) at \(position)")
+        }
+        let checkpoint = try drafted.captureState()
+        #expect(try await toy.step(drafted, 58) == (try await toy.step(clean, 58)))
+        try drafted.restoreState(checkpoint)
+        #expect(Self.visible(drafted.state).count == Self.visible(clean.state).count)
+        #expect(try await toy.step(drafted, 58) == Fp16Buffer.read(toy.logits, count: 64))
+    }
+
+    @Test func aCancelledCheckLeavesTheSequenceWhereItWas() async throws {
+        let toy = try Toy(), tokens = DeepSeekToySynthetic.tokens
+        let runner = try toy.runner()
+        _ = try await toy.read(runner, 0..<20)
+        let expected = try await Self.check(runner, toy, Array(tokens[20..<26]), at: 20)
+        try await runner.commitSpeculativePrefix(0)
+        let task = Task { _ = try await Self.check(runner, toy, Array(tokens[20..<26]), at: 20) }
+        runner.afterLayer = { layer, _ in if layer == 5 { task.cancel() } }
+        await #expect(throws: CancellationError.self) { try await task.value }
+        runner.afterLayer = nil
+        #expect(runner.continuationPosition == 20)
+        #expect(try await Self.check(runner, toy, Array(tokens[20..<26]), at: 20) == expected)
+    }
+
+    /// The runner without its drafter, so a test can bring its own drafts.
+    private final class Checker: SpeculativeVerificationRunner, ContinuableLogitProducer, @unchecked Sendable {
+        let runner: DeepSeekForwardRunner
+        init(_ runner: DeepSeekForwardRunner) { self.runner = runner }
+        var continuationPosition: Int { runner.continuationPosition }
+        var supportsSpeculativeVerification: Bool { runner.supportsSpeculativeVerification }
+        var supportsSampledSpeculativeVerification: Bool { runner.supportsSampledSpeculativeVerification }
+        var verifiesGreedyRequestsByLogits: Bool { runner.verifiesGreedyRequestsByLogits }
+        func reset() { runner.reset() }
+        func prepareForContinuation(expectedPosition: Int) throws {
+            try runner.prepareForContinuation(expectedPosition: expectedPosition)
+        }
+        func produce(token: Int32, position: Int, into logits: MTLBuffer) async throws {
+            try await runner.produce(token: token, position: position, into: logits)
+        }
+        func verifySpeculativeBlock(tokens: [Int32], startPosition: Int, into logits: MTLBuffer) async throws
+            -> SpeculativeVerificationResult {
+            try await runner.verifySpeculativeBlock(tokens: tokens, startPosition: startPosition, into: logits)
+        }
+        func verifySpeculativeBlockLogits(tokens: [Int32], startPosition: Int, rowLogits: MTLBuffer) async throws
+            -> SpeculativeVerificationMetrics {
+            try await runner.verifySpeculativeBlockLogits(tokens: tokens, startPosition: startPosition, rowLogits: rowLogits)
+        }
+        func commitSpeculativePrefix(_ count: Int) async throws { try await runner.commitSpeculativePrefix(count) }
+    }
+
+    /// Drafts the right reply with every third block wrong from its first
+    /// token and every other third from its third.
+    private final class OftenWrong: DraftTokenProducer, @unchecked Sendable {
+        let reference: [Int32], promptCount: Int
+        private var calls = 0
+        init(reference: [Int32], promptCount: Int) {
+            self.reference = reference
+            self.promptCount = promptCount
+        }
+        func reset() { calls = 0 }
+        func propose(history: [Int32], maxTokens: Int, startPosition: Int) async throws -> DraftProposal {
+            var drafts = Array(reference.dropFirst(history.count - promptCount).prefix(maxTokens))
+            calls += 1
+            let wrong = [1: 2, 0: 0][calls % 3] ?? drafts.count
+            if wrong < drafts.count { drafts[wrong] = (drafts[wrong] + 1) % 64 }
+            return DraftProposal(tokenIDs: drafts)
+        }
+    }
+
+    /// Whole replies, greedy and sampled: the same tokens with drafts as
+    /// without, whether prompt lookup makes them or something else that is
+    /// often wrong.
+    @Test(arguments: [Float(0), 0.8], [Float(1), 1.2])
+    func repliesAreTheSameWithDrafts(temperature: Float, penalty: Float) async throws {
+        let toy = try Toy(), tokenizer = try await GFTokenizer.load()
+        let prompt = Array(repeating: [11, 12, 13, 14, 15, 16, 17] as [Int32], count: 4).flatMap { $0 }
+        func reply(_ producer: any LogitProducer, _ mode: SpeculativeDecodeMode,
+                   _ drafter: (any DraftTokenProducer)?) async throws -> RawDecodeResult {
+            try await runRawCompletion(
+                producer: producer, tokenizer: tokenizer, promptIds: prompt,
+                config: GenerationConfig(maxNewTokens: 60, temperature: temperature, repetitionPenalty: penalty, seed: 7,
+                                         speculative: .init(mode: mode, draftTokens: 4), ignoreEOS: true),
+                context: toy.context, scratch: try RawCompletionScratch(context: toy.context, vocab: 64),
+                prefillConfig: .off, draftProducer: drafter) { _ in }
+        }
+        let plain = try await reply(toy.runner(), .off, nil)
+        let expected = plain.kvBackedTokenIDs
+        let reference = Array(expected.dropFirst(prompt.count))
+        #expect(Set(reference).count > 4)
+        for mode in [SpeculativeDecodeMode.greedy, .auto] {
+            let looked = try await reply(toy.runner(), mode, PromptLookupDraftTokenProducer())
+            #expect(looked.kvBackedTokenIDs == expected)
+            #expect(looked.uncommittedBoundaryTokenIDs == plain.uncommittedBoundaryTokenIDs)
+        }
+        let guessed = try await reply(
+            Checker(toy.runner()), .greedy,
+            OftenWrong(reference: reference, promptCount: prompt.count))
+        #expect(guessed.kvBackedTokenIDs == expected)
+        #expect(guessed.speculative.acceptedTokens > 0 && guessed.speculative.rejectedTokens > 0)
+    }
 }

@@ -99,6 +99,10 @@ public protocol SpeculativeVerificationRunner: LogitProducer {
     /// request can speculate by replaying its sampler over every row.
     var supportsSampledSpeculativeVerification: Bool { get }
 
+    /// Whether a greedy request is checked like a sampled one, by drawing from
+    /// each row's logits at temperature 0. For a runner with no greedy head.
+    var verifiesGreedyRequestsByLogits: Bool { get }
+
     /// Runs the block like `verifySpeculativeBlock`, but instead of a greedy
     /// token per row it writes each row's FP16 logits to `rowLogits`, row `r`
     /// at `r * vocab` elements: the logits after `tokens[r]`, bit for bit
@@ -124,6 +128,8 @@ public extension SpeculativeVerificationRunner {
     func speculativeBoundaryToken() async throws -> Int32? { nil }
 
     var supportsSampledSpeculativeVerification: Bool { false }
+
+    var verifiesGreedyRequestsByLogits: Bool { false }
 
     func verifySpeculativeBlockLogits(tokens: [Int32],
                                       startPosition: Int,

@@ -45,8 +45,14 @@ public protocol MTPDraftingRunner: AnyObject, Sendable {
     func setSpeculativeBoundaryToken(_ token: Int32)
     /// The pending next token a proposal starts with, when one is known.
     var pendingSpeculativeToken: Int32? { get }
+    /// Fewest tokens a prompt-lookup match must cover to be worth drafting.
+    var shortestLookupMatch: Int { get }
     /// The block policy's state at the end of the last completion.
     var mtpPolicyMemory: MTPBlockPolicy.Memory? { get set }
+}
+
+public extension MTPDraftingRunner {
+    var shortestLookupMatch: Int { 3 }
 }
 
 /// Drafts with the target's own multi-token prediction head, or with prompt
@@ -59,7 +65,7 @@ public protocol MTPDraftingRunner: AnyObject, Sendable {
 /// drafts with the head alone.
 public final class MTPDraftTokenProducer: DraftTokenProducer, @unchecked Sendable {
     private let runner: any MTPDraftingRunner
-    private let lookup = PromptLookupDraftTokenProducer(minimumNGram: 3, maximumNGram: 8)
+    private let lookup: PromptLookupDraftTokenProducer
     private let lookupEnabled = ProcessInfo.processInfo.environment["TUFF_MTP_LOOKUP"] != "off"
     /// Share of lookup drafts accepted lately; lookup is tried at 0.7 and up.
     private var lookupScore = 0.75
@@ -72,6 +78,7 @@ public final class MTPDraftTokenProducer: DraftTokenProducer, @unchecked Sendabl
 
     public init(runner: any MTPDraftingRunner) {
         self.runner = runner
+        lookup = PromptLookupDraftTokenProducer(minimumNGram: runner.shortestLookupMatch, maximumNGram: 8)
     }
 
     public var defersBoundaryToken: Bool { true }
