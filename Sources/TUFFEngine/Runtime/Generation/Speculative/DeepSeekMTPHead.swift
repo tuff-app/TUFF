@@ -16,8 +16,8 @@ import TUFFFormat
 ///
 /// The file is `MTPHeadConverter`'s. Its experts, 7.2 GB, are read as the
 /// layers choose them, through a few buffers and past the file cache. The rest
-/// of the layers is 0.7 GB: kept in memory, or on a Mac without room for it,
-/// read a layer at a time.
+/// of the layers is 0.7 GB. It is kept in memory if the model's own layers
+/// are, and otherwise read a layer at a time, as they are.
 ///
 /// The head only proposes tokens; the model checks every one.
 final class DeepSeekMTPHead: @unchecked Sendable {
@@ -32,7 +32,6 @@ final class DeepSeekMTPHead: @unchecked Sendable {
     /// Internal for tests, whose heads are random.
     var leastConfidence: Float = 0.7
     static let expertBuffers = 6
-    static let memoryForResidentLayers: UInt64 = 24 << 30
 
     /// Places are bytes into the layer's part of the file.
     private struct Matrix { let codes, scales: Int }
@@ -220,7 +219,7 @@ final class DeepSeekMTPHead: @unchecked Sendable {
         bias = try buffer(config.vocabSize * 4, "bias")
         rope = DeepSeekRope(dim: ds.ropeHeadDim, base: Float(config.ropeTheta))
 
-        if residentLayers ?? (ProcessInfo.processInfo.physicalMemory >= Self.memoryForResidentLayers) {
+        if residentLayers ?? !model.stagesDenseLayers {
             dense = try layers.enumerated().map { index, layer in
                 let target = try buffer(layer.file.count, "layer.\(index)")
                 try Self.read(descriptor, layer.file, into: target)
