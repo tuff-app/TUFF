@@ -2,23 +2,36 @@ import Metal
 import TUFFFormat
 
 /// The working buffers of one DeepSeek V4.1 forward pass of up to `rows` rows.
-/// Nothing in them outlives the pass.
+/// Nothing in them outlives the pass. Large per-row intermediates (attention
+/// queries/outputs, expert activations, batched FP16 inputs) are tiled over
+/// `tileRows` so a 2,048-row prompt uses ~0.5 GB instead of ~1.6 GB.
 final class DeepSeekScratch {
+    /// Sub-batch width for large intermediates. A multiple of 64 (the largest
+    /// batched-matmul tile) and 8 (the block kernels), so tiled execution is
+    /// bit-identical to running all rows at once.
+    static let maxTileRows = 256
+
+    /// Rows held by tiled intermediate buffers.
+    let tileRows: Int
     /// Scores one dispatch may write, in floats.
     let scoreCapacity: Int
 
-    // FP32, `rows` rows each.
+    // FP32, `rows` rows each (`output` aliases `input`, which is dead before `output` is written).
     let stream, mixes, attentionMix, mlpMix, input, normed, rounded, output: MTLBuffer
-    let queryLow, query, attended, keyValue, outputLow, pooledRow, pooledScore: MTLBuffer
-    let indexQuery, indexWeight, scoreTotals, routerScores, guessScores: MTLBuffer
+    let keyValue, pooledRow, pooledScore: MTLBuffer
+    let indexWeight, routerScores, guessScores: MTLBuffer
+    // FP32, `tileRows` rows each.
+    let queryLow, query, attended, outputLow, indexQuery, scoreTotals: MTLBuffer
     let gathered, gate, up, activation, down: MTLBuffer
+    // FP16, `rows` rows each (converted per tile in Engram layers).
     let engramRows: [MTLBuffer]
     let windowTable, pooledTable, groupTable: MTLBuffer
     let scores, selected, slots, pairRow, pairWeight: MTLBuffer
     /// FP16 inputs of the batched products, and the grouped product's output.
     let halfInput, groupedOutput: MTLBuffer
 
-    init(device: MTLDevice, config: ArchConfig, rows: Int, maxContext: Int, batched: Bool) throws {
+    init(device: MTLDevice, config: ArchConfig, rows: Int, maxContext: Int, batched: Bool,
+         maxTileRows: Int = DeepSeekScratch.maxTileRows) throws {
         func buffer(_ count: Int, _ label: String, stride: Int = 4) throws -> MTLBuffer {
             guard let buffer = device.makeBuffer(length: max(4, count) * stride, options: .storageModeShared) else {
                 throw ModelError.residentBufferWrapFailed
@@ -33,7 +46,9 @@ final class DeepSeekScratch {
         let lowWidth = deepseek.outputGroups * deepseek.outputRank
         let coefficients = deepseek.streams * (deepseek.streams + 2)
         let pooled = deepseek.kvSourceLayers.isEmpty ? 0 : deepseek.indexTopK
-        scoreCapacity = max(heads * (config.slidingWindow + pooled), maxContext, rows > 1 ? 8 << 20 : 0)
+        let tile = min(rows, max(1, maxTileRows))
+        tileRows = tile
+        scoreCapacity = max(heads * (config.slidingWindow + pooled), maxContext, rows > 1 ? 4 << 20 : 0)
         stream = try buffer(rows * deepseek.streams * hidden, "stream")
         mixes = try buffer(rows * (coefficients + 1), "mixes")
         attentionMix = try buffer(rows * coefficients, "attentionMix")
@@ -41,27 +56,28 @@ final class DeepSeekScratch {
         input = try buffer(rows * hidden, "input")
         normed = try buffer(rows * hidden, "normed")
         rounded = try buffer(rows * hidden, "rounded")
-        output = try buffer(rows * hidden, "output")
-        queryLow = try buffer(rows * deepseek.queryRank, "queryLow")
+        output = input
+        queryLow = try buffer(tile * deepseek.queryRank, "queryLow")
         // Also holds an Engram layer's keys and value, before the query is needed.
-        query = try buffer(rows * max(heads * headDim, (deepseek.streams + 1) * hidden), "query")
-        attended = try buffer(rows * heads * headDim, "attended")
+        query = try buffer(tile * max(heads * headDim, (deepseek.streams + 1) * hidden), "query")
+        // Also holds one tile of FP32 Engram rows while Engram projects them.
+        attended = try buffer(tile * max(heads * headDim, engramWidth), "attended")
         keyValue = try buffer(rows * headDim, "keyValue")
-        outputLow = try buffer(rows * lowWidth, "outputLow")
+        outputLow = try buffer(tile * lowWidth, "outputLow")
         pooledRow = try buffer(rows * headDim, "pooledRow")
         pooledScore = try buffer(rows * headDim, "pooledScore")
-        indexQuery = try buffer(rows * deepseek.indexHeads * deepseek.indexHeadDim, "indexQuery")
-        indexWeight = try buffer(rows * max(deepseek.indexHeads, deepseek.indexHeadDim), "indexWeight")
-        scoreTotals = try buffer(rows * heads, "scoreTotals")
+        indexQuery = try buffer(tile * deepseek.indexHeads * deepseek.indexHeadDim, "indexQuery")
+        indexWeight = try buffer(max(rows * deepseek.indexHeadDim, tile * max(deepseek.indexHeads, deepseek.indexHeadDim)), "indexWeight")
+        scoreTotals = try buffer(tile * heads, "scoreTotals")
         routerScores = try buffer(rows * config.numExperts, "routerScores")
         guessScores = try buffer(config.numExperts, "guessScores")
-        gathered = try buffer(rows * hidden, "gathered")
-        gate = try buffer(rows * intermediate, "gate")
-        up = try buffer(rows * intermediate, "up")
-        activation = try buffer(rows * intermediate, "activation")
+        gathered = try buffer(tile * hidden, "gathered")
+        gate = try buffer(tile * intermediate, "gate")
+        up = try buffer(tile * intermediate, "up")
+        activation = try buffer(tile * intermediate, "activation")
         // One row keeps each expert's output apart until all of them are there.
-        down = try buffer(max(rows, config.topKExperts) * hidden, "down")
-        engramRows = try deepseek.engramLayers.map { try buffer(rows * engramWidth, "engram.\($0)") }
+        down = try buffer(max(tile, config.topKExperts) * hidden, "down")
+        engramRows = try deepseek.engramLayers.map { try buffer(rows * engramWidth, "engram.\($0)", stride: 2) }
         windowTable = try buffer(rows * deepseek.ropeHeadDim, "windowTable")
         pooledTable = try buffer(rows * deepseek.ropeHeadDim, "pooledTable")
         groupTable = try buffer(rows * deepseek.ropeHeadDim, "groupTable")
@@ -70,8 +86,8 @@ final class DeepSeekScratch {
         slots = try buffer(rows * (config.slidingWindow + pooled), "slots")
         pairRow = try buffer(rows * config.topKExperts, "pairRow")
         pairWeight = try buffer(rows * config.topKExperts, "pairWeight")
-        let batchedRows = batched ? rows : 0
-        halfInput = try buffer(batchedRows * max(heads * headDim, engramWidth, hidden), "halfInput", stride: 2)
-        groupedOutput = try buffer(batchedRows * lowWidth, "groupedOutput")
+        let halfCount = batched ? max(rows * hidden, tile * max(heads * headDim, engramWidth, hidden)) : 0
+        halfInput = try buffer(halfCount, "halfInput", stride: 2)
+        groupedOutput = try buffer((batched ? tile : 0) * lowWidth, "groupedOutput")
     }
 }

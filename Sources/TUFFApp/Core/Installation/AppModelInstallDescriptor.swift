@@ -156,7 +156,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
     }
     public var projectionLayerCount: Int {
         guard let architecture = planningCatalogID.flatMap(TUFFModelCatalog.model(id:))?.architecture,
-              architecture.weightLayout == .affine,
+              architecture.weightLayout == .affine || architecture.weightLayout == .mxfp4Mxfp8,
               let variant = ModelVariant(rawValue: architecture.id.rawValue) else { return 0 }
         return ArchConfig.registeredArchitectures[variant]?.numLayers ?? 0
     }
@@ -269,8 +269,10 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
               architecture.numExperts > 0 else {
             return AppRuntimeOptions.allowedSlotCounts
         }
+        let maximum = architecture.family == .deepseekV41
+            ? architecture.numExperts * architecture.numLayers : architecture.numExperts
         return AppRuntimeOptions.allowedSlotCounts.filter {
-            $0 >= architecture.topKExperts && $0 <= architecture.numExperts
+            $0 >= architecture.topKExperts && $0 <= maximum
         }
     }
 

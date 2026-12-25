@@ -54,7 +54,10 @@ public struct AppCustomCheckpoint: Codable, Equatable, Sendable, Identifiable {
         try VerifiedInstallReceiptReader.validateManifestBinding(receipt, directoryURL: source,
             manifestSha256: manifestHash)
         let access = try GTurboModelDirectory(rootURL: source)
-        for path in ["tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json", "tokenizer/chat_template.jinja"] {
+        let requiresChatTemplate = architecture.family != .deepseekV41
+        var requiredTokenizerFiles = ["tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json"]
+        if requiresChatTemplate { requiredTokenizerFiles.append("tokenizer/chat_template.jinja") }
+        for path in requiredTokenizerFiles {
             guard try access.fileSize(path) > 0 else { throw ImportError("Missing or empty \(path).") }
         }
         let tokenizerData = try access.readMetadata("tokenizer/tokenizer.json", maxBytes: 64 << 20)
@@ -77,8 +80,10 @@ public struct AppCustomCheckpoint: Codable, Equatable, Sendable, Identifiable {
             }
         }
         _ = try JSONSerialization.jsonObject(with: access.readMetadata("tokenizer/tokenizer_config.json", maxBytes: 4 << 20))
-        guard String(data: try access.readMetadata("tokenizer/chat_template.jinja", maxBytes: 1 << 20), encoding: .utf8) != nil else {
-            throw ImportError("The chat template must be valid UTF-8.")
+        if requiresChatTemplate || (try? access.fileSize("tokenizer/chat_template.jinja")) != nil {
+            guard String(data: try access.readMetadata("tokenizer/chat_template.jinja", maxBytes: 1 << 20), encoding: .utf8) != nil else {
+                throw ImportError("The chat template must be valid UTF-8.")
+            }
         }
         let checked = try VerifiedInstallTool.run(options: .init(inputGTurbo: source.path, writeReceipt: false))
         guard checked.unexpectedEntries.isEmpty else {

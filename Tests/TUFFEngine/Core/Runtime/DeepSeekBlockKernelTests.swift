@@ -213,4 +213,34 @@ import TUFFValidationSupport
         #expect(Self.matches(Self.read(out[0]), mixed, within: 2e-5))
         #expect(Self.bits(out[0]) == Self.bits(out[1]))
     }
+
+    @Test func gatherRowsHalfAndFromHalfMatchTwoStepKernels() throws {
+        var bench = try Bench()
+        let rows = 9, width = 128, picks: [UInt32] = [7, 2, 0, 8, 3]
+        let source = bench.floats(rows * width, 10)
+        let srcBuf = bench.buffer(source), idxBuf = bench.buffer(picks)
+        let gathered = bench.buffer([Float](repeating: 0, count: picks.count * width))
+        let refHalf = bench.buffer([UInt16](repeating: 0, count: picks.count * width))
+        let fusedHalf = bench.buffer([UInt16](repeating: 0, count: picks.count * width))
+        let roundTrip = bench.buffer([Float](repeating: 0, count: picks.count * width))
+        try bench.run {
+            bench.kernels.threads($0, "ds_gather_rows",
+                                  [.buffer(srcBuf), .buffer(idxBuf), .buffer(gathered), .u32(width)],
+                                  grid: (width, picks.count, 1))
+            bench.kernels.threads($0, "ds_to_half", [.buffer(gathered), .buffer(refHalf)],
+                                  grid: (picks.count * width, 1, 1))
+            bench.kernels.threads($0, "ds_gather_rows_half",
+                                  [.buffer(srcBuf), .buffer(idxBuf), .buffer(fusedHalf), .u32(width)],
+                                  grid: (width, picks.count, 1))
+            bench.kernels.threads($0, "ds_from_half", [.buffer(fusedHalf), .buffer(roundTrip)],
+                                  grid: (picks.count * width, 1, 1))
+        }
+        let refBits = Array(UnsafeBufferPointer(
+            start: refHalf.contents().assumingMemoryBound(to: UInt16.self), count: picks.count * width))
+        let fusedBits = Array(UnsafeBufferPointer(
+            start: fusedHalf.contents().assumingMemoryBound(to: UInt16.self), count: picks.count * width))
+        #expect(fusedBits == refBits)
+        let expectedFloat = fusedBits.map { Float(Float16(bitPattern: $0)) }
+        #expect(Self.read(roundTrip).map(\.bitPattern) == expectedFloat.map(\.bitPattern))
+    }
 }

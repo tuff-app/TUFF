@@ -80,14 +80,15 @@ public struct InferenceMemoryPlan: Sendable, Equatable {
         return rows * (1 << 20) + scores + (16 << 20)
     }
 
-    /// DeepSeek's forward scratch: about 0.7 MB a prompt row, and the score
-    /// buffer, which blocks of rows share.
+    /// DeepSeek's forward scratch: ~200 KB a prompt row plus a bounded 256-row
+    /// tile for large intermediates and the shared score buffer.
     private static func deepseekScratchBytes(config: ArchConfig, contextTokens: Int,
                                              chunkTokens: Int) -> UInt64 {
         let rows = UInt64(min(max(1, chunkTokens), DeepSeekConfig.maximumBlockRows))
+        let tile = min(rows, 256)
         let scores = max(config.numHeads * (config.slidingWindow + config.deepseek.indexTopK),
-                         contextTokens, 8 << 20)
-        return rows * (3 << 18) + UInt64(scores) * 4 + (16 << 20)
+                         contextTokens, 4 << 20)
+        return rows * (1 << 18) + tile * (3 << 18) + UInt64(scores) * 4 + (16 << 20)
     }
 
     private static func trackingMetadataReserve(config: ArchConfig, slots: Int) -> UInt64 {

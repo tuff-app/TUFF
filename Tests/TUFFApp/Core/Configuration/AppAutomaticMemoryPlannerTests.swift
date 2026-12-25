@@ -29,13 +29,14 @@ import TUFFModelCatalog
     @Test func deepSeekChargesSharedExpertBuffersOnSmallMacs() throws {
         let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.deepseekV41Flash)
         let layout = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: descriptor))
-        for memory in [16, 24, 32] as [UInt64] {
+        for (memory, minSlots) in [(16, 16), (24, 128), (32, 256)] as [(UInt64, Int)] {
             #expect(AppAutomaticLayoutPlanner.runtimeWeights(layout, memoryBytes: memory << 30).expertLayers.count == 1)
             for profile in [AppAutomaticMemoryProfile.speed, .balanced] {
                 let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device(memory),
                     profile: profile, layoutSummary: layout))
                 #expect(plan.prefillChunkTokens == 2_048)
-                #expect(plan.expertCacheSlots == 16)
+                #expect(plan.expertCacheSlots >= minSlots)
+                if memory == 16 { #expect(plan.expertCacheSlots == 16) }
                 #expect(plan.contextTokens >= 2_048)
                 #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes)
                 // As for smaller MoE models, only experts are read from the SSD.

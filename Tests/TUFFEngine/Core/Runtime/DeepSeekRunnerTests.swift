@@ -45,11 +45,13 @@ import TUFFValidationSupport
         }
         deinit { try? FileManager.default.removeItem(at: directory) }
 
-        func runner(batched: Bool = true, pool: Bool = true, block: Int = 32) throws -> DeepSeekForwardRunner {
+        func runner(batched: Bool = true, pool: Bool = true, block: Int = 32,
+                    maxTileRows: Int = DeepSeekScratch.maxTileRows) throws -> DeepSeekForwardRunner {
             try DeepSeekForwardRunner(
                 model: model, context: context, maxContext: 128,
                 runtimeConfiguration: RuntimeConfiguration(prefillChunkTokens: block, forceLogitsHead: true),
-                tokenMap: DeepSeekToySynthetic.tokenMap, batchedProducts: batched, expertPool: pool)
+                tokenMap: DeepSeekToySynthetic.tokenMap, batchedProducts: batched, expertPool: pool,
+                maxTileRows: maxTileRows)
         }
 
         func read(_ runner: DeepSeekForwardRunner, _ range: Range<Int>) async throws -> [Float] {
@@ -83,10 +85,11 @@ import TUFFValidationSupport
     }
 
     /// A block read by the per-row kernels is the arithmetic of decode, so the
-    /// logits are the same bits however the sequence is cut up.
+    /// logits are the same bits however the sequence is cut up or tiled.
     @Test func perRowBlocksAreExactlyDecode() async throws {
         let toy = try Toy()
         let decode = try toy.runner(), blocks = try toy.runner(batched: false)
+        let tiled = try toy.runner(batched: false, block: 64, maxTileRows: 8)
         var expected: [[Float]] = []
         for position in 0..<60 { expected.append(try await toy.step(decode, position)) }
         for cuts in [[0, 1, 4, 11, 32, 59, 60], [0, 32, 60], [0, 15, 16, 47, 60]] {
@@ -95,6 +98,50 @@ import TUFFValidationSupport
                 #expect(try await toy.read(blocks, start..<end) == expected[end - 1], "\(start)..<\(end)")
             }
         }
+        #expect(try await toy.read(tiled, 0..<60) == expected[59])
+    }
+
+    /// Tiling attention, Engram and experts on the batched path matches
+    /// untiled execution closely (different tile widths pick different MPP
+    /// matmul tiles, so tolerance matches the publisher check) and keeps
+    /// subsequent decode steps aligned.
+    @Test func tiledBatchedBlockMatchesUntiled() async throws {
+        let toy = try Toy()
+        let untiled = try toy.runner(batched: true, block: 64, maxTileRows: 256)
+        let tiled = try toy.runner(batched: true, block: 64, maxTileRows: 8)
+        let untiledLogits = try await toy.read(untiled, 0..<59)
+        let tiledLogits = try await toy.read(tiled, 0..<59)
+        #expect(Self.difference(tiledLogits, untiledLogits) < 0.05)
+        let untiledNext = try await toy.step(untiled, 59)
+        let tiledNext = try await toy.step(tiled, 59)
+        #expect(Self.difference(tiledNext, untiledNext) < 0.05)
+    }
+
+    /// Frequency-aware eviction keeps repeatedly demanded experts resident
+    /// instead of thrashing them out behind one-off visits.
+    @Test func expertPoolRetainsFrequentlyDemandedExperts() throws {
+        let toy = try Toy()
+        // Capacity 3: enough for one hot pair plus one cold churn slot.
+        let pool = try DeepSeekExpertPool(model: toy.model, device: toy.context.device, capacity: 3)
+        // Heat up experts (0, 0) and (0, 1).
+        for _ in 0..<4 {
+            let batch = try pool.begin(layer: 0, experts: [0, 1])
+            try pool.check(batch)
+            pool.release(batch)
+        }
+        let readsAfterWarmup = pool.readMetrics.demandReads
+        // Stream cold experts across other layers; hot pair must survive.
+        for layer in 1..<DeepSeekToySynthetic.config.numLayers {
+            let batch = try pool.begin(layer: layer, experts: [2])
+            try pool.check(batch)
+            pool.release(batch)
+        }
+        let readsBeforeRecheck = pool.readMetrics.demandReads
+        let recheck = try pool.begin(layer: 0, experts: [0, 1])
+        try pool.check(recheck)
+        pool.release(recheck)
+        #expect(readsAfterWarmup == 2)
+        #expect(pool.readMetrics.demandReads == readsBeforeRecheck)
     }
 
     /// Layers read ahead into shared buffers give the bits resident ones do,

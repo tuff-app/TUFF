@@ -1558,7 +1558,7 @@ public enum TUFFModelCatalog {
     /// Every token reads 240 experts of 18 MB each, 4.5 GB, so on a Mac that
     /// cannot cache the 289 GB of experts the SSD sets the speed.
     public static let deepseekV41Flash = TUFFModelDescriptor(
-        id: .deepseekV41Flash, selector: "deepseek-v4.1-flash", aliases: ["deepseek-v41-flash", "deepseek-flash"],
+        id: .deepseekV41Flash, selector: "deepseek-v4.1-flash", aliases: ["deepseek", "deepseek-v41-flash", "deepseek-flash"],
         apiModelID: "deepseek-v4.1-flash",
         displayName: "DeepSeek V4.1 Flash Q4", shortName: "DeepSeek V4.1 Flash",
         summary: "552B mixture-of-experts model. Text only for now. Streams its experts and needs 422 GB of disk. Under one token a second on a 16 GB Mac.",

@@ -97,7 +97,9 @@ public final class ModelForwardRunner: ChunkedPrefillRunner,
         #endif
         case .inkling(let runner):
             return (runner.lookaheadPrecision, runner.lookaheadReadsIssued, runner.lookaheadEnabled)
-        case .deepseek: return (0, 0, false)
+        case .deepseek(let runner):
+            let stats = runner.lookaheadStats
+            return (stats.precision, stats.readsIssued, runner.lookaheadEnabled)
         }
     }
 

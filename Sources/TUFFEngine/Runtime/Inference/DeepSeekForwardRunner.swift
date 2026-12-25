@@ -93,6 +93,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     let maxContext: Int
     /// Token rows one forward pass can hold.
     private let rowCapacity: Int
+    /// Maximum rows held in tiled intermediate buffers per sub-batch.
+    private let tileCapacity: Int
     /// Decoding has its own scratch, and a prompt's lives as long as the
     /// prompt: binding a buffer wires all of it, and 2,048 rows take 1.6 GB
     /// that the weights every token needs can use.
@@ -166,6 +168,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     var prefillPhaseTimes: PrefillPhaseTimes { prefillClock.times }
     var expertReadMetrics: ExpertReadMetrics { pool?.readMetrics ?? model.expertReadMetrics }
     var usesExpertPool: Bool { pool != nil }
+    var lookaheadEnabled: Bool { guessesExperts && pool != nil }
+    var lookaheadStats: (precision: Double, readsIssued: Int) { pool?.lookaheadStats ?? (0, 0) }
 
     /// Test seams: the streams after each layer, and the experts each row chose.
     var afterLayer: ((_ layer: Int, _ streams: UnsafeBufferPointer<Float>) -> Void)?
@@ -175,7 +179,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     /// `batchedProducts` false reads blocks with the per-row kernels, and
     /// `expertPool` overrides how experts are cached.
     init(model: Model, context: MetalContext, maxContext: Int, runtimeConfiguration: RuntimeConfiguration,
-         tokenMap: [Int32]? = nil, batchedProducts: Bool = true, expertPool: Bool? = nil) throws {
+         tokenMap: [Int32]? = nil, batchedProducts: Bool = true, expertPool: Bool? = nil,
+         maxTileRows: Int = DeepSeekScratch.maxTileRows) throws {
         let config = model.config
         let deepseek = config.deepseek
         guard config.family == .deepseekV41, deepseek.isEnabled, deepseek.streams == 4,
@@ -196,6 +201,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         kernels = try DeepSeekKernels(context: context)
         rowCapacity = runtimeConfiguration.prefillPolicy == .chunked
             ? min(DeepSeekConfig.maximumBlockRows, max(1, runtimeConfiguration.prefillChunkTokens)) : 1
+        tileCapacity = max(1, maxTileRows)
 
         let hidden = config.hiddenSize, headDim = config.headDim, heads = config.numHeads
         let intermediate = config.moeIntermediateSize
@@ -405,7 +411,8 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         let all = Array(tokens), rows = min(rowCapacity, all.count)
         if rows > 1 {
             scratch = try DeepSeekScratch(device: context.device, config: config, rows: rows,
-                                          maxContext: maxContext, batched: batched != nil)
+                                          maxContext: maxContext, batched: batched != nil,
+                                          maxTileRows: tileCapacity)
         }
         prefillClock.active = true
         defer {
@@ -452,9 +459,13 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                 self.guess = nil
                 if failure == nil {
                     let scores = scratch.guessScores.contents().assumingMemoryBound(to: Float.self)
+                    let predicted = route(scores, bias: layers[guess.layer].routerBias).map(\.expert)
                     do {
-                        try pool?.guess(layer: guess.layer,
-                                        experts: route(scores, bias: layers[guess.layer].routerBias).map(\.expert))
+                        if let pool {
+                            try pool.guess(layer: guess.layer, experts: predicted)
+                        } else {
+                            try model.adviseAllRoutedExperts(layer: guess.layer, experts: predicted)
+                        }
                     } catch { failure = error }
                 }
             }
@@ -477,37 +488,52 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
 
     /// output[rows, outRows] = input[rows, columns] * W^T for an MXFP8 matrix.
     /// The input has been rounded.
+    private func project(_ pass: InklingPass, _ matrix: Matrix, input: (MTLBuffer, Int), output: (MTLBuffer, Int),
+                         outRows: Int, columns: Int, rows: Int, inputIsHalf: Bool = false) {
+        product(pass, fourBit: false, codes: matrix.codes, scales: matrix.scales, input: input, output: output,
+                outRows: outRows, columns: columns, rows: rows, inputIsHalf: inputIsHalf)
+    }
+
     private func project(_ pass: InklingPass, _ matrix: Matrix, input: MTLBuffer, output: MTLBuffer,
-                         outRows: Int, columns: Int, rows: Int) {
-        product(pass, fourBit: false, codes: matrix.codes, scales: matrix.scales, input: input, output: (output, 0),
-                outRows: outRows, columns: columns, rows: rows)
+                         outRows: Int, columns: Int, rows: Int, inputIsHalf: Bool = false) {
+        product(pass, fourBit: false, codes: matrix.codes, scales: matrix.scales, input: (input, 0), output: (output, 0),
+                outRows: outRows, columns: columns, rows: rows, inputIsHalf: inputIsHalf)
     }
 
     private func product(_ pass: InklingPass, fourBit: Bool, codes: (MTLBuffer, Int), scales: (MTLBuffer, Int),
-                         input: MTLBuffer, output: (MTLBuffer, Int), outRows: Int, columns: Int, rows: Int) {
+                         input: (MTLBuffer, Int), output: (MTLBuffer, Int), outRows: Int, columns: Int, rows: Int,
+                         inputIsHalf: Bool = false) {
         if rows > 1, let batched {
-            kernels.threads(pass, "ds_to_half", [.buffer(input), .buffer(halfInput)], grid: (rows * columns, 1, 1))
+            if !inputIsHalf {
+                kernels.threads(pass, "ds_to_half", [.buffer(input.0, input.1), .buffer(halfInput)],
+                                grid: (rows * columns, 1, 1))
+            }
             batched.encode(pass, fourBit: fourBit, codes: codes, scales: scales, x: (halfInput, 0),
                            y: output, m: rows, n: outRows, k: columns)
             return
         }
         kernels.groups(pass, fourBit ? "ds_mxfp4_gemv" : "ds_mxfp8_gemv",
-                       [.buffer(codes.0, codes.1), .buffer(scales.0, scales.1), .buffer(input), .buffer(output.0, output.1),
-                        .u32(columns), .u32(outRows)] + (fourBit ? [] : [.u32(outRows)]),
+                       [.buffer(codes.0, codes.1), .buffer(scales.0, scales.1), .buffer(input.0, input.1),
+                        .buffer(output.0, output.1), .u32(columns), .u32(outRows)] + (fourBit ? [] : [.u32(outRows)]),
+                       grid: (outRows, rows), threads: 32)
+    }
+
+    private func dense(_ pass: InklingPass, _ weights: InklingArgument, input: (MTLBuffer, Int), output: MTLBuffer,
+                       outRows: Int, columns: Int, rows: Int) {
+        if rows > 1, blockKernels {
+            kernels.groups(pass, "ds_bf16_block",
+                           [weights, .buffer(input.0, input.1), .buffer(output), .u32(columns), .u32(outRows), .u32(rows)],
+                           grid: ((outRows + 3) / 4, (rows + 7) / 8), threads: 32)
+            return
+        }
+        kernels.groups(pass, "ds_bf16_gemv",
+                       [weights, .buffer(input.0, input.1), .buffer(output), .u32(columns), .u32(outRows)],
                        grid: (outRows, rows), threads: 32)
     }
 
     private func dense(_ pass: InklingPass, _ weights: InklingArgument, input: MTLBuffer, output: MTLBuffer,
                        outRows: Int, columns: Int, rows: Int) {
-        if rows > 1, blockKernels {
-            kernels.groups(pass, "ds_bf16_block",
-                           [weights, .buffer(input), .buffer(output), .u32(columns), .u32(outRows), .u32(rows)],
-                           grid: ((outRows + 3) / 4, (rows + 7) / 8), threads: 32)
-            return
-        }
-        kernels.groups(pass, "ds_bf16_gemv",
-                       [weights, .buffer(input), .buffer(output), .u32(columns), .u32(outRows)],
-                       grid: (outRows, rows), threads: 32)
+        dense(pass, weights, input: (input, 0), output: output, outRows: outRows, columns: columns, rows: rows)
     }
 
     private enum Rounding: Int { case fp8 = 0, fp4 = 1, fp4Fine = 2 }
@@ -526,12 +552,17 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                         .f32(Float(deepseek.normEpsilon))], grid: (rows, 1), threads: 256)
     }
 
-    private func rotate(_ pass: InklingPass, _ values: MTLBuffer, table: MTLBuffer, heads: Int, headDim: Int,
+    private func rotate(_ pass: InklingPass, _ values: MTLBuffer, table: (MTLBuffer, Int), heads: Int, headDim: Int,
                         rows: Int, inverse: Bool = false) {
         kernels.threads(pass, "ds_rope",
-                        [.buffer(values), .buffer(table), .u32(heads), .u32(headDim),
+                        [.buffer(values), .buffer(table.0, table.1), .u32(heads), .u32(headDim),
                          .u32(deepseek.ropeHeadDim), .u32(inverse ? 1 : 0)],
                         grid: (deepseek.ropeHeadDim / 2, heads, rows))
+    }
+
+    private func rotate(_ pass: InklingPass, _ values: MTLBuffer, table: MTLBuffer, heads: Int, headDim: Int,
+                        rows: Int, inverse: Bool = false) {
+        rotate(pass, values, table: (table, 0), heads: heads, headDim: headDim, rows: rows, inverse: inverse)
     }
 
     private func store(_ pass: InklingPass, _ rowsIn: MTLBuffer, into cache: MTLBuffer, half: Bool, width: Int,
@@ -632,8 +663,10 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         for (index, buffer) in engramRows.enumerated() {
             let values = try engramTable.embedding(
                 rows: engramIndex.rows(layer: index, tokens: tokens, context: context))
-            let out = buffer.contents().assumingMemoryBound(to: Float.self)
-            for at in values.indices { out[at] = Float(values[at]) }
+            values.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                memcpy(buffer.contents(), base, raw.count)
+            }
         }
     }
 
@@ -709,21 +742,41 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             try model.prepareDenseLayer(layer)
             totalIoNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began
         }
+        if let pool, rows >= 128 {
+            // A prompt block of 128+ rows activates almost all 384 experts, so
+            // commit the previous layer's tail and start filling free pool
+            // slots with this layer's first experts while attention runs.
+            if layer > 0 {
+                commit(pass)
+                pass = try InklingPass(context.queue)
+            }
+            try pool.guess(layer: layer, experts: Array(0..<min(pool.capacity, config.numExperts)))
+        }
         if let engram = views.engram {
             let width = deepseek.engramRowsPerToken * deepseek.engramHeadDim
-            round(pass, engramRows[engram.index], width: width, rows: rows)
-            project(pass, engram.lookup, input: engramRows[engram.index], output: query,
-                    outRows: (deepseek.streams + 1) * hidden, columns: width, rows: rows)
-            kernels.groups(pass, "ds_engram_gate",
-                           [.buffer(stream), .buffer(query), engram.queryWeight, engram.keyWeight, .u32(hidden),
-                            .u32(deepseek.streams), .f32(Float(deepseek.normEpsilon))],
-                           grid: (deepseek.streams, rows), threads: 256)
+            var first = 0
+            while first < rows {
+                let count = min(scratch.tileRows, rows - first)
+                kernels.threads(pass, "ds_from_half",
+                                [.buffer(engramRows[engram.index], first * width * 2), .buffer(attended)],
+                                grid: (count * width, 1, 1))
+                round(pass, attended, width: width, rows: count)
+                project(pass, engram.lookup, input: attended, output: query,
+                        outRows: (deepseek.streams + 1) * hidden, columns: width, rows: count)
+                kernels.groups(pass, "ds_engram_gate",
+                               [.buffer(stream, first * deepseek.streams * hidden * 4), .buffer(query),
+                                engram.queryWeight, engram.keyWeight, .u32(hidden),
+                                .u32(deepseek.streams), .f32(Float(deepseek.normEpsilon))],
+                               grid: (deepseek.streams, count), threads: 256)
+                first += count
+            }
         }
 
         // A block's input is folded with the coefficients of the block before.
         mix(pass, views.attentionMixer, into: attentionMix, rows: rows)
         collapse(pass, mlpMix, rows: rows)
-        if rows == 1, pool != nil, guessesExperts {
+        let mappedLookahead = pool == nil && (try? model.routedExpertsAreMapped(layer: layer)) == true
+        if rows == 1, guessesExperts, pool != nil || mappedLookahead {
             // Attention seldom changes which experts score best, so reading
             // those can start now instead of leaving the SSD idle until the
             // router has run. The router still decides what is used.
@@ -752,6 +805,11 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     }
 
     /// Attention over `normed`, into `output`.
+    ///
+    /// Phase 1 writes the full block's KV cache and compressed/indexed source
+    /// rows so every query in the block can see them. Phase 2 runs queries,
+    /// indexing, attention and output projections in tiles of `scratch.tileRows`
+    /// so peak scratch stays bounded for long prompt blocks.
     private func attention(_ views: LayerViews, layer: Int, rows: Int, startPosition: Int,
                            pass start: InklingPass) throws -> InklingPass {
         var pass = start
@@ -760,13 +818,13 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         let table: MTLBuffer = views.ratio == 0 ? windowTable : pooledTable
         round(pass, normed, into: rounded, width: hidden, rows: rows)
 
-        project(pass, views.queryDown, input: rounded, output: queryLow, outRows: rank, columns: hidden, rows: rows)
-        norm(pass, queryLow, weight: views.queryNorm, width: rank, rows: rows)
-        round(pass, queryLow, width: rank, rows: rows)
-        project(pass, views.queryUp, input: queryLow, output: query, outRows: heads * headDim, columns: rank, rows: rows)
-        rotate(pass, query, table: table, heads: heads, headDim: headDim, rows: rows)
-
-        project(pass, views.keyValue, input: rounded, output: keyValue, outRows: headDim, columns: hidden, rows: rows)
+        let preconverted = rows > 1 && batched != nil
+        if preconverted {
+            kernels.threads(pass, "ds_to_half", [.buffer(rounded), .buffer(halfInput)],
+                            grid: (rows * hidden, 1, 1))
+        }
+        project(pass, views.keyValue, input: (rounded, 0), output: (keyValue, 0), outRows: headDim,
+                columns: hidden, rows: rows, inputIsHalf: preconverted)
         norm(pass, keyValue, weight: views.keyValueNorm, width: headDim, rows: rows)
         rotate(pass, keyValue, table: table, heads: 1, headDim: headDim, rows: rows)
         round(pass, keyValue, width: headDim, rows: rows)
@@ -776,60 +834,100 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
         if let compressor = views.compressor, let source = views.source {
             compress(pass, compressor, source: state.sources[source], rows: rows, startPosition: startPosition)
         }
-        if let source = views.source, let indexQuery = views.indexQuery, let weights = views.indexWeights {
-            pass = try index(indexQuery, weights: weights, source: state.sources[source], layer: layer,
-                             rows: rows, startPosition: startPosition, pass: pass)
+
+        let isIndex = views.source != nil && views.indexQuery != nil && views.indexWeights != nil
+        if isIndex, let source = views.source {
+            let totalPooled = (startPosition + rows) / state.sources[source].ratio
+            indexed = totalPooled > deepseek.indexTopK
+            pooledSlots = min(totalPooled, deepseek.indexTopK)
+            if indexed, layer == deepseek.candidateSourceLayer {
+                candidates = Array(repeating: nil, count: rows)
+            }
         }
-        // The slots stay the same until another index is made.
-        if layer == 0 || views.indexQuery != nil || views.ratio != layers[layer - 1].ratio {
+        let slotCount = window + pooledSlots
+        let updatesSlots = layer == 0 || isIndex || views.ratio != layers[layer - 1].ratio
+        if updatesSlots && !isIndex {
             kernels.threads(pass, "ds_attention_slots",
                             [.buffer(selected), .buffer(slots), .u32(window), .u32(pooledSlots), .u32(ring),
                              .u32(startPosition), .u32(max(1, views.ratio)), .u32(indexed ? 1 : 0)],
-                            grid: (window + pooledSlots, rows, 1))
+                            grid: (slotCount, rows, 1))
         }
 
-        let slotCount = window + pooledSlots
         let pooledRows = views.source.map { state.sources[$0].rows } ?? state.window[layer]
         let perDispatch = max(1, scoreCapacity / (heads * slotCount))
-        var first = 0
-        while first < rows {
-            let count = min(perDispatch, rows - first)
-            let queryOffset = first * heads * headDim * 4, slotOffset = first * slotCount * 4
-            if rows > 1, blockKernels {
-                kernels.groups(pass, "ds_attention_scores_block",
-                               [.buffer(query, queryOffset), .buffer(state.window[layer]), .buffer(pooledRows),
-                                .buffer(slots, slotOffset), .buffer(scores), .u32(headDim), .u32(heads),
-                                .u32(slotCount), .u32(ring), .f32(Float(config.attentionScale))],
-                               grid: ((slotCount + 31) / 32, count), threads: heads)
-                kernels.groups(pass, "ds_attention_softmax",
-                               [.buffer(scores), .buffer(slots, slotOffset), views.sinks, .buffer(scoreTotals),
-                                .u32(heads), .u32(slotCount)], grid: (heads, count), threads: 256)
-                kernels.threads(pass, "ds_attention_mix_block",
-                                [.buffer(scores), .buffer(state.window[layer]), .buffer(pooledRows),
-                                 .buffer(slots, slotOffset), .buffer(scoreTotals), .buffer(attended, queryOffset),
-                                 .u32(headDim), .u32(heads), .u32(slotCount), .u32(ring)],
-                                grid: (headDim / 8, heads / 8, count))
-                first += count
-                continue
-            }
-            kernels.threads(pass, "ds_attention_scores",
-                            [.buffer(query, queryOffset), .buffer(state.window[layer]), .buffer(pooledRows),
-                             .buffer(slots, slotOffset), .buffer(scores), .u32(headDim), .u32(heads),
-                             .u32(slotCount), .u32(ring), .f32(Float(config.attentionScale))],
-                            grid: (slotCount, heads, count))
-            kernels.groups(pass, "ds_attention_mix",
-                           [.buffer(scores), .buffer(state.window[layer]), .buffer(pooledRows),
-                            .buffer(slots, slotOffset), views.sinks, .buffer(attended, queryOffset),
-                            .u32(headDim), .u32(heads), .u32(slotCount), .u32(ring)],
-                           grid: (heads, count), threads: 256)
-            first += count
-        }
-        rotate(pass, attended, table: table, heads: heads, headDim: headDim, rows: rows, inverse: true)
-        round(pass, attended, width: heads * headDim, rows: rows)
-        projectGroups(pass, views.outputDown, rows: rows)
         let low = deepseek.outputGroups * deepseek.outputRank
-        round(pass, outputLow, width: low, rows: rows)
-        project(pass, views.outputUp, input: outputLow, output: output, outRows: hidden, columns: low, rows: rows)
+        var tileStart = 0
+        while tileStart < rows {
+            let tileCount = min(scratch.tileRows, rows - tileStart)
+            let tableOffset = tileStart * deepseek.ropeHeadDim * 4
+            // Tile 0 can reuse the FP16 `rounded` already in `halfInput` when the
+            // entire block fits in one tile; otherwise convert the tile slice.
+            project(pass, views.queryDown, input: (rounded, tileStart * hidden * 4), output: (queryLow, 0),
+                    outRows: rank, columns: hidden, rows: tileCount,
+                    inputIsHalf: preconverted && tileStart == 0 && tileCount == rows)
+            norm(pass, queryLow, weight: views.queryNorm, width: rank, rows: tileCount)
+            round(pass, queryLow, width: rank, rows: tileCount)
+            project(pass, views.queryUp, input: queryLow, output: query, outRows: heads * headDim,
+                    columns: rank, rows: tileCount)
+            rotate(pass, query, table: (table, tableOffset), heads: heads, headDim: headDim, rows: tileCount)
+
+            if isIndex, let source = views.source, let indexQuery = views.indexQuery, let weights = views.indexWeights {
+                if indexed {
+                    pass = try index(indexQuery, weights: weights, source: state.sources[source], layer: layer,
+                                     totalRows: rows, tileStart: tileStart, tileCount: tileCount,
+                                     startPosition: startPosition, pass: pass)
+                }
+                kernels.threads(pass, "ds_attention_slots",
+                                [.buffer(selected, tileStart * deepseek.indexTopK * 4),
+                                 .buffer(slots, tileStart * slotCount * 4),
+                                 .u32(window), .u32(pooledSlots), .u32(ring),
+                                 .u32(startPosition + tileStart), .u32(max(1, views.ratio)), .u32(indexed ? 1 : 0)],
+                                grid: (slotCount, tileCount, 1))
+            }
+
+            var first = 0
+            while first < tileCount {
+                let count = min(perDispatch, tileCount - first)
+                let queryOffset = first * heads * headDim * 4
+                let slotOffset = (tileStart + first) * slotCount * 4
+                if rows > 1, blockKernels {
+                    kernels.groups(pass, "ds_attention_scores_block",
+                                   [.buffer(query, queryOffset), .buffer(state.window[layer]), .buffer(pooledRows),
+                                    .buffer(slots, slotOffset), .buffer(scores), .u32(headDim), .u32(heads),
+                                    .u32(slotCount), .u32(ring), .f32(Float(config.attentionScale))],
+                                   grid: ((slotCount + 31) / 32, count), threads: heads)
+                    kernels.groups(pass, "ds_attention_softmax",
+                                   [.buffer(scores), .buffer(slots, slotOffset), views.sinks, .buffer(scoreTotals),
+                                    .u32(heads), .u32(slotCount)], grid: (heads, count), threads: 256)
+                    kernels.threads(pass, "ds_attention_mix_block",
+                                    [.buffer(scores), .buffer(state.window[layer]), .buffer(pooledRows),
+                                     .buffer(slots, slotOffset), .buffer(scoreTotals), .buffer(attended, queryOffset),
+                                     .u32(headDim), .u32(heads), .u32(slotCount), .u32(ring)],
+                                    grid: (headDim / 8, heads / 8, count))
+                    first += count
+                    continue
+                }
+                kernels.threads(pass, "ds_attention_scores",
+                                [.buffer(query, queryOffset), .buffer(state.window[layer]), .buffer(pooledRows),
+                                 .buffer(slots, slotOffset), .buffer(scores), .u32(headDim), .u32(heads),
+                                 .u32(slotCount), .u32(ring), .f32(Float(config.attentionScale))],
+                                grid: (slotCount, heads, count))
+                kernels.groups(pass, "ds_attention_mix",
+                               [.buffer(scores), .buffer(state.window[layer]), .buffer(pooledRows),
+                                .buffer(slots, slotOffset), views.sinks, .buffer(attended, queryOffset),
+                                .u32(headDim), .u32(heads), .u32(slotCount), .u32(ring)],
+                               grid: (heads, count), threads: 256)
+                first += count
+            }
+            rotate(pass, attended, table: (table, tableOffset), heads: heads, headDim: headDim,
+                   rows: tileCount, inverse: true)
+            round(pass, attended, width: heads * headDim, rows: tileCount)
+            projectGroups(pass, views.outputDown, rows: tileCount)
+            round(pass, outputLow, width: low, rows: tileCount)
+            project(pass, views.outputUp, input: (outputLow, 0), output: (output, tileStart * hidden * 4),
+                    outRows: hidden, columns: low, rows: tileCount)
+            tileStart += tileCount
+        }
         return pass
     }
 
@@ -894,37 +992,35 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     }
 
     /// Decides which pooled positions this layer and the ones after it attend
-    /// to: all of them while they fit, then the best scored of them.
+    /// to for one tile of rows (`tileStart..<(tileStart + tileCount)`).
     private func index(_ matrix: Matrix, weights: InklingArgument, source: DeepSeekSequenceState.Source,
-                       layer: Int, rows: Int, startPosition: Int, pass start: InklingPass) throws -> InklingPass {
-        let count = (startPosition + rows) / source.ratio, limit = deepseek.indexTopK
-        indexed = count > limit
-        pooledSlots = min(count, limit)
-        guard indexed else { return start }
-
+                       layer: Int, totalRows: Int, tileStart: Int, tileCount: Int,
+                       startPosition: Int, pass start: InklingPass) throws -> InklingPass {
+        let count = (startPosition + totalRows) / source.ratio, limit = deepseek.indexTopK
         var pass = start
         let heads = deepseek.indexHeads, dim = deepseek.indexHeadDim
         project(pass, matrix, input: queryLow, output: indexQuery, outRows: heads * dim,
-                columns: deepseek.queryRank, rows: rows)
-        rotate(pass, indexQuery, table: pooledTable, heads: heads, headDim: dim, rows: rows)
-        round(pass, indexQuery, width: heads * dim, rows: rows, as: .fp4)
-        dense(pass, weights, input: normed, output: indexWeight, outRows: heads, columns: config.hiddenSize, rows: rows)
+                columns: deepseek.queryRank, rows: tileCount)
+        rotate(pass, indexQuery, table: (pooledTable, tileStart * deepseek.ropeHeadDim * 4),
+               heads: heads, headDim: dim, rows: tileCount)
+        round(pass, indexQuery, width: heads * dim, rows: tileCount, as: .fp4)
+        dense(pass, weights, input: (normed, tileStart * config.hiddenSize * 4), output: indexWeight,
+              outRows: heads, columns: config.hiddenSize, rows: tileCount)
 
         let choosesBlocks = layer == deepseek.candidateSourceLayer
         let usesBlocks = layer > deepseek.candidateSourceLayer && !candidates.isEmpty
-        if choosesBlocks { candidates = Array(repeating: nil, count: rows) }
         let scale = 1 / (Float(dim).squareRoot() * Float(heads).squareRoot())
         let perDispatch = max(1, scoreCapacity / count)
         nonisolated(unsafe) let chosen = selected.contents().assumingMemoryBound(to: Int32.self)
         nonisolated(unsafe) let values = scores.contents().assumingMemoryBound(to: Float.self)
         var first = 0
-        while first < rows {
-            let batch = min(perDispatch, rows - first), start = first
+        while first < tileCount {
+            let batch = min(perDispatch, tileCount - first), rowBase = tileStart + first
             let arguments: [InklingArgument] = [
                 .buffer(indexQuery, first * heads * dim * 4), .buffer(indexWeight, first * heads * 4),
                 .buffer(source.keys), .buffer(scores), .u32(heads), .u32(dim), .u32(count),
-                .u32(startPosition + first), .u32(source.ratio), .f32(scale)]
-            if rows > 1, blockKernels {
+                .u32(startPosition + rowBase), .u32(source.ratio), .f32(scale)]
+            if totalRows > 1, blockKernels {
                 kernels.threads(pass, "ds_index_scores_block", arguments, grid: ((count + 3) / 4, batch, 1))
             } else {
                 kernels.threads(pass, "ds_index_scores", arguments, grid: (count, batch, 1))
@@ -935,7 +1031,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             candidates.withUnsafeMutableBufferPointer { buffer in
                 nonisolated(unsafe) let blocks = buffer
                 DispatchQueue.concurrentPerform(iterations: batch) { offset in
-                    let row = start + offset, reachable = (startPosition + row + 1) / ratio
+                    let row = rowBase + offset, reachable = (startPosition + row + 1) / ratio
                     let rowScores = UnsafePointer(values + offset * count)
                     if choosesBlocks {
                         blocks[row] = DeepSeekIndexSelection.blocks(
@@ -971,18 +1067,29 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
 
     /// Gated product of one expert over `rows` rows of `input`, into `output`.
     private func expert(_ pass: InklingPass, fourBit: Bool, gate gateWeights: Matrix, up upWeights: Matrix,
-                        down downWeights: Matrix, input: MTLBuffer, weights: InklingArgument?, output: (MTLBuffer, Int), rows: Int) {
+                        down downWeights: Matrix, input: (MTLBuffer, Int), weights: InklingArgument?,
+                        output: (MTLBuffer, Int), rows: Int, inputIsHalf: Bool = false) {
         let hidden = config.hiddenSize, intermediate = config.moeIntermediateSize
+        let alreadyHalf: Bool
+        if rows > 1, batched != nil {
+            if !inputIsHalf {
+                kernels.threads(pass, "ds_to_half", [.buffer(input.0, input.1), .buffer(halfInput)],
+                                grid: (rows * hidden, 1, 1))
+            }
+            alreadyHalf = true
+        } else {
+            alreadyHalf = false
+        }
         for (matrix, target) in [(gateWeights, gate), (upWeights, up)] {
-            product(pass, fourBit: fourBit, codes: matrix.codes, scales: matrix.scales, input: input, output: (target, 0),
-                    outRows: intermediate, columns: hidden, rows: rows)
+            product(pass, fourBit: fourBit, codes: matrix.codes, scales: matrix.scales, input: input,
+                    output: (target, 0), outRows: intermediate, columns: hidden, rows: rows, inputIsHalf: alreadyHalf)
         }
         kernels.threads(pass, "ds_expert_activation",
                         [.buffer(gate), .buffer(up), weights ?? .buffer(pairWeight), .buffer(activation),
                          .u32(intermediate), .f32(Float(config.swigluLimit)),
                          .u32(weights == nil ? 0 : 1)], grid: (intermediate, rows, 1))
         round(pass, activation, width: intermediate, rows: rows)
-        product(pass, fourBit: fourBit, codes: downWeights.codes, scales: downWeights.scales, input: activation,
+        product(pass, fourBit: fourBit, codes: downWeights.codes, scales: downWeights.scales, input: (activation, 0),
                 output: output, outRows: hidden, columns: intermediate, rows: rows)
     }
 
@@ -990,9 +1097,16 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     /// feed-forward block, which leaves its sum in `output`.
     private func experts(layer: Int, views: LayerViews, rows: Int) async throws -> InklingPass {
         // The shared expert needs no reads, so it runs while the others arrive.
+        let hidden = config.hiddenSize
         var pass = try InklingPass(context.queue)
-        expert(pass, fourBit: false, gate: views.sharedGate, up: views.sharedUp, down: views.sharedDown,
-               input: rounded, weights: nil, output: (output, 0), rows: rows)
+        var sharedFirst = 0
+        while sharedFirst < rows {
+            let count = min(scratch.tileRows, rows - sharedFirst)
+            expert(pass, fourBit: false, gate: views.sharedGate, up: views.sharedUp, down: views.sharedDown,
+                   input: (rounded, sharedFirst * hidden * 4), weights: nil,
+                   output: (output, sharedFirst * hidden * 4), rows: count)
+            sharedFirst += count
+        }
         commit(pass)
         let shared = pass.commandBuffer
         pass = try InklingPass(context.queue)
@@ -1018,27 +1132,43 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             }
         }
 
-        let hidden = config.hiddenSize
-        func routedExpert(_ blob: (MTLBuffer, Int), input: MTLBuffer, start: Int, output: (MTLBuffer, Int), rows: Int) {
+        func routedExpert(_ blob: (MTLBuffer, Int), input: (MTLBuffer, Int), start: Int, output: (MTLBuffer, Int),
+                          rows: Int, inputIsHalf: Bool = false) {
             func matrix(_ codes: Int, _ scales: Int) -> Matrix {
                 Matrix(codes: (blob.0, blob.1 + codes), scales: (blob.0, blob.1 + scales))
             }
             expert(pass, fourBit: true, gate: matrix(offsets.gate, offsets.gateScales),
                    up: matrix(offsets.up, offsets.upScales), down: matrix(offsets.down, offsets.downScales),
-                   input: input, weights: .buffer(pairWeight, start * 4), output: output, rows: rows)
+                   input: input, weights: .buffer(pairWeight, start * 4), output: output, rows: rows,
+                   inputIsHalf: inputIsHalf)
         }
         func encode(_ batch: ArraySlice<(expert: Int, start: Int, count: Int)>, _ blobs: [(MTLBuffer, Int)]) {
             for (group, blob) in zip(batch, blobs) {
-                let index = InklingArgument.buffer(pairRow, group.start * 4)
-                if rows > 1 {
-                    kernels.threads(pass, "ds_gather_rows",
-                                    [.buffer(rounded), index, .buffer(gathered), .u32(hidden)],
-                                    grid: (hidden, group.count, 1))
+                var offset = 0
+                while offset < group.count {
+                    let sub = min(scratch.tileRows, group.count - offset)
+                    let start = group.start + offset
+                    let index = InklingArgument.buffer(pairRow, start * 4)
+                    if rows > 1 {
+                        if sub > 1, batched != nil {
+                            kernels.threads(pass, "ds_gather_rows_half",
+                                            [.buffer(rounded), index, .buffer(halfInput), .u32(hidden)],
+                                            grid: (hidden, sub, 1))
+                            routedExpert(blob, input: (gathered, 0), start: start, output: (down, 0),
+                                         rows: sub, inputIsHalf: true)
+                        } else {
+                            kernels.threads(pass, "ds_gather_rows",
+                                            [.buffer(rounded), index, .buffer(gathered), .u32(hidden)],
+                                            grid: (hidden, sub, 1))
+                            routedExpert(blob, input: (gathered, 0), start: start, output: (down, 0), rows: sub)
+                        }
+                    } else {
+                        routedExpert(blob, input: (rounded, 0), start: start, output: (down, 0), rows: sub)
+                    }
+                    kernels.threads(pass, "ds_scatter_add", [.buffer(down), index, .buffer(output), .u32(hidden)],
+                                    grid: (hidden, sub, 1))
+                    offset += sub
                 }
-                routedExpert(blob, input: rows > 1 ? gathered : rounded, start: group.start, output: (down, 0),
-                             rows: group.count)
-                kernels.threads(pass, "ds_scatter_add", [.buffer(down), index, .buffer(output), .u32(hidden)],
-                                grid: (hidden, group.count, 1))
             }
         }
 
@@ -1054,7 +1184,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                 let index = pool.waitForAny(reading, of: waiting)
                 noteRead(since: start)
                 waiting.removeAll { $0 == index }
-                routedExpert((pool.buffer(reading, index), 0), input: rounded, start: index,
+                routedExpert((pool.buffer(reading, index), 0), input: (rounded, 0), start: index,
                              output: (down, index * hidden * 4), rows: 1)
                 if !waiting.isEmpty {
                     commit(pass)

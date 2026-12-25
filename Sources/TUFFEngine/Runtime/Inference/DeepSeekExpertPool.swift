@@ -90,6 +90,13 @@ final class DeepSeekExpertPool: @unchecked Sendable {
     private var files: [LayerFile?]
     /// Slots pinned for `guess`.
     private var guessed: [Int] = []
+    /// Demand frequency per `(layer, expert)` for LFU-LRU eviction, halved
+    /// periodically so topic shifts displace stale hot experts.
+    private var counts: [[UInt16]]
+    private var totalDemandSelections = 0
+    private static let decayInterval = 40 * 6 * 512
+    private var lookaheadIssued = 0
+    private var lookaheadHits = 0
     private var clock = 0
     private var started = 0
     /// Guards the slots and the stream, which the GPU's completion handlers
@@ -103,11 +110,18 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         return metrics
     }
     var allocatedBytes: Int { capacity * slotBytes }
+    var lookaheadStats: (precision: Double, readsIssued: Int) {
+        state.lock(); defer { state.unlock() }
+        let precision = lookaheadIssued > 0 ? Double(lookaheadHits) / Double(lookaheadIssued) : 0
+        return (precision, lookaheadIssued)
+    }
 
     init(model: Model, device: MTLDevice, capacity: Int) throws {
         self.model = model
         self.capacity = capacity
         files = Array(repeating: nil, count: model.config.numLayers)
+        counts = Array(repeating: Array(repeating: 0, count: model.config.numExperts),
+                       count: model.config.numLayers)
         queue.name = "tuff.deepseek.expert-reads"
         queue.maxConcurrentOperationCount = Self.readers
         queue.qualityOfService = .userInitiated
@@ -159,6 +173,7 @@ final class DeepSeekExpertPool: @unchecked Sendable {
             guard let slot = freeSlot(), slots[slot].read?.isRunning != true else { return }
             slots[slot].pins += 1
             guessed.append(slot)
+            lookaheadIssued += 1
             start(file, layer: layer, expert: expert, slot: slot, guess: true)
         }
     }
@@ -167,7 +182,10 @@ final class DeepSeekExpertPool: @unchecked Sendable {
     private func dropGuesses(except wanted: (layer: Int, experts: [Int])?) {
         for slot in guessed {
             slots[slot].pins -= 1
-            if let wanted, slots[slot].layer == wanted.layer, wanted.experts.contains(slots[slot].expert) { continue }
+            if let wanted, slots[slot].layer == wanted.layer, wanted.experts.contains(slots[slot].expert) {
+                lookaheadHits += 1
+                continue
+            }
             guard let read = slots[slot].read else { continue }
             // A read that failed must not be taken for an expert either.
             if read.isRunning || read.state.withLock({ $0.failure != nil }) { slots[slot].layer = -1 }
@@ -180,11 +198,32 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         slots.firstIndex { $0.layer == layer && $0.expert == expert }
     }
 
-    /// The least recently used slot nobody holds; one still being read into
-    /// for a dropped guess only if there is no other.
+    /// The least frequently used slot nobody holds (empty slots first, ties
+    /// broken by least recently used); one still being read into for a dropped
+    /// guess only if there is no other.
     private func freeSlot() -> Int? {
-        let free = slots.indices.filter { slots[$0].pins == 0 }.sorted { slots[$0].lastUse < slots[$1].lastUse }
-        return free.first { slots[$0].read?.isRunning != true } ?? free.first
+        func rank(_ index: Int) -> (Int, Int, Int) {
+            let entry = slots[index]
+            let running = entry.read?.isRunning == true ? 1 : 0
+            if entry.layer < 0 { return (running, -1, entry.lastUse) }
+            return (running, Int(counts[entry.layer][entry.expert]), entry.lastUse)
+        }
+        return slots.indices.filter { slots[$0].pins == 0 }.min { rank($0) < rank($1) }
+    }
+
+    /// `state` is held.
+    private func noteDemand(layer: Int, experts: [Int]) {
+        for expert in experts {
+            let current = counts[layer][expert]
+            if current < UInt16.max { counts[layer][expert] = current + 1 }
+        }
+        totalDemandSelections += experts.count
+        if totalDemandSelections >= Self.decayInterval {
+            totalDemandSelections = 0
+            for l in counts.indices {
+                for e in counts[l].indices { counts[l][e] >>= 1 }
+            }
+        }
     }
 
     private func start(_ file: LayerFile, layer: Int, expert: Int, slot: Int, guess: Bool) {
@@ -220,6 +259,7 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         let file = try file(layer)
         state.lock(); defer { state.unlock() }
         dropGuesses(except: (layer, experts))
+        noteDemand(layer: layer, experts: experts)
         clock += 1
         var chosen: [Int] = [], misses: [Int] = []
         for expert in experts {
@@ -280,9 +320,13 @@ final class DeepSeekExpertPool: @unchecked Sendable {
         _ = try file(layer)
         let stream = Stream(layer: layer, experts: experts)
         state.lock(); defer { state.unlock() }
-        dropGuesses(except: nil)
-        // Dropped guesses may still be writing. They do not need `state`.
+        dropGuesses(except: (layer, experts))
+        // Dropped guesses may still be writing; kept pre-warmed slots finish
+        // here so `fill` can adopt them as instant cache hits.
         for slot in slots { slot.read?.group.wait() }
+        for index in slots.indices where slots[index].read?.state.withLock({ $0.failure != nil }) == true {
+            slots[index].layer = -1
+        }
         metricsLock.lock()
         metrics.demandRequests += UInt64(experts.count)
         metricsLock.unlock()

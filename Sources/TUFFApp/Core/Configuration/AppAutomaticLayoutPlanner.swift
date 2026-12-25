@@ -28,9 +28,10 @@ enum AppAutomaticLayoutPlanner {
               let layer = weights.expertLayers.first,
               DeepSeekConfig.sharesExpertBuffers(expertStride: layer.bytesPerExpert,
                   layers: weights.expertLayers.count, physicalMemory: memoryBytes) else { return weights }
+        let totalExperts = weights.expertLayers.reduce(0) { $0 + $1.expertCount }
         return InferenceWeightLayout(fixedResidentBytes: weights.fixedResidentBytes,
             denseGroupBytes: weights.denseGroupBytes,
-            expertLayers: [.init(bytesPerExpert: layer.bytesPerExpert, expertCount: layer.expertCount,
+            expertLayers: [.init(bytesPerExpert: layer.bytesPerExpert, expertCount: totalExperts,
                 minimumSlots: DeepSeekConfig.minimumSharedExperts(topK: layer.minimumSlots))],
             rowAccessTables: weights.rowAccessTables)
     }
@@ -201,9 +202,26 @@ enum AppAutomaticLayoutPlanner {
             && all.contains(where: { $0.slots >= imageSlots })
             ? all.filter { $0.slots >= imageSlots } : all
         guard !legal.isEmpty else { return nil }
-        let qualifiedSlots = cacheDominates ? minimumSlots
-            : max(minimumSlots, catalog.runtimeDefaults.expertCacheSlots)
+        let sharesDeepSeekPool = summary.architectureID == ModelVariant.deepseekV41Flash.rawValue
+            && weights.expertLayers.count == 1
         let defaultChunk = cacheDominates ? 32 : catalog.recommendedPrefillChunkTokens(on: device)
+        let qualifiedSlots: Int
+        if sharesDeepSeekPool, !cacheDominates, device.unifiedMemoryBytes > 16 * TUFFModelCatalog.oneGiB {
+            // Roomier Macs that still share one global DeepSeek pool (24-36 GB)
+            // benefit heavily from caching hot experts with LFU eviction once
+            // all dense layers and target context fit with headroom.
+            let targetContext = max(catalog.runtimeDefaults.contextTokens, contextOverride ?? 0)
+            let headroom = 2 * TUFFModelCatalog.oneGiB
+            let roomy = legal.filter {
+                $0.chunk == defaultChunk && $0.denseLayers.count == weights.denseGroupBytes.count
+                    && $0.selection.contextTokens >= targetContext
+                    && $0.selection.peakAllocatedBytes + headroom <= budget
+            }.map(\.slots).max()
+            qualifiedSlots = max(minimumSlots, roomy ?? catalog.runtimeDefaults.expertCacheSlots)
+        } else {
+            qualifiedSlots = cacheDominates ? minimumSlots
+                : max(minimumSlots, catalog.runtimeDefaults.expertCacheSlots)
+        }
         let baseline = legal.filter { $0.slots == qualifiedSlots && $0.chunk == defaultChunk }
         let initialPool = baseline.isEmpty ? legal : baseline
         let reusable = initialPool.filter {

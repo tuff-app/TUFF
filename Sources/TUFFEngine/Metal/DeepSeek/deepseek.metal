@@ -642,6 +642,25 @@ kernel void ds_gather_rows(
     rows_out[size_t(gid.y) * width + gid.x] = rows_in[size_t(index[gid.y]) * width + gid.x];
 }
 
+// Same gather straight to FP16 for the batched expert products.
+kernel void ds_gather_rows_half(
+    device const float* rows_in [[buffer(0)]],
+    device const uint* index [[buffer(1)]],
+    device half* rows_out [[buffer(2)]],
+    constant uint& width [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    const float v = rows_in[size_t(index[gid.y]) * width + gid.x];
+    rows_out[size_t(gid.y) * width + gid.x] = half(clamp(v, -65504.0f, 65504.0f));
+}
+
+// Expand compact FP16 rows (Engram lookups) to FP32 per tile.
+kernel void ds_from_half(
+    device const half* source [[buffer(0)]],
+    device float* target [[buffer(1)]],
+    uint i [[thread_position_in_grid]]) {
+    target[i] = float(source[i]);
+}
+
 // y[index[n]] += x[n]. An expert sees a token at most once, so no two rows of
 // one dispatch add to the same place.
 kernel void ds_scatter_add(
