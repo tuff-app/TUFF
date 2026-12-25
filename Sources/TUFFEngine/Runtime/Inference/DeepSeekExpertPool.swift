@@ -297,6 +297,15 @@ final class DeepSeekExpertPool: @unchecked Sendable {
 
     func buffer(_ batch: Batch, _ index: Int) -> MTLBuffer { slots[batch.slots[index]].buffer }
 
+    /// Waits until one of the batch's experts at `indices` is here, or its
+    /// read has failed, which `check` finds.
+    func waitForAny(_ batch: Batch, of indices: [Int]) -> Int {
+        if let ready = indices.first(where: { !batch.reads[$0].isRunning }) { return ready }
+        let next = indices.min { batch.reads[$0].order < batch.reads[$1].order }!
+        batch.reads[next].group.wait()
+        return next
+    }
+
     /// Returns every index in `indices` whose expert is already here, or waits
     /// for the earliest one to arrive so already-ready experts share a command
     /// buffer without stalling the GPU behind pending reads.

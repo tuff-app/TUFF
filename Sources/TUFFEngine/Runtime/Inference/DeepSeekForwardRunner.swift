@@ -1352,7 +1352,9 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
                 var waiting = Array(members.indices)
                 while !waiting.isEmpty {
                     let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-                    let ready = pool.waitForReady(reading[at], of: waiting)
+                    let ready = rows == 1
+                        ? [pool.waitForAny(reading[at], of: waiting)]
+                        : pool.waitForReady(reading[at], of: waiting)
                     noteRead(since: start)
                     let readySet = Set(ready)
                     waiting.removeAll { readySet.contains($0) }
