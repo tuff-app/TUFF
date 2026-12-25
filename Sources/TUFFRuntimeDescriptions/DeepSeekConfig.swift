@@ -139,6 +139,9 @@ public struct DeepSeekConfig: Sendable, Equatable {
     /// in a second set.
     public static let shortBlockRows = 128
 
+    /// Scratch a prompt row takes, about 142 KB, rounded up.
+    public static let scratchBytesPerRow = 160_000
+
     /// Slots a layer needs before a prompt block can use its own cache.
     private static let slotsPerLayer = 16
 

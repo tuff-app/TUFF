@@ -348,14 +348,14 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     /// A prompt block needs the head only at its end, and it is as large as 70
     /// experts. In its place the experts of the next layer can be read while
     /// the GPU computes attention; the few buffers a small Mac has are full
-    /// long before that is done. A quarter of it stays free for the larger
-    /// scratch of such a block.
+    /// long before that is done. The block's own scratch comes out of it first,
+    /// so that a longer block does not push other memory into swap.
     private func borrowHead(rows: Int) throws {
         guard let pool, guessesExperts, rows >= Self.lendingRows, pool.capacity < 64 else { return }
         let lent = model.residentBuffers.lend(tensorName: Self.headName)
         guard lent > 0 else { return }
         ownExpertBuffers = pool.capacity
-        try pool.resize(to: pool.capacity + lent / 4 * 3 / pool.slotBytes)
+        try pool.resize(to: pool.capacity + max(0, lent - rows * DeepSeekConfig.scratchBytesPerRow) / pool.slotBytes)
     }
 
     /// No GPU work is pending and no expert stream is open.
