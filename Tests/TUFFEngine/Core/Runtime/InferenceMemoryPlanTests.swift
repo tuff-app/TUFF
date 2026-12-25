@@ -33,6 +33,23 @@ import TUFFRuntimeDescriptions
         #expect(large.estimatedWorkingSetBytes > small.estimatedWorkingSetBytes)
     }
 
+    /// DeepSeek reads a longer prompt in one go where there is room for it.
+    @Test func deepSeekBlocksGrowWithTheMac() throws {
+        let descriptor = TUFFModelCatalog.deepseekV41Flash
+        let config = try #require(ArchConfig.registeredArchitectures[.deepseekV41Flash])
+        func scratch(_ gib: UInt64, context: Int, chunk: Int = 2_048) -> UInt64 {
+            InferenceMemoryPlan(descriptor: descriptor, config: config, contextTokens: context, expertCacheSlots: 16,
+                                prefillChunkTokens: chunk, physicalMemory: gib << 30).prefillScratchBytes
+        }
+        #expect(DeepSeekConfig.effectiveBlockRows(for: 2_048, physicalMemory: 16 << 30) == 4_096)
+        #expect(DeepSeekConfig.effectiveBlockRows(for: 2_048, physicalMemory: 24 << 30) == 8_192)
+        #expect(DeepSeekConfig.effectiveBlockRows(for: 512, physicalMemory: 24 << 30) == 512)
+        #expect(scratch(24, context: 16_384) - scratch(16, context: 16_384) == 4_096 * 160_000)
+        // A block is never longer than the context.
+        #expect(scratch(24, context: 4_096) == scratch(16, context: 4_096))
+        #expect(scratch(24, context: 16_384, chunk: 512) == scratch(16, context: 16_384, chunk: 512))
+    }
+
     @Test func newCacheTrackingArraysHaveAConservativeAllLayerReserve() throws {
         let page = UInt64(sysconf(_SC_PAGESIZE))
         for descriptor in TUFFModelCatalog.all {

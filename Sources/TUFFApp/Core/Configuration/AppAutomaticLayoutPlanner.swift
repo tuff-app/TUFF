@@ -64,7 +64,8 @@ enum AppAutomaticLayoutPlanner {
             * (la.numVHeads * la.valueHeadDim * la.keyHeadDim * 4
                 + max(0, la.convKernelSize - 1) * la.qkvDim * 2))
         let scratch = InferenceMemoryPlan(descriptor: catalog, config: config,
-            contextTokens: context, expertCacheSlots: slots, prefillChunkTokens: chunk).prefillScratchBytes
+            contextTokens: context, expertCacheSlots: slots, prefillChunkTokens: chunk,
+            physicalMemory: memoryBytes).prefillScratchBytes
         let streamed = weights.denseGroupBytes.enumerated().filter { !layers.contains($0.offset) }.map(\.element)
         return try? InferenceMemoryEstimate.calculate(weights: weights,
             state: InferenceStateLayout(fullAttentionBytesPerToken: 0, fixedStateBytes: kv.totalBytes + recurrent),
@@ -126,7 +127,7 @@ enum AppAutomaticLayoutPlanner {
                     fixedStateBytes: kv.totalBytes + recurrent)
                 let scratch = InferenceMemoryPlan(descriptor: catalog, config: config,
                     contextTokens: context, expertCacheSlots: 16,
-                    prefillChunkTokens: chunk).prefillScratchBytes
+                    prefillChunkTokens: chunk, physicalMemory: memoryBytes).prefillScratchBytes
                 for cache in slots {
                     for count in groupCounts {
                         let layers = Set(denseOrder.prefix(count))

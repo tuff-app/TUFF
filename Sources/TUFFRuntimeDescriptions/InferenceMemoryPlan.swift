@@ -14,7 +14,8 @@ public struct InferenceMemoryPlan: Sendable, Equatable {
 
     public init(descriptor: TUFFModelDescriptor, config: ArchConfig,
                 contextTokens: Int, expertCacheSlots: Int,
-                prefillChunkTokens: Int) {
+                prefillChunkTokens: Int,
+                physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory) {
         let context = max(1, contextTokens)
         cacheTrackingMetadataReserveBytes = Self.trackingMetadataReserve(
             config: config, slots: expertCacheSlots)
@@ -34,7 +35,7 @@ public struct InferenceMemoryPlan: Sendable, Equatable {
                                                            chunkTokens: chunk)
         } else if config.family == .deepseekV41 {
             prefillScratchBytes = Self.deepseekScratchBytes(config: config, contextTokens: context,
-                                                            chunkTokens: chunk)
+                                                            chunkTokens: chunk, physicalMemory: physicalMemory)
         } else if config.family == .gptOss {
             let expert = GPTOSSExpertScratchLayout(hiddenSize: config.hiddenSize,
                 intermediateSize: config.moeIntermediateSize, topK: config.topKExperts,
@@ -83,8 +84,8 @@ public struct InferenceMemoryPlan: Sendable, Equatable {
     /// DeepSeek's forward scratch: ~142 KB a prompt row (160 KB conservative)
     /// plus a bounded 128-row tile for large intermediates and the score buffer.
     private static func deepseekScratchBytes(config: ArchConfig, contextTokens: Int,
-                                             chunkTokens: Int) -> UInt64 {
-        let rows = UInt64(DeepSeekConfig.effectiveBlockRows(for: chunkTokens))
+                                             chunkTokens: Int, physicalMemory: UInt64) -> UInt64 {
+        let rows = UInt64(min(contextTokens, DeepSeekConfig.effectiveBlockRows(for: chunkTokens, physicalMemory: physicalMemory)))
         let tile = min(rows, 128)
         let scores = max(config.numHeads * (config.slidingWindow + config.deepseek.indexTopK),
                          contextTokens, 2 << 20)

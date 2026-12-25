@@ -116,13 +116,18 @@ public struct DeepSeekConfig: Sendable, Equatable {
     /// Prompt rows one forward pass reads. Any block touches nearly every
     /// expert of every layer, about 289 GB for the released checkpoint, so a
     /// larger block spreads one read of the model over more tokens. Tiled
-    /// intermediate buffers keep 4,096 rows under 0.75 GB of scratch.
-    public static let maximumBlockRows = 4_096
+    /// intermediate buffers keep 4,096 rows under 0.75 GB of scratch, and
+    /// 8,192, for Macs with 24 GB or more, under 1.5 GB.
+    public static func maximumBlockRows(physicalMemory: UInt64) -> Int {
+        physicalMemory >= 24 << 30 ? 8_192 : 4_096
+    }
 
     /// Effective DeepSeek prefill block size for a requested chunk size.
     /// Asking for the shared ceiling (`2,048`) expands to `maximumBlockRows`
-    /// (`4,096`) so 2K-4K prompts read the experts once instead of twice.
-    public static func effectiveBlockRows(for requestedChunkTokens: Int) -> Int {
+    /// so longer prompts read the experts once instead of twice.
+    public static func effectiveBlockRows(for requestedChunkTokens: Int,
+                                          physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory) -> Int {
+        let maximumBlockRows = maximumBlockRows(physicalMemory: physicalMemory)
         if requestedChunkTokens >= PrefillRuntimeConfig.maxChunkTokens {
             return maximumBlockRows
         }
