@@ -10,6 +10,8 @@ struct DeepSeekKernels {
         "ds_rope", "ds_store_half", "ds_store_float", "ds_pool", "ds_index_scores", "ds_attention_slots",
         "ds_attention_scores", "ds_attention_mix", "ds_expert_activation", "ds_gather_rows", "ds_scatter_add",
         "ds_to_half", "ds_split_groups_half", "ds_merge_groups",
+        "ds_bf16_block", "ds_hc_project_block", "ds_hc_square", "ds_index_scores_block",
+        "ds_attention_scores_block", "ds_attention_softmax", "ds_attention_mix_block",
     ]
     private let pipelines: [String: MTLComputePipelineState]
 

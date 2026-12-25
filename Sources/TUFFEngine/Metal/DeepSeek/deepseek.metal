@@ -655,7 +655,9 @@ kernel void ds_scatter_add(
 
 // ---------------------------------------------------------------------------
 // Glue for the batched products, which read FP16. Every value they read has
-// been rounded to FP8 times a power of two, which FP16 holds exactly.
+// been rounded to FP8 times a power of two, which FP16 holds unless the value
+// is too small for its range. That, and sums added up in another order, is
+// why these products do not give the bits of the per-row ones.
 // ---------------------------------------------------------------------------
 kernel void ds_to_half(
     device const float* source [[buffer(0)]],
@@ -686,4 +688,265 @@ kernel void ds_merge_groups(
     uint3 gid [[thread_position_in_grid]]) {
     target[(size_t(gid.z) * groups + gid.y) * width + gid.x] =
         source[(size_t(gid.y) * rows + gid.z) * width + gid.x];
+}
+
+// ---------------------------------------------------------------------------
+// The same kernels for a block of rows, bit for bit. The model rounds
+// activations between its products, so sums added up in another order can end
+// in other logits. Each output here goes through the operations of its kernel
+// above, in the same SIMD lanes and the same order. What is shared is the
+// loads: many heads or rows read the same keys, values and weights, which the
+// kernels above fetch again for each of them.
+// ---------------------------------------------------------------------------
+
+// 4 outputs of 8 rows to a threadgroup of one SIMD group. A lane takes `Run`
+// consecutive columns at a time.
+template <typename W, uint Run>
+static inline void ds_dense_block(device const W* weights, device const float* x, device float* y, uint columns,
+                                  uint out_rows, uint rows, uint stride, uint2 tg, uint lane) {
+    const uint first_out = tg.x * 4u, first_row = tg.y * 8u;
+    // [output][rows 0 to 3, rows 4 to 7]
+    float4 acc[4][2];
+    for (uint r = 0u; r < 4u; ++r) { acc[r][0] = 0.0f; acc[r][1] = 0.0f; }
+    for (uint i = lane * Run; i < columns; i += 32u * Run) {
+        for (uint j = 0u; j < Run && i + j < columns; ++j) {
+            float4 values[2];
+            // Past the last row or output, the last one again; not stored.
+            for (uint n = 0u; n < 8u; ++n)
+                values[n / 4u][n % 4u] = x[size_t(min(first_row + n, rows - 1u)) * columns + i + j];
+            for (uint r = 0u; r < 4u; ++r) {
+                const float weight = float(weights[size_t(min(first_out + r, out_rows - 1u)) * columns + i + j]);
+                acc[r][0] = fma(float4(weight), values[0], acc[r][0]);
+                acc[r][1] = fma(float4(weight), values[1], acc[r][1]);
+            }
+        }
+    }
+    for (uint r = 0u; r < 4u; ++r) {
+        for (uint g = 0u; g < 2u; ++g) {
+            const float4 total = simd_sum(acc[r][g]);
+            if (lane != 0u || first_out + r >= out_rows) continue;
+            for (uint n = 0u; n < 4u; ++n) {
+                const uint row = first_row + g * 4u + n;
+                if (row < rows) y[size_t(row) * stride + first_out + r] = total[n];
+            }
+        }
+    }
+}
+
+kernel void ds_bf16_block(
+    device const bfloat* weights [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant uint& columns [[buffer(3)]],
+    constant uint& out_rows [[buffer(4)]],
+    constant uint& rows [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    ds_dense_block<bfloat, 4u>(weights, x, y, columns, out_rows, rows, out_rows, tg, lane);
+}
+
+// All that ds_hc_project writes but the mean squares.
+kernel void ds_hc_project_block(
+    device const float* stream [[buffer(0)]],
+    device const float* fn [[buffer(1)]],
+    device float* mixes [[buffer(2)]],
+    constant uint& width [[buffer(3)]],
+    constant uint& outputs [[buffer(4)]],
+    constant uint& rows [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    ds_dense_block<float, 1u>(fn, stream, mixes, width, outputs, rows, outputs + 1u, tg, lane);
+}
+
+// The mean squares.
+kernel void ds_hc_square(
+    device const float* stream [[buffer(0)]],
+    device float* mixes [[buffer(1)]],
+    constant uint& width [[buffer(2)]],
+    constant uint& outputs [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    device const float* v = stream + size_t(tg.x) * width;
+    float acc = 0.0f;
+    for (uint i = lane; i < width; i += 32u) acc = fma(v[i], v[i], acc);
+    acc = simd_sum(acc) / float(width);
+    if (lane == 0u) mixes[size_t(tg.x) * (outputs + 1u) + outputs] = acc;
+}
+
+// ds_index_scores, 4 positions a thread. `heads` is a multiple of 4.
+kernel void ds_index_scores_block(
+    device const float* q [[buffer(0)]],
+    device const float* weights [[buffer(1)]],
+    device const half* keys [[buffer(2)]],
+    device float* scores [[buffer(3)]],
+    constant uint& heads [[buffer(4)]],
+    constant uint& dim [[buffer(5)]],
+    constant uint& count [[buffer(6)]],
+    constant uint& first_position [[buffer(7)]],
+    constant uint& ratio [[buffer(8)]],
+    constant float& scale [[buffer(9)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    const uint first = gid.x * 4u, row = gid.y;
+    const uint reachable = min(count, (first_position + row + 1u) / ratio);
+    float4 total = 0.0f;
+    if (first < reachable) {
+        device const float* query = q + size_t(row) * heads * dim;
+        for (uint h = 0u; h < heads; h += 4u) {
+            float4 acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint i = 0u; i < dim; ++i) {
+                float4 key;
+                for (uint n = 0u; n < 4u; ++n) key[n] = float(keys[size_t(min(first + n, reachable - 1u)) * dim + i]);
+                for (uint k = 0u; k < 4u; ++k) acc[k] = fma(float4(query[size_t(h + k) * dim + i]), key, acc[k]);
+            }
+            for (uint k = 0u; k < 4u; ++k)
+                total = fma(max(acc[k], 0.0f), float4(weights[size_t(row) * heads + h + k]), total);
+        }
+    }
+    for (uint n = 0u; n < 4u && first + n < count; ++n)
+        scores[size_t(row) * count + first + n] = first + n < reachable ? total[n] * scale : -INFINITY;
+}
+
+static inline device const half* ds_slot_row(device const half* ring, device const half* compressed,
+                                             uint source, uint capacity, uint width) {
+    return source < capacity ? ring + size_t(source) * width : compressed + size_t(source - capacity) * width;
+}
+
+// ds_attention_scores, 32 slots of one row a threadgroup. All heads read the
+// row's keys, so the threadgroup stages them, 32 columns at a time, with the
+// queries; a thread computes 4 heads by 8 slots. `heads` threads, a multiple
+// of 4 up to 64; `head_dim` is a multiple of 32.
+constant constexpr uint kDSStage = 32;
+
+kernel void ds_attention_scores_block(
+    device const float* q [[buffer(0)]],
+    device const half* ring [[buffer(1)]],
+    device const half* compressed [[buffer(2)]],
+    device const int* slot_rows [[buffer(3)]],
+    device float* scores [[buffer(4)]],
+    constant uint& head_dim [[buffer(5)]],
+    constant uint& heads [[buffer(6)]],
+    constant uint& slots [[buffer(7)]],
+    constant uint& capacity [[buffer(8)]],
+    constant float& scale [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float4 queries[64u * kDSStage / 4u];
+    threadgroup float4 keys[kDSStage * kDSStage / 4u];
+    constexpr uint step = kDSStage / 4u;
+    const uint first = tg.x * kDSStage, row = tg.y;
+    const uint head = tid / 4u * 4u, slot = tid % 4u * 8u;
+    device const int* sources = slot_rows + size_t(row) * slots + first;
+    device const float* query = q + size_t(row) * heads * head_dim;
+    float acc[4][8];
+    for (uint h = 0u; h < 4u; ++h)
+        for (uint n = 0u; n < 8u; ++n) acc[h][n] = 0.0f;
+    for (uint base = 0u; base < head_dim; base += kDSStage) {
+        for (uint i = tid; i < heads * step; i += heads)
+            queries[i] = *(device const packed_float4*)(query + size_t(i / step) * head_dim + base + i % step * 4u);
+        for (uint i = tid; i < kDSStage * step; i += heads) {
+            const int source = first + i / step < slots ? sources[i / step] : -1;
+            keys[i] = source < 0 ? float4(0.0f) : float4(half4(*(device const packed_half4*)(
+                ds_slot_row(ring, compressed, uint(source), capacity, head_dim) + base + i % step * 4u)));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0u; i < step; ++i) {
+            const float4 a = queries[head * step + i], b = queries[(head + 1u) * step + i];
+            const float4 c = queries[(head + 2u) * step + i], d = queries[(head + 3u) * step + i];
+            for (uint n = 0u; n < 8u; ++n) {
+                const float4 key = keys[(slot + n) * step + i];
+                acc[0][n] += dot(a, key);
+                acc[1][n] += dot(b, key);
+                acc[2][n] += dot(c, key);
+                acc[3][n] += dot(d, key);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint h = 0u; h < 4u; ++h)
+        for (uint n = 0u; n < 8u && first + slot + n < slots; ++n)
+            scores[(size_t(row) * heads + head + h) * slots + first + slot + n] =
+                sources[slot + n] < 0 ? -INFINITY : acc[h][n] * scale;
+}
+
+// The first half of ds_attention_mix: probabilities, and what they add up to.
+kernel void ds_attention_softmax(
+    device float* scores [[buffer(0)]],
+    device const int* slot_rows [[buffer(1)]],
+    device const float* sinks [[buffer(2)]],
+    device float* totals [[buffer(3)]],
+    constant uint& heads [[buffer(4)]],
+    constant uint& slots [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[kDSRowSimdGroups];
+    const uint head = tg.x, row = tg.y;
+    device float* s = scores + (size_t(row) * heads + head) * slots;
+    const float sink = sinks[head];
+
+    float peak = -INFINITY;
+    for (uint i = tid; i < slots; i += kDSRowThreads) peak = max(peak, s[i]);
+    peak = simd_max(peak);
+    if (lane == 0u) partial[sg] = peak;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    peak = sink;
+    for (uint i = 0u; i < kDSRowSimdGroups; ++i) peak = max(peak, partial[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const int* rows = slot_rows + size_t(row) * slots;
+    float total = 0.0f;
+    for (uint i = tid; i < slots; i += kDSRowThreads) {
+        const float p = rows[i] < 0 ? 0.0f : exp(s[i] - peak);
+        s[i] = p;
+        total += p;
+    }
+    total = simd_sum(total);
+    if (lane == 0u) partial[sg] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0u) return;
+    total = exp(sink - peak);
+    for (uint i = 0u; i < kDSRowSimdGroups; ++i) total += partial[i];
+    totals[size_t(row) * heads + head] = total;
+}
+
+// The second half, 8 heads and 8 columns a thread. `heads` and `head_dim` are
+// multiples of 8.
+kernel void ds_attention_mix_block(
+    device const float* scores [[buffer(0)]],
+    device const half* ring [[buffer(1)]],
+    device const half* compressed [[buffer(2)]],
+    device const int* slot_rows [[buffer(3)]],
+    device const float* totals [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant uint& head_dim [[buffer(6)]],
+    constant uint& heads [[buffer(7)]],
+    constant uint& slots [[buffer(8)]],
+    constant uint& capacity [[buffer(9)]],
+    uint3 gid [[thread_position_in_grid]]) {
+    const uint first = gid.x * 8u, head = gid.y * 8u, row = gid.z;
+    device const int* rows = slot_rows + size_t(row) * slots;
+    device const float* p = scores + (size_t(row) * heads + head) * slots;
+    float4 low[8], high[8];
+    for (uint h = 0u; h < 8u; ++h) { low[h] = 0.0f; high[h] = 0.0f; }
+    for (uint i = 0u; i < slots; ++i) {
+        const int source = rows[i];
+        if (source < 0) continue;
+        device const packed_half4* v = (device const packed_half4*)(
+            ds_slot_row(ring, compressed, uint(source), capacity, head_dim) + first);
+        const float4 a = float4(half4(v[0])), b = float4(half4(v[1]));
+        for (uint h = 0u; h < 8u; ++h) {
+            const float weight = p[size_t(h) * slots + i];
+            low[h] = fma(float4(weight), a, low[h]);
+            high[h] = fma(float4(weight), b, high[h]);
+        }
+    }
+    for (uint h = 0u; h < 8u; ++h) {
+        const size_t at = size_t(row) * heads + head + h;
+        const float total = totals[at];
+        for (uint c = 0u; c < 4u; ++c) {
+            out[at * head_dim + first + c] = low[h][c] / total;
+            out[at * head_dim + first + 4u + c] = high[h][c] / total;
+        }
+    }
 }
