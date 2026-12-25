@@ -129,6 +129,11 @@ public struct DeepSeekConfig: Sendable, Equatable {
         return min(maximumBlockRows, max(1, requestedChunkTokens))
     }
 
+    /// Rows of the longest block that goes straight into a sequence's rings. A
+    /// longer one has rings of its own while it runs, and leaves its last rows
+    /// in a second set.
+    public static let shortBlockRows = 128
+
     /// Slots a layer needs before a prompt block can use its own cache.
     private static let slotsPerLayer = 16
 

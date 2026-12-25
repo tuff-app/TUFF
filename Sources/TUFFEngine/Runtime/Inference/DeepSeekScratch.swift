@@ -25,14 +25,19 @@ final class DeepSeekScratch {
     // FP32, `tileRows` rows each.
     let rounded, queryLow, query, attended, outputLow, indexQuery, scoreTotals: MTLBuffer
     let gathered, gate, up, activation, down: MTLBuffer
-    // FP16, `rows` rows each (converted per tile in Engram layers).
-    let engramRows: [MTLBuffer]
+    /// FP16, `rows` rows of the Engram layer that comes next.
+    let engramRows: MTLBuffer
+    /// A long block's keys and the projections it pools, with the window
+    /// before it: rings that all layers share, one after the other.
+    let blockRing: Int
+    let blockWindow, blockValues, blockScores: MTLBuffer
     let windowTable, pooledTable, groupTable: MTLBuffer
     let scores, selected, slots, pairRow, pairWeight: MTLBuffer
     /// FP16 inputs of the batched products, and the grouped product's output.
     let halfInput, groupedOutput: MTLBuffer
 
-    init(device: MTLDevice, config: ArchConfig, rows: Int, maxContext: Int, batched: Bool,
+    /// `ownRings` is for a block too long for the rings of the sequence.
+    init(device: MTLDevice, config: ArchConfig, rows: Int, maxContext: Int, batched: Bool, ownRings: Bool = false,
          maxTileRows: Int = DeepSeekScratch.maxTileRows) throws {
         func buffer(_ count: Int, _ label: String, stride: Int = 4) throws -> MTLBuffer {
             guard let buffer = device.makeBuffer(length: max(4, count) * stride, options: .storageModeShared) else {
@@ -73,14 +78,18 @@ final class DeepSeekScratch {
         indexWeight = try buffer(max(rows * deepseek.indexHeadDim, tile * max(deepseek.indexHeads, deepseek.indexHeadDim)), "indexWeight")
         scoreTotals = try buffer(tile * heads, "scoreTotals")
         routerScores = try buffer(rows * config.numExperts, "routerScores")
-        guessScores = try buffer(min(rows, Self.checkedRows) * config.numExperts, "guessScores")
+        guessScores = try buffer(rows * config.numExperts, "guessScores")
         gathered = try buffer(tile * hidden, "gathered")
         gate = try buffer(tile * intermediate, "gate")
         up = try buffer(tile * intermediate, "up")
         activation = try buffer(tile * intermediate, "activation")
         // Decode keeps each expert's output apart until all of them are there.
         down = try buffer(max(tile, min(rows, Self.checkedRows) * config.topKExperts) * hidden, "down")
-        engramRows = try deepseek.engramLayers.map { try buffer(rows * engramWidth, "engram.\($0)", stride: 2) }
+        engramRows = try buffer(rows * engramWidth, "engram", stride: 2)
+        blockRing = ownRings ? config.slidingWindow + rows : 0
+        blockWindow = try buffer(blockRing * headDim, "blockWindow", stride: 2)
+        blockValues = try buffer(blockRing * headDim, "blockValues")
+        blockScores = try buffer(blockRing * headDim, "blockScores")
         windowTable = try buffer(rows * deepseek.ropeHeadDim, "windowTable")
         pooledTable = try buffer(rows * deepseek.ropeHeadDim, "pooledTable")
         groupTable = try buffer(rows * deepseek.ropeHeadDim, "groupTable")

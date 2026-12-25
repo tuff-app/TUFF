@@ -4,17 +4,20 @@ import TUFFFormat
 
 /// What a DeepSeek V4.1 sequence carries from one token to the next.
 ///
-/// - Every layer: a ring of the last key/value rows, the window plus one
-///   prefill block, so a row is still there for every query that can see it.
+/// - Every layer: a ring of the last key/value rows, the window plus the rows
+///   of a short block, so a row is still there for every query that can see it.
 /// - Each layer that compresses: its pooled rows and their index keys, one per
 ///   `ratio` tokens and only ever appended, and a ring of the projections
 ///   being pooled.
 /// - The tokens so far, for the Engram look-back.
 ///
-/// Nothing that a later token still needs is ever overwritten by a block: a
-/// ring slot is reused only once it is a whole block outside the window. So
-/// going back by up to one block, whether after a cancelled prompt block or a
-/// rejected draft, only means moving `position`.
+/// Nothing that a later token still needs is ever overwritten by a block. A
+/// short one goes into the rings, where a slot is reused only once it is a
+/// whole block outside the window. A long one is attended to in the scratch
+/// rings of the pass, and its last rows go into a second set of rings that
+/// takes the place of the first when the block is done. So going back by up to
+/// one block, whether after a cancelled prompt block or a rejected draft, only
+/// means moving `position`.
 final class DeepSeekSequenceState {
     /// One compressing layer's caches.
     struct Source {
@@ -26,14 +29,20 @@ final class DeepSeekSequenceState {
         fileprivate(set) var keys: MTLBuffer
         /// The projections pooled into them and their weights, FP32 rings.
         /// Nil when `ratio` is 1 and nothing is pooled.
-        let pooling: (values: MTLBuffer, scores: MTLBuffer)?
+        fileprivate(set) var pooling: Pooling?
     }
+
+    typealias Pooling = (values: MTLBuffer, scores: MTLBuffer)
+    /// What a long block leaves behind, by layer and by source.
+    typealias Rings = (window: [MTLBuffer], pooling: [Pooling?])
 
     let headDim: Int
     let keyDim: Int
     let ringCapacity: Int
     let maxContext: Int
-    let window: [MTLBuffer]
+    private(set) var window: [MTLBuffer]
+    /// The rings the next long block writes. Nil until there has been one.
+    private var spare: Rings?
     private(set) var sources: [Source] = []
     private(set) var capacity: Int
     private(set) var position = 0
@@ -41,14 +50,20 @@ final class DeepSeekSequenceState {
     private let device: MTLDevice
 
     static let initialCapacity = 2_048
+    /// Rows of the longest block that goes straight into the rings, by default.
+    /// At least a window, so that a longer block fills one.
+    static let shortBlockRows = DeepSeekConfig.shortBlockRows
+    private let shortBlockRows: Int
 
-    init(device: MTLDevice, config: ArchConfig, blockRows: Int, maxContext: Int) throws {
+    init(device: MTLDevice, config: ArchConfig, maxContext: Int, shortBlockRows: Int) throws {
+        precondition(shortBlockRows >= config.slidingWindow)
         let deepseek = config.deepseek
         self.device = device
         self.maxContext = maxContext
         headDim = config.headDim
         keyDim = deepseek.indexHeadDim
-        ringCapacity = min(maxContext, config.slidingWindow + blockRows)
+        ringCapacity = min(maxContext, config.slidingWindow + shortBlockRows)
+        self.shortBlockRows = shortBlockRows
         capacity = min(maxContext, Self.initialCapacity)
         let rowBytes = headDim * MemoryLayout<Float16>.stride
         let (ring, rows) = (ringCapacity, capacity)
@@ -75,6 +90,30 @@ final class DeepSeekSequenceState {
         buffer.label = "deepseek." + label
         memset(buffer.contents(), 0, buffer.length)
         return buffer
+    }
+
+    /// Whether a block needs rings of its own.
+    func needsBlockRings(rows: Int) -> Bool { ringCapacity < maxContext && rows > shortBlockRows }
+
+    /// The rings a long block leaves its last rows in.
+    func blockRings() throws -> Rings {
+        if let spare { return spare }
+        func like(_ buffer: MTLBuffer) throws -> MTLBuffer {
+            try Self.allocate(device, buffer.length, String((buffer.label ?? "ring").dropFirst("deepseek.".count)))
+        }
+        let rings: Rings = (window: try window.map(like), pooling: try sources.map { source in
+            try source.pooling.map { (values: try like($0.values), scores: try like($0.scores)) }
+        })
+        spare = rings
+        return rings
+    }
+
+    /// A long block is done: what it left in `blockRings` is the state now.
+    func adoptBlockRings() {
+        guard let rings = spare else { return }
+        spare = (window: window, pooling: sources.map(\.pooling))
+        window = rings.window
+        for index in sources.indices { sources[index].pooling = rings.pooling[index] }
     }
 
     func reset() {

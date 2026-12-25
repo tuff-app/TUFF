@@ -45,13 +45,14 @@ import TUFFValidationSupport
         }
         deinit { try? FileManager.default.removeItem(at: directory) }
 
+        /// Blocks of more than 8 rows are long ones, with rings of their own.
         func runner(batched: Bool = true, pool: Bool = true, block: Int = 32,
-                    maxTileRows: Int = DeepSeekScratch.maxTileRows) throws -> DeepSeekForwardRunner {
+                    maxTileRows: Int = DeepSeekScratch.maxTileRows, shortBlockRows: Int = 8) throws -> DeepSeekForwardRunner {
             try DeepSeekForwardRunner(
                 model: model, context: context, maxContext: 128,
                 runtimeConfiguration: RuntimeConfiguration(prefillChunkTokens: block, forceLogitsHead: true),
                 tokenMap: DeepSeekToySynthetic.tokenMap, batchedProducts: batched, expertPool: pool,
-                maxTileRows: maxTileRows)
+                maxTileRows: maxTileRows, shortBlockRows: shortBlockRows)
         }
 
         func read(_ runner: DeepSeekForwardRunner, _ range: Range<Int>) async throws -> [Float] {
@@ -90,12 +91,16 @@ import TUFFValidationSupport
         let toy = try Toy()
         let decode = try toy.runner(), blocks = try toy.runner(batched: false)
         let tiled = try toy.runner(batched: false, block: 64, maxTileRows: 8)
+        let oneRing = try toy.runner(batched: false, shortBlockRows: 128)
+        #expect(blocks.state.ringCapacity == 16 && oneRing.state.ringCapacity == 128)
         var expected: [[Float]] = []
         for position in 0..<60 { expected.append(try await toy.step(decode, position)) }
         for cuts in [[0, 1, 4, 11, 32, 59, 60], [0, 32, 60], [0, 15, 16, 47, 60]] {
-            blocks.reset()
-            for (start, end) in zip(cuts, cuts.dropFirst()) {
-                #expect(try await toy.read(blocks, start..<end) == expected[end - 1], "\(start)..<\(end)")
+            for runner in [blocks, oneRing] {
+                runner.reset()
+                for (start, end) in zip(cuts, cuts.dropFirst()) {
+                    #expect(try await toy.read(runner, start..<end) == expected[end - 1], "\(start)..<\(end)")
+                }
             }
         }
         #expect(try await toy.read(tiled, 0..<60) == expected[59])
@@ -124,24 +129,66 @@ import TUFFValidationSupport
         // Capacity 3: enough for one hot pair plus one cold churn slot.
         let pool = try DeepSeekExpertPool(model: toy.model, device: toy.context.device, capacity: 3)
         // Heat up experts (0, 0) and (0, 1).
-        for _ in 0..<4 {
-            let batch = try pool.begin(layer: 0, experts: [0, 1])
-            try pool.check(batch)
-            pool.release(batch)
-        }
+        for _ in 0..<4 { _ = try Self.read(pool, layer: 0, experts: [0, 1], anyOrder: true) }
         let readsAfterWarmup = pool.readMetrics.demandReads
         // Stream cold experts across other layers; hot pair must survive.
         for layer in 1..<DeepSeekToySynthetic.config.numLayers {
-            let batch = try pool.begin(layer: layer, experts: [2])
-            try pool.check(batch)
-            pool.release(batch)
+            _ = try Self.read(pool, layer: layer, experts: [2], anyOrder: true)
         }
         let readsBeforeRecheck = pool.readMetrics.demandReads
-        let recheck = try pool.begin(layer: 0, experts: [0, 1])
-        try pool.check(recheck)
-        pool.release(recheck)
+        _ = try Self.read(pool, layer: 0, experts: [0, 1], anyOrder: true)
         #expect(readsAfterWarmup == 2)
         #expect(pool.readMetrics.demandReads == readsBeforeRecheck)
+    }
+
+    /// Reads a layer's experts to the end and returns the first byte of each,
+    /// in the order they were handed out.
+    private static func read(_ pool: DeepSeekExpertPool, layer: Int, experts: [Int], anyOrder: Bool) throws -> [Int: [UInt8]] {
+        let stream = try pool.start(layer: layer, experts: experts, anyOrder: anyOrder)
+        var bytes: [Int: [UInt8]] = [:], order: [Int] = []
+        while order.count < experts.count {
+            let ready = try pool.next(stream, limit: 2, anyOrder: anyOrder)
+            for (index, buffer) in ready {
+                order.append(index)
+                bytes[experts[index]] = Array(UnsafeRawBufferPointer(start: buffer.contents(), count: 64))
+            }
+            pool.release(stream, ready.map(\.index))
+        }
+        pool.finish(stream)
+        #expect(order.sorted() == Array(experts.indices))
+        if !anyOrder { #expect(order == Array(experts.indices)) }
+        return bytes
+    }
+
+    /// Whatever was guessed for a layer, and however few buffers there are,
+    /// it gets the experts it asks for, in order where that matters.
+    @Test(arguments: [2, 3, 5, 12], [true, false])
+    func guessedStreamsHandOutWhatIsWanted(capacity: Int, anyOrder: Bool) throws {
+        let toy = try Toy()
+        let pool = try DeepSeekExpertPool(model: toy.model, device: toy.context.device, capacity: capacity)
+        let stride = toy.model.packedExpertsLayout.layers[1].experts
+        let file = try Data(contentsOf: toy.directory.appendingPathComponent("packed_experts/layer_01.bin"))
+        for guess in [[], [0, 1, 2], [11, 10, 9, 8, 7], Array(0..<12), [5, 3]] {
+            for wanted in [Array(0..<12), [1, 4, 9, 11], [7]] {
+                let before = try pool.start(layer: 0, experts: [0], anyOrder: anyOrder)
+                try pool.expect(layer: 1, experts: guess)
+                _ = try pool.next(before, limit: 1, anyOrder: anyOrder)
+                pool.finish(before)
+                let read = try Self.read(pool, layer: 1, experts: wanted, anyOrder: anyOrder)
+                for expert in wanted {
+                    let start = Int(stride[expert].offset)
+                    #expect(read[expert] == Array(file[start..<start + 64]), "\(expert) of \(wanted) after \(guess)")
+                }
+            }
+        }
+        // A guess nobody takes up, and another number of buffers.
+        try pool.expect(layer: 2, experts: Array(0..<12))
+        pool.finishAll()
+        try pool.resize(to: capacity + 3)
+        #expect(pool.capacity == capacity + 3)
+        _ = try Self.read(pool, layer: 2, experts: Array(0..<12), anyOrder: anyOrder)
+        try pool.resize(to: 1)
+        _ = try Self.read(pool, layer: 1, experts: Array(0..<12), anyOrder: anyOrder)
     }
 
     /// Layers read ahead into shared buffers give the bits resident ones do,
@@ -236,7 +283,7 @@ import TUFFValidationSupport
     @Test func growingKeepsThePooledRows() throws {
         let context = try MetalContext()
         let state = try DeepSeekSequenceState(device: context.device, config: DeepSeekToySynthetic.config,
-                                              blockRows: 32, maxContext: 5_000)
+                                              maxContext: 5_000, shortBlockRows: 32)
         #expect(state.capacity == 2_048)
         state.advance([Int32](repeating: 1, count: 2_047))
         for (index, source) in state.sources.enumerated() {

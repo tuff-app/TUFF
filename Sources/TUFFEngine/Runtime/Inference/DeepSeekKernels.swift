@@ -9,12 +9,16 @@ struct DeepSeekKernels {
         "ds_rms_norm", "ds_hc_project", "ds_hc_split", "ds_hc_pre", "ds_hc_post", "ds_engram_gate",
         "ds_rope", "ds_store_half", "ds_store_float", "ds_pool", "ds_index_scores", "ds_attention_slots",
         "ds_attention_scores", "ds_attention_mix", "ds_expert_activation", "ds_gather_rows",
-        "ds_gather_rows_half", "ds_from_half", "ds_scatter_add", "ds_partial_input",
+        "ds_gather_rows_half", "ds_from_half", "ds_scatter_add", "ds_partial_input", "ds_copy_ring",
         "ds_to_half", "ds_split_groups_half", "ds_merge_groups",
         "ds_bf16_block", "ds_hc_project_block", "ds_hc_square", "ds_index_scores_block",
         "ds_attention_scores_block", "ds_attention_softmax", "ds_attention_mix_block",
     ]
-    /// Threadgroups of a one-row product: each computes kDSOutputs values.
+    /// The products of several rows that share the loads of the weights, one
+    /// pipeline for each number of rows.
+    static let rowNames = ["ds_mxfp8_rows", "ds_mxfp4_rows", "ds_bf16_rows_half"]
+    static let maximumRows = 8
+    /// Threadgroups of a product of one or more rows: each computes kDSOutputs values of a row.
     static func productGroups(_ outputs: Int) -> Int { (outputs + 7) / 8 }
 
     private let pipelines: [String: MTLComputePipelineState]
@@ -22,6 +26,12 @@ struct DeepSeekKernels {
     init(context: MetalContext) throws {
         var pipelines: [String: MTLComputePipelineState] = [:]
         for name in Self.names { pipelines[name] = try context.pipeline(name) }
+        for name in Self.rowNames {
+            for rows in 2...Self.maximumRows {
+                pipelines["\(name)_\(rows)"] = try context.pipeline(
+                    name, constants: [.init(index: 121, value: .uint32(UInt32(rows)))])
+            }
+        }
         self.pipelines = pipelines
     }
 
@@ -49,6 +59,13 @@ struct DeepSeekKernels {
         bind(encoder, name, arguments)
         encoder.dispatchThreadgroups(MTLSize(width: grid.0, height: grid.1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+    }
+
+    /// A product of `rows` rows, at most `maximumRows`.
+    func rows(_ pass: InklingPass, _ format: String, _ arguments: [InklingArgument], outputs: Int, rows: Int) {
+        let half = format == "ds_bf16" ? "_half" : ""
+        groups(pass, rows == 1 ? "\(format)_gemv\(half)" : "\(format)_rows\(half)_\(rows)", arguments,
+               grid: (Self.productGroups(outputs), 1), threads: 32)
     }
 
     /// One thread per grid cell.

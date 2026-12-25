@@ -4,8 +4,9 @@ import Testing
 import TUFFValidationSupport
 @testable import TUFFEngine
 
-/// The one-row products against the plain loop they are a faster form of, bit
-/// for bit, and against the same sums on the CPU in FP64.
+/// Decode's products of 1 to 8 rows against the plain loop they are a faster
+/// form of, bit for bit, and against the same sums on the CPU in FP64. Rows
+/// that share the loads of the weights must get the bits they get alone.
 @Suite(.serialized) struct DeepSeekProductKernelTests {
     /// One output per threadgroup, codes decoded one at a time.
     private static let plain = """
@@ -91,8 +92,8 @@ import TUFFValidationSupport
         let targets = (0..<2).map { _ in buffer([T](repeating: value, count: outputs * rows + 16)) }
         let pipeline = try context.device.makeComputePipelineState(function: reference.makeFunction(name: plain)!)
         let pass = try InklingPass(context.queue)
-        kernels.groups(pass, name, inputs.map { .buffer($0) } + [.buffer(targets[0])] + sizes.map { .u32($0) },
-                       grid: (DeepSeekKernels.productGroups(outputs), rows), threads: 32)
+        kernels.rows(pass, name, inputs.map { .buffer($0) } + [.buffer(targets[0])] + sizes.map { .u32($0) },
+                     outputs: outputs, rows: rows)
         let encoder = try #require(pass.compute)
         encoder.setComputePipelineState(pipeline)
         for (index, buffer) in (inputs + [targets[1]]).enumerated() { encoder.setBuffer(buffer, offset: 0, index: index) }
@@ -121,14 +122,15 @@ import TUFFValidationSupport
 
     /// Widths that leave no pieces over, the 8 the matrices of the model
     /// leave, and others; outputs that do not fill a threadgroup.
-    @Test(arguments: [(40, 1280, 1), (24, 2304, 2), (13, 1024, 1), (3, 32, 3), (17, 5120, 1), (9, 416, 2), (64, 4096, 1)])
-    func quantizedProducts(outputs: Int, columns: Int, rows: Int) throws {
+    @Test(arguments: [(40, 1280), (24, 2304), (13, 1024), (3, 32), (17, 5120), (9, 416), (64, 4096)], 1...8)
+    func quantizedProducts(shape: (outputs: Int, columns: Int), rows: Int) throws {
+        let (outputs, columns) = shape
         var random = SplitMix64(seed: 7)
         for (fourBit, groups) in [(true, 1), (false, 1), (false, 8)] where outputs % (groups * 8) == 0 || groups == 1 {
             let codes = (0..<(outputs * columns / (fourBit ? 2 : 1))).map { _ in UInt8(truncatingIfNeeded: random.next()) }
             let scales = (0..<(outputs * columns / 32)).map { _ in UInt8(112 + random.next() % 24) }
             let x = activations(rows * groups * columns, &random)
-            let result = try run(fourBit ? "ds_mxfp4_gemv" : "ds_mxfp8_gemv", fourBit ? "fp4" : "fp8",
+            let result = try run(fourBit ? "ds_mxfp4" : "ds_mxfp8", fourBit ? "fp4" : "fp8",
                                  inputs: [buffer(codes), buffer(scales), buffer(x)],
                                  sizes: [columns, outputs] + (fourBit ? [] : [outputs / groups]),
                                  outputs: outputs, rows: rows, filled: Float(777))
@@ -195,12 +197,13 @@ import TUFFValidationSupport
         }
     }
 
-    @Test(arguments: [(64, 128, 1), (13, 5120, 1), (5, 256, 2)])
-    func vocabularyHead(outputs: Int, columns: Int, rows: Int) throws {
+    @Test(arguments: [(64, 128), (13, 5120), (5, 256)], 1...8)
+    func vocabularyHead(shape: (outputs: Int, columns: Int), rows: Int) throws {
+        let (outputs, columns) = shape
         var random = SplitMix64(seed: 11)
         let weights = (0..<(outputs * columns)).map { _ in UInt16(truncatingIfNeeded: random.next()) & 0x83FF | 0x3C00 }
         let x = (0..<(rows * columns)).map { _ in Float(Int(random.next() % 20_001) - 10_000) / 10_000 }
-        let result = try run("ds_bf16_gemv_half", "head", inputs: [buffer(weights), buffer(x)], sizes: [columns, outputs],
+        let result = try run("ds_bf16", "head", inputs: [buffer(weights), buffer(x)], sizes: [columns, outputs],
                              outputs: outputs, rows: rows, filled: Float16(777))
         #expect(result.fast.map(\.bitPattern) == result.plain.map(\.bitPattern))
         #expect(result.fast.suffix(16).allSatisfy { $0 == 777 })

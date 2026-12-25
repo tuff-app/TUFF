@@ -34,16 +34,18 @@ package struct KVCacheMemoryPlan: Sendable, Equatable {
             ?? ((slidingWindow ?? config.slidingWindow) + chunkRows)))
         if config.family == .deepseekV41 {
             // One key/value row per token, held in a ring by every layer and,
-            // pooled, for the whole context by the layers that share it.
+            // pooled, for the whole context by the layers that share it. A long
+            // prompt block writes a second set of rings.
             let ds = config.deepseek
-            let ring = min(maxContext, config.slidingWindow + DeepSeekConfig.effectiveBlockRows(for: maxPrefillChunkTokens))
+            let ring = min(maxContext, config.slidingWindow + DeepSeekConfig.shortBlockRows)
+            let sets: UInt64 = DeepSeekConfig.effectiveBlockRows(for: maxPrefillChunkTokens) > DeepSeekConfig.shortBlockRows ? 2 : 1
             capacities = Array(repeating: ring, count: config.numLayers)
             strides = Array(repeating: config.headDim * 2, count: config.numLayers)
             let rowBytes = UInt64(2 * (config.headDim + ds.indexHeadDim))
             let shared = ds.kvSourceLayers.reduce(UInt64(0)) {
                 $0 + UInt64(maxContext / max(1, ds.compressRatios[$1])) * rowBytes
             }
-            totalBytes = UInt64(ring * config.headDim * 2 * config.numLayers) + shared
+            totalBytes = sets * UInt64(ring * config.headDim * 2 * config.numLayers) + shared
             growthOverlapBytes = maxContext > 2_048 ? shared : 0
             return
         }
