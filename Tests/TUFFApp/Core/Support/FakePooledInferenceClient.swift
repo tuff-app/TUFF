@@ -20,6 +20,7 @@ final class FakePooledInferenceClient: AppPooledInferenceClient, AppSessionInfer
     private(set) var ended: [UUID] = []
     /// Sessions already closed when each generation started.
     private(set) var endedAtStart: [[UUID]] = []
+    private(set) var openAtUnload: [Int] = []
 
     func ensureLoaded(modelDirectory: URL, maxContextTokens: Int, options: AppRuntimeOptions,
                       forceLogitsHead: Bool,
@@ -35,6 +36,7 @@ final class FakePooledInferenceClient: AppPooledInferenceClient, AppSessionInfer
     func unload(modelDirectory: URL) async {
         lock.withLock {
             targetedUnloads.append(modelDirectory.standardizedFileURL)
+            openAtUnload.append(held.count)
             resident.removeValue(forKey: modelDirectory.standardizedFileURL.path)
         }
     }

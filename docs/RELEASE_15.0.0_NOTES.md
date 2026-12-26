@@ -11,7 +11,7 @@
 
 ## Fixes
 
-- Sending a message while TUFF was still writing the chat's title could fail with "Another TUFF process holds model memory" when the model had room for one session. This was most likely with slow models. The message now stops the title, and TUFF tries it again after the answer. With "Before first reply" chosen in Settings, the title is now finished before the answer starts.
+- Sending a message while TUFF was still writing the chat's title could fail with "Another TUFF process holds model memory" when the model had room for one session. This was most likely with slow models. The message now stops the title, and TUFF tries it again after the answer. Unloading or reloading the model stops it too. With "Before first reply" chosen in Settings, the title is now finished before the answer starts.
 
 ## How it was checked
 

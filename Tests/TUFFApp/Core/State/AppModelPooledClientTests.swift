@@ -176,4 +176,24 @@ import Testing
         await waitUntil { !model.isRunning }
         #expect(!model.isRunning && client.activeCount == 0)
     }
+
+    @MainActor
+    @Test func unloadingStopsTheTitleBeingWritten() async throws {
+        let client = FakePooledInferenceClient()
+        let (model, first, second, _) = try twoModelApp(client: client)
+        defer { try? FileManager.default.removeItem(at: first); try? FileManager.default.removeItem(at: second) }
+        model.autoTitleGenerationEnabled = true
+        model.loadModel()
+        await waitUntil { model.loadState.isReady }
+        model.promptText = "What is a prime number, exactly?"
+        model.run()
+        await waitUntil { client.started.count == 1 }
+        client.release(directory: first, text: "answer")
+        await waitUntil { client.started.count == 2 && !model.isRunning }
+
+        model.unloadModel()
+        await waitUntil { model.loadState == .notLoaded }
+        #expect(model.loadState == .notLoaded)
+        #expect(client.openAtUnload == [0] && client.ended == [client.started[1].sessionID])
+    }
 }

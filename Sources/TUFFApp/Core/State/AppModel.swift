@@ -2353,6 +2353,8 @@ public final class AppModel {
         let calibrationObservations = autoCalibrationObservations
         let inferenceClient = client
         let pendingUnload = unloadTask
+        // The host does not replace a model that is still writing a title.
+        let titles = stopLocalTitles(for: Array(localTitleTasks.keys))
         loadGeneration &+= 1
         let generation = loadGeneration
         pendingExplicitLoadRuntimeKey = runtimeKey
@@ -2363,6 +2365,7 @@ public final class AppModel {
         let deferredReadySeconds = Mutex<Double>(0)
         loadTask = Task.detached { [weak self, lifecycle, pendingUnload] in
             do {
+                for title in titles { await title.value }
                 await pendingUnload?.value
                 try Task.checkCancellation()
                 try await lifecycle.ensureLoaded(modelDirectory: directory,
@@ -2542,7 +2545,9 @@ public final class AppModel {
         unloadGeneration &+= 1
         let generation = unloadGeneration
         let directory = URL(fileURLWithPath: modelPathText)
+        let titles = stopLocalTitles(for: Array(localTitleTasks.keys))
         unloadTask = Task { [weak self, lifecycle] in
+            for title in titles { await title.value }
             await lifecycle.unload(modelDirectory: directory)
             guard let self, generation == self.unloadGeneration else { return }
             if let pooled = lifecycle as? any AppPooledInferenceClient,
