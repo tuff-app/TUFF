@@ -66,15 +66,17 @@ public struct Model {
     /// prefill overlap. The latter needs two top-8 tile banks even when a toy
     /// or future compact MoE owns fewer than 16 distinct experts.
     var effectiveExpertCacheSlotCount: Int {
-        let configured: Int
-        switch streamingMode {
-        case .pread(let slotCount):
-            configured = slotCount
-        }
         let usefulMaximum = max(
             packedExpertsLayout.expertsPerLayer,
             RuntimeConfiguration.minimumExpertCacheSlotsForChunkedPrefill)
-        return min(configured, usefulMaximum)
+        return min(configuredExpertCacheSlotCount, usefulMaximum)
+    }
+
+    /// Before the cap at one layer's experts, for a cache all layers share.
+    var configuredExpertCacheSlotCount: Int {
+        switch streamingMode {
+        case .pread(let slotCount): slotCount
+        }
     }
 
     /// Ornith 1.5 122B's expert reads skip the file cache when its experts are

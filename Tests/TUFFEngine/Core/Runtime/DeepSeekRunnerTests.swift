@@ -36,11 +36,12 @@ import TUFFValidationSupport
         let model: Model
         let logits: MTLBuffer
 
-        init(denseResidency: DenseResidencyPolicy = .resident) throws {
+        init(denseResidency: DenseResidencyPolicy = .resident, expertSlots: Int = 16) throws {
             directory = try DeepSeekToySynthetic.write()
             context = try MetalContext()
             model = try Model.load(directoryURL: directory, device: context.device,
-                                   expecting: DeepSeekToySynthetic.config, denseResidency: denseResidency)
+                                   expecting: DeepSeekToySynthetic.config, streamingMode: .pread(slotCount: expertSlots),
+                                   denseResidency: denseResidency)
             logits = context.device.makeBuffer(length: 128, options: .storageModeShared)!
         }
         deinit { try? FileManager.default.removeItem(at: directory) }
@@ -124,6 +125,12 @@ import TUFFValidationSupport
 
     /// Frequency-aware eviction keeps repeatedly demanded experts resident
     /// instead of thrashing them out behind one-off visits.
+    /// All layers share the pool, so one layer's 12 experts do not limit it.
+    @Test func expertPoolHoldsMoreThanOneLayersExperts() throws {
+        let toy = try Toy(expertSlots: 32)
+        #expect(try toy.runner().sharedExpertBuffers == 32)
+    }
+
     @Test func expertPoolRetainsFrequentlyDemandedExperts() throws {
         let toy = try Toy()
         // Capacity 3: enough for one hot pair plus one cold churn slot.

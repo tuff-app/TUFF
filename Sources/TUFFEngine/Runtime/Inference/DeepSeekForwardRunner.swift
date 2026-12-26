@@ -192,6 +192,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
     var prefillPhaseTimes: PrefillPhaseTimes { prefillClock.times }
     var expertReadMetrics: ExpertReadMetrics { pool?.readMetrics ?? model.expertReadMetrics }
     var usesExpertPool: Bool { pool != nil }
+    var sharedExpertBuffers: Int? { pool?.capacity }
     var lookaheadEnabled: Bool { guessesExperts && pool != nil }
     var lookaheadStats: (precision: Double, readsIssued: Int) { pool?.lookaheadStats ?? (0, 0) }
 
@@ -325,7 +326,7 @@ final class DeepSeekForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
             expertStride: model.packedExpertsLayout.expertStride, layers: config.numLayers, physicalMemory: ProcessInfo.processInfo.physicalMemory)
         pool = usePool ? try DeepSeekExpertPool(
             model: model, device: device,
-            capacity: max(DeepSeekConfig.minimumSharedExperts(topK: config.topKExperts), model.effectiveExpertCacheSlotCount)) : nil
+            capacity: max(DeepSeekConfig.minimumSharedExperts(topK: config.topKExperts), model.configuredExpertCacheSlotCount)) : nil
 
         rowScratch = try DeepSeekScratch(device: device, config: config, rows: DeepSeekScratch.checkedRows,
                                          maxContext: maxContext, batched: false)
