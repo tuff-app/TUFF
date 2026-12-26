@@ -145,4 +145,35 @@ import Testing
         try await Task.sleep(for: .milliseconds(50))
         #expect(client.started.count == 5)
     }
+
+    @MainActor
+    @Test func aTitleWrittenFirstEndsBeforeTheAnswerStartsAndStopReachesIt() async throws {
+        let client = FakePooledInferenceClient()
+        let (model, first, second, _) = try twoModelApp(client: client)
+        defer { try? FileManager.default.removeItem(at: first); try? FileManager.default.removeItem(at: second) }
+        model.autoTitleGenerationEnabled = true
+        model.titleGenerationTiming = .beforeFirstReply
+        model.loadModel()
+        await waitUntil { model.loadState.isReady }
+
+        model.promptText = "What is a prime number, exactly?"
+        model.run()
+        await waitUntil { client.started.count == 1 }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(client.started.count == 1, "the answer waits for the title")
+        client.release(directory: first, text: "Prime Numbers")
+        await waitUntil { client.started.count == 2 }
+        #expect(client.endedAtStart[1] == [client.started[0].sessionID])
+        #expect(model.conversationStore.selectedConversation?.title == "Prime Numbers")
+        client.release(directory: first, text: "answer")
+        await waitUntil { !model.isRunning }
+
+        model.clearOutput()
+        model.promptText = "Another chat, please"
+        model.run()
+        await waitUntil { client.started.count == 3 }
+        model.cancel()
+        await waitUntil { !model.isRunning }
+        #expect(!model.isRunning && client.activeCount == 0)
+    }
 }

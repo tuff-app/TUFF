@@ -3745,7 +3745,7 @@ public final class AppModel {
         }
         activeAnswerRuns[conversationID] = answerRun
         runState = .running
-        let stoppedTitles = isAppleSelected || selectedRemoteModel != nil ? [] : stopLocalTitles()
+        var titles = isAppleSelected || selectedRemoteModel != nil ? [] : stopLocalTitles(for: Array(localTitleTasks.keys))
         if titleGenerationTiming == .beforeFirstReply,
            let record = conversationStore.conversations.first(where: { $0.id == conversationID }),
            !record.isSubagent,
@@ -3762,6 +3762,7 @@ public final class AppModel {
                 chatRequestModelDirectory: answerRun.modelDirectoryURL,
                 chatMaxContextTokens: answerRun.maxContextTokens,
                 chatRuntimeOptions: runtimeOptions)
+            if let title = localTitleTasks[conversationID] { titles.append(title) }
         }
         let webInSandbox = settingsStore.runWebInSandbox
         #if os(macOS)
@@ -3880,10 +3881,10 @@ public final class AppModel {
         answerRun.observationStart = .begin()
         let answerRequest = request
         let cancellation = answerRun.cancellation
-        answerRun.task = Task.detached { [weak self, runner, answerRequest] in
+        answerRun.task = Task.detached { [weak self, runner, answerRequest, titles] in
             let model = self
             // A title's session holds memory this answer may need.
-            for title in stoppedTitles { await title.value }
+            for title in titles { await title.value }
             await runner.run(answerRequest, capabilities: capabilities,
                              firstSourceID: firstSourceID, userText: userText,
                              hasLocalContext: hasLocalContext,
@@ -3912,6 +3913,7 @@ public final class AppModel {
               let run = activeAnswerRuns[conversationID] else { return }
         isCancellationPending = true
         run.cancellation.cancel()
+        _ = stopLocalTitles(for: [run.conversationID])
         run.scopedClient.cancel()
         // Cancel any running child sub-agent tasks belonging to this parent.
         for child in conversationStore.children(of: conversationID) {
@@ -4705,14 +4707,15 @@ public final class AppModel {
         return options
     }
 
-    /// Stops the titles local models are writing. Each task ends once its
-    /// session is closed.
-    private func stopLocalTitles() -> [Task<Void, Never>] {
-        let tasks = Array(localTitleTasks.values)
-        interruptedTitles.formUnion(localTitleTasks.keys)
-        localTitleTasks.removeAll()
-        for task in tasks { task.cancel() }
-        return tasks
+    /// Stops the titles local models are writing for `chats`. Each task ends
+    /// once its session is closed.
+    private func stopLocalTitles(for chats: [UUID]) -> [Task<Void, Never>] {
+        chats.compactMap { id in
+            guard let task = localTitleTasks.removeValue(forKey: id) else { return nil }
+            interruptedTitles.insert(id)
+            task.cancel()
+            return task
+        }
     }
 
     private func scheduleHiddenTitleGeneration(
