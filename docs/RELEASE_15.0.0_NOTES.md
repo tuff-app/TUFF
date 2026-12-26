@@ -9,6 +9,10 @@
 - Faster replies is supported for DeepSeek V4.1 Flash. TUFF guesses repeated text from the chat with no extra download. The optional DSpark drafter, an 8 GB add-on on the model's card, predicts new text too. With both on, 64-token replies averaged about 28% faster for JSON (0.85 to 0.94 tokens a second), 23% for code edits, 14% for reasoning and 7% for new code. Plain prose was about 4% slower. The replies are the same either way. You can turn Faster replies off in Settings.
 - Chat, the Thinking switch, and tool calls are supported. It is text only: TUFF does not install the vision tower in the checkpoint.
 
+## Fixes
+
+- Sending a message while TUFF was still writing the chat's title could fail with "Another TUFF process holds model memory" when the model had room for one session. This was most likely with slow models. The message now stops the title, and TUFF tries it again after the answer.
+
 ## How it was checked
 
 - Output was compared with the publisher's own code on the real 394 GiB weights. The top token matched at all four positions compared on a 164-token prompt, and all 40 layers agreed to rounding error given the publisher's input on both batched and per-row paths.

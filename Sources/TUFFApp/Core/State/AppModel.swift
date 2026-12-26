@@ -524,6 +524,10 @@ public final class AppModel {
     }
     private var activeAnswerRuns: [UUID: ActiveAnswerRun] = [:]
     private var sessionCleanups: [UUID: Task<Void, Never>] = [:]
+    /// Titles being written on a local model, each in a session of its own.
+    private var localTitleTasks: [UUID: Task<Void, Never>] = [:]
+    /// Chats whose title was stopped for a message. The next answer retries it.
+    private var interruptedTitles: Set<UUID> = []
     #if os(macOS)
     private var sessionPressureSource: DispatchSourceMemoryPressure?
     #endif
@@ -3741,6 +3745,7 @@ public final class AppModel {
         }
         activeAnswerRuns[conversationID] = answerRun
         runState = .running
+        let stoppedTitles = isAppleSelected || selectedRemoteModel != nil ? [] : stopLocalTitles()
         if titleGenerationTiming == .beforeFirstReply,
            let record = conversationStore.conversations.first(where: { $0.id == conversationID }),
            !record.isSubagent,
@@ -3877,6 +3882,8 @@ public final class AppModel {
         let cancellation = answerRun.cancellation
         answerRun.task = Task.detached { [weak self, runner, answerRequest] in
             let model = self
+            // A title's session holds memory this answer may need.
+            for title in stoppedTitles { await title.value }
             await runner.run(answerRequest, capabilities: capabilities,
                              firstSourceID: firstSourceID, userText: userText,
                              hasLocalContext: hasLocalContext,
@@ -4438,8 +4445,8 @@ public final class AppModel {
         if let completedRun, completedRun.terminalSubagentStatus == .finished,
            let record = conversationStore.conversations.first(where: { $0.id == conversationID }),
            !record.isSubagent,
-           record.turns.count == 1,
-           titleGenerationTiming == .afterFirstReply,
+           titleGenerationTiming == .afterFirstReply && record.turns.count == 1
+               || titleGenerationTiming != .keepFirstMessage && interruptedTitles.contains(conversationID),
            let firstPrompt = record.turns.first?.prompt,
            !firstPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            record.title == AppConversationStore.automaticTitle(for: firstPrompt) {
@@ -4698,6 +4705,16 @@ public final class AppModel {
         return options
     }
 
+    /// Stops the titles local models are writing. Each task ends once its
+    /// session is closed.
+    private func stopLocalTitles() -> [Task<Void, Never>] {
+        let tasks = Array(localTitleTasks.values)
+        interruptedTitles.formUnion(localTitleTasks.keys)
+        localTitleTasks.removeAll()
+        for task in tasks { task.cancel() }
+        return tasks
+    }
+
     private func scheduleHiddenTitleGeneration(
         conversationID: UUID,
         prompt: String,
@@ -4709,6 +4726,7 @@ public final class AppModel {
         chatRuntimeOptions: AppRuntimeOptions
     ) {
         guard autoTitleGenerationEnabled else { return }
+        interruptedTitles.remove(conversationID)
         let configuredModel = titleGenerationModelID
         let snippet = String(prompt.trimmingCharacters(in: .whitespacesAndNewlines).prefix(400))
         let titlePrompt = """
@@ -4750,18 +4768,11 @@ public final class AppModel {
             tools: [],
             currentRounds: [],
             conversationKey: nil)
-        let cleanupClient = ephemeralSessionClient
-        let cleanupSessionID = ephemeralSessionID
-        Task { @MainActor [weak self] in
-            defer {
-                if let cleanupClient, let cleanupSessionID {
-                    Task { try? await cleanupClient.endSession(cleanupSessionID, requestID: UUID()) }
-                }
-            }
+        let writing = Task { @MainActor () -> String? in
             var raw = ""
             do {
                 for try await event in targetClient.generate(req) {
-                    if Task.isCancelled { return }
+                    if Task.isCancelled { return nil }
                     switch event {
                     case .token(let tokenEvent):
                         raw += tokenEvent.textDelta
@@ -4773,14 +4784,25 @@ public final class AppModel {
                     if raw.count >= 120 { break }
                 }
             } catch {
-                return
+                return nil
             }
-            guard let self,
+            return Task.isCancelled ? nil : raw
+        }
+        let task = Task { @MainActor [weak self] in
+            let raw = await withTaskCancellationHandler { await writing.value } onCancel: { writing.cancel() }
+            if let ephemeralSessionClient, let ephemeralSessionID {
+                // Its own task, so that a stopped title still closes its session.
+                await Task { try? await ephemeralSessionClient.endSession(ephemeralSessionID, requestID: UUID()) }.value
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.localTitleTasks[conversationID] = nil
+            guard let raw,
                   let title = AppConversationStore.sanitizedGeneratedTitle(raw, maxLength: 20),
                   let current = self.conversationStore.conversations.first(where: { $0.id == conversationID }),
                   current.title == expectedTitle else { return }
             self.conversationStore.renameConversation(id: conversationID, title: title)
         }
+        if ephemeralSessionID != nil { localTitleTasks[conversationID] = task }
     }
 
     // MARK: - Sidebar state

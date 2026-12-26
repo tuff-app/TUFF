@@ -101,4 +101,48 @@ import Testing
         model.run()
         #expect(!model.canSelectModel(secondInstall))
     }
+
+    /// On a slow model with room for one session, a message sent while the
+    /// title was being written used to fail for lack of memory.
+    @MainActor
+    @Test func aMessageStopsTheTitleBeingWrittenAndTheNextAnswerRetriesIt() async throws {
+        let client = FakePooledInferenceClient()
+        let (model, first, second, _) = try twoModelApp(client: client)
+        defer { try? FileManager.default.removeItem(at: first); try? FileManager.default.removeItem(at: second) }
+        model.autoTitleGenerationEnabled = true
+        model.loadModel()
+        await waitUntil { model.loadState.isReady }
+
+        model.promptText = "What is a prime number, exactly?"
+        model.run()
+        await waitUntil { client.started.count == 1 }
+        client.release(directory: first, text: "answer one")
+        await waitUntil { client.started.count == 2 }
+        let title = client.started[1].sessionID
+        #expect(title != client.started[0].sessionID)
+
+        await waitUntil { !model.isRunning }
+        model.promptText = "And a composite one?"
+        model.run()
+        await waitUntil { client.started.count == 3 }
+        #expect(client.started.count == 3 && client.cancelledRequests.count == 1)
+        #expect(client.started[2].sessionID == client.started[0].sessionID)
+        #expect(client.endedAtStart[2].contains(title), "the title's session is closed before the answer starts")
+
+        client.release(directory: first, text: "answer two")
+        await waitUntil { client.started.count == 4 }
+        client.release(directory: first, text: "Prime Numbers")
+        await waitUntil { model.conversationStore.selectedConversation?.title == "Prime Numbers" }
+        #expect(model.conversationStore.selectedConversation?.title == "Prime Numbers")
+
+        // One title is enough.
+        await waitUntil { !model.isRunning }
+        model.promptText = "Thanks"
+        model.run()
+        await waitUntil { client.started.count == 5 }
+        client.release(directory: first, text: "answer three")
+        await waitUntil { !model.isRunning }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(client.started.count == 5)
+    }
 }

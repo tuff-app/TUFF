@@ -17,6 +17,9 @@ final class FakePooledInferenceClient: AppPooledInferenceClient, AppSessionInfer
     private(set) var globalUnloads = 0
     private(set) var cancelledRequests: [UUID] = []
     private(set) var started: [(directory: URL, sessionID: UUID)] = []
+    private(set) var ended: [UUID] = []
+    /// Sessions already closed when each generation started.
+    private(set) var endedAtStart: [[UUID]] = []
 
     func ensureLoaded(modelDirectory: URL, maxContextTokens: Int, options: AppRuntimeOptions,
                       forceLogitsHead: Bool,
@@ -58,6 +61,7 @@ final class FakePooledInferenceClient: AppPooledInferenceClient, AppSessionInfer
                 held[requestID] = Held(directory: request.modelDirectory.standardizedFileURL,
                                        continuation: continuation)
                 started.append((request.modelDirectory.standardizedFileURL, sessionID))
+                endedAtStart.append(ended)
             }
             continuation.yield(.prefillProgress(done: 1, total: 2))
         }
@@ -105,5 +109,7 @@ final class FakePooledInferenceClient: AppPooledInferenceClient, AppSessionInfer
         target?.finish()
     }
 
-    func endSession(_ sessionID: UUID, requestID: UUID) async throws {}
+    func endSession(_ sessionID: UUID, requestID: UUID) async throws {
+        lock.withLock { ended.append(sessionID) }
+    }
 }
