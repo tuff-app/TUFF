@@ -1,6 +1,7 @@
 import Testing
 import TUFFModelCatalog
 import TUFFInferenceTypes
+import TUFFRuntimeDescriptions
 @testable import TUFFAppCore
 
 @Suite struct AppCalculatedGuidanceTests {
