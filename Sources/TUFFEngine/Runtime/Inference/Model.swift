@@ -191,6 +191,13 @@ public struct Model {
         try residentBuffers.prepareDenseLayer(layer)
     }
 
+    /// The GPU is done with `layer`, so the next streamed layer can be read
+    /// over it. Before the first layer, pass -1 for the last one of the pass
+    /// before.
+    func finishDenseLayer(_ layer: Int) {
+        residentBuffers.finishDenseLayer(layer < 0 ? config.numLayers - 1 : layer)
+    }
+
     /// Requires completed prior-layer GPU work and no cross-layer prefetch.
     /// Tensor views retain their buffers independently of the cache owner.
     func releaseExpertResidency(except layer: Int) {

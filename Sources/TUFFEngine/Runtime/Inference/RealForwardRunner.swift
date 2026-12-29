@@ -429,6 +429,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         variant: model.config.variant))
     }
 
+    private let residency: QueueResidency?
     init(model: Model, context: MetalContext, maxContext: Int,
          runtimeConfiguration: RuntimeConfiguration,
          sharedExpertOverlap: SharedExpertOverlapPolicy = .disabled) throws {
@@ -447,6 +448,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             maxContext: maxContext))
         self.model = model
         self.ctx = context
+        self.residency = QueueResidency(model.residentBuffers.residency, on: context.queue)
         self.cfg = config
         self.maxContext = maxContext
         self.qwenSparseAttention = config.attentionIndexer.isEnabled
@@ -2861,6 +2863,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             }
             if model.stagesDenseLayers {
                 try drainPrefillPrevLayer()
+                model.finishDenseLayer(L - 1)
             }
             try model.prepareDenseLayer(L)
             let views = layerViews[L]
@@ -4910,6 +4913,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         for L in 0..<cfg.numLayers {
             if model.stagesDenseLayers {
                 try drainForDebug()
+                model.finishDenseLayer(L - 1)
                 try model.prepareDenseLayer(L)
             }
             if let sink = debugLayerSink {
@@ -7683,6 +7687,7 @@ extension RealForwardRunner {
             let encodeStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             if model.stagesDenseLayers {
                 try finish(cb)
+                model.finishDenseLayer(L - 1)
                 try model.prepareDenseLayer(L)
                 cb = try makeCB("layer \(L)")
             }

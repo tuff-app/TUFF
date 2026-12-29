@@ -43,6 +43,7 @@ final class DenseLayerStorage {
     private(set) var logicalBytesRead: UInt64 = 0
     /// Page-aligned file range of each layer, when layers are read whole.
     private let spans: [Int: Range<UInt64>]
+    private let fileSize: UInt64
 
     static func layerNumber(_ name: String) -> Int? {
         let prefix = "language_model.model.layers."
@@ -94,27 +95,27 @@ final class DenseLayerStorage {
         return Plan(layers: layers, stagingBytes: maximum)
     }
 
-    /// The same plan for a file whose layers each start on a page and hold
-    /// nothing else: a layer is one range, copied as it is. Only aligned reads
-    /// skip the file cache, which would push out the layers that stay.
-    static func wholeLayers(_ plan: Plan) throws -> (plan: Plan, spans: [Int: Range<UInt64>]) {
+    /// The same plan for a file that stores each layer in one piece: a layer is
+    /// one range, copied as it is, page by page. Only aligned reads skip the
+    /// file cache, which would push out the layers that stay. A page shared by
+    /// two neighbours is read with both. Nil if layers are interleaved.
+    static func wholeLayers(_ plan: Plan) -> (plan: Plan, spans: [Int: Range<UInt64>])? {
         let page = UInt64(getpagesize())
-        var spans: [Int: Range<UInt64>] = [:], layers: [Int: [Slice]] = [:]
+        var spans: [Int: Range<UInt64>] = [:], layers: [Int: [Slice]] = [:], exact: [Range<UInt64>] = []
         for (layer, slices) in plan.layers {
             guard let first = slices.map(\.sourceOffset).min(),
                   let end = slices.map({ $0.sourceOffset + $0.size }).max() else { continue }
             let start = first / page * page
+            exact.append(first..<end)
             spans[layer] = start..<((end + page - 1) / page * page)
             layers[layer] = slices.map {
                 Slice(name: $0.name, sourceOffset: $0.sourceOffset, size: $0.size,
                       destinationOffset: $0.sourceOffset - start)
             }
         }
-        let ordered = spans.values.sorted { $0.lowerBound < $1.lowerBound }
-        guard zip(ordered, ordered.dropFirst()).allSatisfy({ $0.upperBound <= $1.lowerBound }) else {
-            throw ModelError.indexCorrupt(detail: "dense layers share pages")
-        }
-        return (Plan(layers: layers, stagingBytes: ordered.map { $0.upperBound - $0.lowerBound }.max() ?? 0), spans)
+        exact.sort { $0.lowerBound < $1.lowerBound }
+        guard zip(exact, exact.dropFirst()).allSatisfy({ $0.upperBound <= $1.lowerBound }) else { return nil }
+        return (Plan(layers: layers, stagingBytes: spans.values.map { $0.upperBound - $0.lowerBound }.max() ?? 0), spans)
     }
 
     init(index: ResidentIndex, residentLayers: Set<Int>, numLayers: Int,
@@ -122,14 +123,12 @@ final class DenseLayerStorage {
         let packed = try Self.makePlan(index: index, residentLayers: residentLayers,
                                        numLayers: numLayers,
                                        maximumBytes: UInt64(device.maxBufferLength))
-        if readsWholeLayers {
-            (plan, spans) = try Self.wholeLayers(packed)
-        } else {
-            (plan, spans) = (packed, [:])
-        }
+        let whole = readsWholeLayers ? Self.wholeLayers(packed) : nil
+        (plan, spans) = whole ?? (packed, [:])
         guard plan.stagingBytes > 0 else { throw ModelError.residentBufferWrapFailed }
         let layers = plan.layers.keys.sorted(), stagingBytes = Int(plan.stagingBytes)
-        let count = readsWholeLayers ? min(Self.wholeLayerBuffers, layers.count) : 1
+        let count = whole != nil ? min(Self.wholeLayerBuffers, layers.count) : 1
+        fileSize = index.header.indexSize + index.header.residentSize
         turns = (0..<count).map { first in stride(from: first, to: layers.count, by: count).map { layers[$0] } }
         buffers = try turns.map { _ in
             guard let allocation = device.makeBuffer(length: stagingBytes, options: .storageModeShared) else {
@@ -223,7 +222,7 @@ final class DenseLayerStorage {
             if read.layer == layer { return read }
             read.group.wait()
         }
-        let read = Read(layer: layer), descriptor = fd, total = Int(span.upperBound - span.lowerBound)
+        let read = Read(layer: layer), descriptor = fd, fileSize = fileSize, total = Int(span.upperBound - span.lowerBound)
         nonisolated(unsafe) let buffer = buffers[index]
         for start in stride(from: 0, to: total, by: Self.readBytes) {
             read.group.enter()
@@ -234,6 +233,8 @@ final class DenseLayerStorage {
                 while at < end {
                     let result = pread(descriptor, buffer.contents() + at, end - at, off_t(span.lowerBound) + off_t(at))
                     if result < 0 && errno == EINTR { continue }
+                    // The last layer's final page can run past the end of the file.
+                    if result == 0, UInt64(at) + span.lowerBound >= fileSize { return }
                     guard result > 0 else {
                         let code = result == 0 ? EIO : errno
                         read.failure.withLock { $0 = code }

@@ -36,11 +36,10 @@ enum AppAutomaticLayoutPlanner {
             rowAccessTables: weights.rowAccessTables)
     }
 
-    /// Room for streamed layers. DeepSeek reads one while it computes another.
+    /// Room for streamed layers. One is read while another is computed.
     static func stagingBytes(_ summary: ModelWeightLayoutSummary, streamed: [UInt64]) -> UInt64 {
         guard let largest = streamed.max() else { return 0 }
-        let buffers = summary.architectureID == ModelVariant.deepseekV41Flash.rawValue ? min(2, streamed.count) : 1
-        return max(summary.minimumDenseStagingBytes, largest * UInt64(buffers))
+        return max(summary.minimumDenseStagingBytes, largest * UInt64(min(2, streamed.count)))
     }
 
     static func estimate(catalog: TUFFModelDescriptor, summary: ModelWeightLayoutSummary,
@@ -130,11 +129,12 @@ enum AppAutomaticLayoutPlanner {
                     prefillChunkTokens: chunk, physicalMemory: memoryBytes).prefillScratchBytes
                 for cache in slots {
                     for count in groupCounts {
-                        let layers = Set(denseOrder.prefix(count))
+                        let layers = weights.expertLayers.isEmpty
+                            ? DenseResidencyPolicy.spreadLayers(count, of: denseOrder.count) : Set(denseOrder.prefix(count))
                         // Whole-page accounting can exceed the compact staged
                         // span. Reserving the larger value is conservative.
                         let staging = stagingBytes(summary,
-                            streamed: denseOrder.dropFirst(count).map { weights.denseGroupBytes[$0] })
+                            streamed: denseOrder.filter { !layers.contains($0) }.map { weights.denseGroupBytes[$0] })
                         func allocation(retained: UInt64) -> InferenceAllocation { InferenceAllocation(residentDenseGroups: layers,
                             expertSlotsByLayer: weights.expertLayers.map { min(cache, $0.expertCount) },
                             contextTokens: context, scratchBytes: scratch, stagingBytes: staging,
@@ -238,12 +238,12 @@ enum AppAutomaticLayoutPlanner {
         // Speed and Balanced first preserve as much dense residency as fits at
         // a useful context. Context may trade residency for a larger window.
         let affordablePool: [Candidate]
-        let fullDenseFits = pool.contains { $0.selection.contextTokens >= minimumContext
-            && $0.denseLayers.count == weights.denseGroupBytes.count }
-        if cacheDominates || (weights.expertLayers.isEmpty && !fullDenseFits) {
-            // Large dense packs and mandatory expert caches can thrash when
-            // partial residency nearly fills memory. Start with streaming;
-            // comparable healthy observations may still select residency.
+        if cacheDominates {
+            // Mandatory expert caches can thrash when partial residency nearly
+            // fills memory. Start with streaming; comparable healthy
+            // observations may still select residency. A dense model has no
+            // such cache: the layers it keeps are wired and the others bypass
+            // the file cache, so it keeps as many as fit.
             affordablePool = pool.filter { $0.denseLayers.isEmpty }
         } else if profile != .context, let retained = pool.filter({ $0.selection.contextTokens >= minimumContext }).map({ $0.denseLayers.count }).max() {
             affordablePool = pool.filter { $0.denseLayers.count == retained }

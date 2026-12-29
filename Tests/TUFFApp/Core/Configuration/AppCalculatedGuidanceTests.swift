@@ -37,14 +37,23 @@ import TUFFInferenceTypes
             }
         }
     }
-    @Test func largeDenseFallbackDoesNotAssumeAFullerCacheIsFaster() throws {
+    /// Kept layers are wired and streamed ones bypass the file cache, so a
+    /// dense model larger than memory keeps every layer that fits.
+    @Test func aDenseModelLargerThanMemoryKeepsTheLayersThatFit() throws {
         let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.qwen38_27B)
         let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device,
             profile: .speed, useBundledLayout: true, contextTokens: 2_048))
-        #expect(plan.residentLayerCount == 0)
-        #expect(plan.residencyMode == .streamed)
-        #expect(plan.streamedBytesPerToken > 10 << 30)
+        let kept = try #require(plan.residentLayerCount)
+        #expect(kept >= 32 && kept < 48)
+        #expect(plan.residencyMode == .partial)
+        #expect(plan.denseResidencyPolicy == .bounded(residentLayers: DenseResidencyPolicy.spreadLayers(kept, of: 64)))
         #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes)
+    }
+    @Test func keptLayersAreSpreadEvenly() {
+        #expect(DenseResidencyPolicy.spreadLayers(0, of: 8) == [])
+        #expect(DenseResidencyPolicy.spreadLayers(4, of: 8) == [0, 2, 4, 6])
+        #expect(DenseResidencyPolicy.spreadLayers(9, of: 8) == Set(0..<8))
+        for count in 0...64 { #expect(DenseResidencyPolicy.spreadLayers(count, of: 64).count == count) }
     }
     @Test func automaticCandidatesIncludeTheQualifiedLargePrefillChunk() throws {
         let descriptor = AppModelInstallDescriptor.gemma4_26B_A4B
