@@ -295,7 +295,14 @@ enum AppAutomaticLayoutPlanner {
         // smallest plan of all. For Ornith 1.5 122B on a 16 GB M2 that kept its
         // projection layers resident at 8 slots, 1.61 tokens per second
         // without paging, where the smallest plan streamed them at 0.97.
-        let ruledOut = legal.filter {
+        // Paging at another context counts too when the context is named, or
+        // naming it would bring back a plan this Mac had no room for.
+        let seen = mustStream && contextOverride != nil && !observations.isEmpty
+            ? candidates(catalog: catalog, descriptor: descriptor, summary: summary, budget: budget,
+                         memoryBytes: device.unifiedMemoryBytes, recommendedChunk: defaultChunk,
+                         retainConversation: profile != .speed) + legal
+            : legal
+        let ruledOut = seen.filter {
             InferencePlanSelector.isQuarantined($0.selection.id, observations: observations)
         }
         let ceiling = ruledOut.map(\.selection.peakAllocatedBytes).min().map { $0 / 10 * 9 }

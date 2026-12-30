@@ -121,6 +121,21 @@ import TUFFRuntimeDescriptions
             observations: good + [paged], workloadKey: "fixture"))
         #expect(plan.residentLayerCount == 0)
     }
+    /// Naming the context must not undo a step down caused at another one.
+    @Test func pagingAtAnotherContextCountsWhenTheContextIsNamed() throws {
+        let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.qwen38_27B)
+        let observations = (0..<3).map { _ in
+            InferencePlanObservation(candidateID: "c8192-e16-d0-p256", workloadKey: "fixture",
+                decodeTokens: 16, decodeSeconds: 80, timeToFirstTokenSeconds: 5)
+        } + [.init(candidateID: "c4096-e16-d5-p256", workloadKey: "fixture",
+                   decodeTokens: 16, decodeSeconds: 80, timeToFirstTokenSeconds: 5, swapGrowthBytes: 3 << 30)]
+        for context in [nil, 8_192] as [Int?] {
+            let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device, profile: .speed,
+                layoutSummary: AppAutomaticMemoryPlanner.predictedLayout(for: descriptor),
+                observations: observations, workloadKey: "fixture", contextTokens: context))
+            #expect(plan.candidateID == "c8192-e16-d0-p256")
+        }
+    }
     /// Timings of a model that fits count the same with and without a named context.
     @Test func timingsOfADenseModelThatFitsDoNotDependOnNamingTheContext() throws {
         let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.gemma4_12B_QAT)
