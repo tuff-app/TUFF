@@ -191,7 +191,7 @@ import Darwin
 
     /// Five layers that share pages with their neighbours, the last one ending
     /// partway through a page. Layer 2 stays in memory.
-    private func streamedLayers(device: MTLDevice) throws -> (set: ResidentBufferSet, url: URL, size: Int) {
+    private func streamedLayers(device: MTLDevice, residency: DenseResidencyPolicy = .bounded(residentLayers: [2])) throws -> (set: ResidentBufferSet, url: URL, size: Int) {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("gturbo-streamed-\(UUID().uuidString).bin")
         let start = 137, layer = 3 * Int(getpagesize()) + 1_001, size = start + 5 * layer
@@ -206,7 +206,7 @@ import Darwin
             index: ResidentIndex(header: ResidentIndexHeader(indexSize: UInt64(start), residentSize: UInt64(5 * layer),
                                                              entryCount: 5),
                                  entries: Dictionary(uniqueKeysWithValues: entries.map { ($0.name, $0) })),
-            device: device, fileDescriptor: fd, denseResidency: .bounded(residentLayers: [2]),
+            device: device, fileDescriptor: fd, denseResidency: residency,
             readsAhead: true, numLayers: 5)
         return (set, url, size)
     }
@@ -251,6 +251,30 @@ import Darwin
         #expect(DenseLayerStorage.wholeLayers(plan(100 + 2 * page), maximumBytes: 1 << 30) != nil)
         #expect(DenseLayerStorage.wholeLayers(plan(100 + 9 * page), maximumBytes: 1 << 30) == nil)
         #expect(DenseLayerStorage.wholeLayers(plan(100 + 2 * page), maximumBytes: 4 * page) == nil)
+    }
+
+    /// A budget set by hand gets two buffers only when both fit in it.
+    @Test func aWeightBudgetNeverHoldsMoreBuffersThanFit() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let page = UInt64(getpagesize())
+        // A layer is 3 pages and 1,001 bytes. Packed, it takes just that.
+        // Read whole, it takes 4 pages.
+        let packed = 3 * page + 1_001, whole = 4 * page
+        for (budget, staging) in [(4 * page, packed), (2 * whole - 1, packed), (2 * whole, 2 * whole), (3 * whole, 2 * whole)] {
+            let (set, url, _) = try streamedLayers(device: device, residency: .automatic(weightBudgetBytes: budget))
+            defer { try? FileManager.default.removeItem(at: url) }
+            let kept = UInt64(5 - set.streamedProjectionLayers.count)
+            #expect(set.denseStagingBytes == staging, "budget \(budget)")
+            #expect(staging + kept * whole <= budget && staging + (kept + 1) * whole > budget, "budget \(budget)")
+            let file = try Data(contentsOf: url)
+            for layer in 0..<5 {
+                try set.prepareDenseLayer(layer)
+                try expectLayer(layer, in: set, matches: file)
+            }
+        }
+        #expect(throws: ModelError.self) {
+            _ = try streamedLayers(device: device, residency: .automatic(weightBudgetBytes: 3 * page))
+        }
     }
 
     @Test func aFailedLayerReadThrowsAndCanBeTriedAgain() throws {

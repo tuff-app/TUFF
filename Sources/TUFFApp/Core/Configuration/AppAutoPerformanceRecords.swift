@@ -32,7 +32,10 @@ public enum AppAutoPerformanceRecords {
     /// Bump when a change makes old calibrations wrong, such as new planner
     /// candidates, a different probe, or an engine change that moves the
     /// cache and residency tradeoffs. Every model then calibrates again once.
-    static let calibrationRevision = "auto-v5"
+    static let calibrationRevision = "auto-v4"
+    /// Dense models alone changed in 15.1, when streamed layers began to be
+    /// read ahead. Other models keep what they learned, paging included.
+    static let denseCalibrationRevision = "auto-v5"
 
     /// `engineIdentity` is used only when there is no engine catalog, as in a
     /// development build. With one, the engine family and major version are
@@ -56,12 +59,15 @@ public enum AppAutoPerformanceRecords {
                 volume = "\(info.f_fsid.val.0):\(info.f_fsid.val.1):\(info.f_bsize)"
             }
         }
-        let switches = ["TUFF_CONVERSATION_CACHE_MB", "TUFF_EXPERT_LOOKAHEAD", "TUFF_SHARED_EXPERT_OVERLAP", "TUFF_DENSE_READAHEAD"]
+        let dense = summary.layout.expertLayers.isEmpty
+        let revision = dense ? denseCalibrationRevision : calibrationRevision
+        let switches = (["TUFF_CONVERSATION_CACHE_MB", "TUFF_EXPERT_LOOKAHEAD", "TUFF_SHARED_EXPERT_OVERLAP"]
+            + (dense ? ["TUFF_DENSE_READAHEAD"] : []))
             .map { ProcessInfo.processInfo.environment[$0] ?? "default" }.joined(separator: ":")
         // macOS major and minor only: a security patch or a new build of the
         // same release doesn't change GPU or disk speed enough to retune.
         let os = ProcessInfo.processInfo.operatingSystemVersion
-        let source = "\(calibrationRevision):\(summary.manifestSHA256):\(summary.weightsSHA256):\(engine):\(volume):\(switches):\(systemString("hw.model")):\(systemString("machdep.cpu.brand_string")):\(device.unifiedMemoryBytes):\(os.majorVersion).\(os.minorVersion)"
+        let source = "\(revision):\(summary.manifestSHA256):\(summary.weightsSHA256):\(engine):\(volume):\(switches):\(systemString("hw.model")):\(systemString("machdep.cpu.brand_string")):\(device.unifiedMemoryBytes):\(os.majorVersion).\(os.minorVersion)"
         return Sha256Verifier.hashData(Data(source.utf8))
     }
 

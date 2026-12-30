@@ -215,8 +215,11 @@ final class ResidentBufferSet {
                     return total
                 }
                 var used = try mappedBytes(fixedPlans)
-                let whole = readsAhead
+                var whole = readsAhead
                     ? DenseLayerStorage.wholeLayers(all, maximumBytes: UInt64(device.maxBufferLength))?.plan : nil
+                // A budget with no room for two buffers still gets one.
+                if let plan = whole, used + plan.stagingBytes
+                    * UInt64(DenseLayerStorage.bufferCount(plan, whole: true)) > budget { whole = nil }
                 let baseline = used.addingReportingOverflow((whole ?? all).stagingBytes
                     * UInt64(DenseLayerStorage.bufferCount(all, whole: whole != nil)))
                 // The budget holds the buffers counted here, not more.
