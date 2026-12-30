@@ -114,12 +114,16 @@ import TUFFRuntimeDescriptions
             InferencePlanObservation(candidateID: "c8192-e16-d34-p256", workloadKey: "fixture",
                 decodeTokens: 16, decodeSeconds: 16, timeToFirstTokenSeconds: 5)
         }
-        let paged = InferencePlanObservation(candidateID: "c8192-e16-d3-p256", workloadKey: "fixture",
-            decodeTokens: 16, decodeSeconds: 16, timeToFirstTokenSeconds: 5, swapGrowthBytes: 3 << 30)
-        let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device, profile: .speed,
-            layoutSummary: AppAutomaticMemoryPlanner.predictedLayout(for: descriptor),
-            observations: good + [paged], workloadKey: "fixture"))
-        #expect(plan.residentLayerCount == 0)
+        // The second ceiling is below even the plan that keeps none.
+        for (paged, context) in [(["c8192-e16-d3-p256"], nil),
+                                 (["c8192-e16-d3-p256", "c4096-e16-d3-p256"], 8_192)] as [([String], Int?)] {
+            let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device, profile: .speed,
+                layoutSummary: AppAutomaticMemoryPlanner.predictedLayout(for: descriptor),
+                observations: good + paged.map { .init(candidateID: $0, workloadKey: "fixture", decodeTokens: 16,
+                    decodeSeconds: 16, timeToFirstTokenSeconds: 5, swapGrowthBytes: 3 << 30) },
+                workloadKey: "fixture", contextTokens: context))
+            #expect(plan.residentLayerCount == 0)
+        }
     }
     /// Naming the context must not undo a step down caused at another one.
     @Test func pagingAtAnotherContextCountsWhenTheContextIsNamed() throws {

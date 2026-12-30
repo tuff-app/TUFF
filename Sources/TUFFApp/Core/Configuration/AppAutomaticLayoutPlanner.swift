@@ -317,12 +317,11 @@ enum AppAutomaticLayoutPlanner {
         if keepsNoLayers {
             selectable = legal.filter { $0.denseLayers.isEmpty }
         } else if mustStream {
-            let healthy = legal.filter {
-                $0.selection.contextTokens >= required && belowCeiling($0)
+            let keeping = legal.filter {
+                !$0.denseLayers.isEmpty && $0.selection.contextTokens >= required && belowCeiling($0)
                     && !InferencePlanSelector.isQuarantined($0.selection.id, observations: observations)
             }
-            let keeping = healthy.filter { !$0.denseLayers.isEmpty }
-            selectable = !keeping.isEmpty ? keeping : healthy.isEmpty ? legal : healthy
+            selectable = keeping.isEmpty ? legal.filter { $0.denseLayers.isEmpty } : keeping
         } else { selectable = legal }
         let chunkedPrefillFloor = RuntimeConfiguration.minimumExpertCacheSlotsForChunkedPrefill
         func preferred(_ candidates: [Candidate], steppingDown: Bool = false) -> Candidate? {
