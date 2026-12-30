@@ -125,6 +125,21 @@ import TUFFRuntimeDescriptions
             #expect(plan.residentLayerCount == 0)
         }
     }
+    /// The last step down stays below the plan that paged, even when a roomier
+    /// plan that keeps none has better timings.
+    @Test func theLastPagingStepStaysBelowThePlanThatPaged() throws {
+        let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.qwen38_27B)
+        let good = ["c8192-e16-d1-p256", "c65536-e16-d0-p256"].flatMap { id in (0..<3).map { _ in
+            InferencePlanObservation(candidateID: id, workloadKey: "fixture",
+                decodeTokens: 16, decodeSeconds: id.contains("d1") ? 70 : 80, timeToFirstTokenSeconds: 5)
+        } }
+        let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device, profile: .speed,
+            layoutSummary: AppAutomaticMemoryPlanner.predictedLayout(for: descriptor),
+            observations: good + [.init(candidateID: "c8192-e16-d3-p256", workloadKey: "fixture", decodeTokens: 16,
+                decodeSeconds: 16, timeToFirstTokenSeconds: 5, swapGrowthBytes: 3 << 30)],
+            workloadKey: "fixture"))
+        #expect(plan.candidateID == "c8192-e16-d0-p256")
+    }
     /// Naming the context must not undo a step down caused at another one.
     @Test func pagingAtAnotherContextCountsWhenTheContextIsNamed() throws {
         let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.qwen38_27B)
