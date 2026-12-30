@@ -57,7 +57,12 @@ public enum AppAutoCalibrator {
             summary: summary, budget: baseline.safeBudgetBytes,
             memoryBytes: device.unifiedMemoryBytes, contextOverride: baseline.contextTokens,
             recommendedChunk: catalog.recommendedPrefillChunkTokens(on: device))
+        // Context keeps no layers of a dense model it streams, so tuning
+        // doesn't load plans that do.
+        let keepsNoLayers = baseline.profile == .context && baseline.residentLayerCount == 0
+            && summary.layout.expertLayers.isEmpty
         let comparable = all.filter { $0.selection.contextTokens == baseline.contextTokens
+            && (!keepsNoLayers || $0.denseLayers.isEmpty)
             && (heavy || $0.estimate.streamedDenseBytesPerToken <= 512 << 20) }
         let baselineID = baseline.candidateID
         let ordered = comparable.sorted {

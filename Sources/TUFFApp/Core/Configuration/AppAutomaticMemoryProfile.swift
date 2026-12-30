@@ -20,11 +20,11 @@ public enum AppAutomaticMemoryProfile: String, Codable, CaseIterable,
     public var explanation: String {
         switch self {
         case .speed:
-            "Prioritizes decode speed and a lighter context. Repeated local observations refine cache choices."
+            "Prioritizes decode speed and a lighter context. A dense model too big for memory keeps as many layers in memory as fit. Repeated local observations refine cache choices."
         case .balanced:
-            "Balances response latency, memory and context. Larger caches are used when observations support them."
+            "Balances response latency, memory and context. A dense model too big for memory keeps as many layers in memory as fit. Larger caches are used when observations support them."
         case .context:
-            "Uses the longest supported context within the allocation budget, trading weight residency when needed."
+            "Uses the longest context that fits. A dense model too big for memory keeps no layers in memory, so it uses the least memory in short chats and replies more slowly."
         }
     }
 

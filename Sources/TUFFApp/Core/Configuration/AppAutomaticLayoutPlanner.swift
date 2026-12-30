@@ -259,10 +259,20 @@ enum AppAutomaticLayoutPlanner {
         let minimumContext = contextOverride ?? min(streamsDense && DenseResidencyPolicy.readsAhead
                                                         ? catalog.runtimeDefaults.contextTokens : 2_048,
                                                     pool.map { $0.selection.contextTokens }.max()!)
+        // Context is the low-memory choice for a dense model that has to stream
+        // even at a short context: it keeps no layers, whatever saved timings
+        // say about faster plans.
+        let keepsNoLayers = profile == .context && streamsDense && (contextOverride == nil
+            || !candidates(catalog: catalog, descriptor: descriptor, summary: summary, budget: budget,
+                           memoryBytes: device.unifiedMemoryBytes, contextOverride: min(2_048, contextOverride!),
+                           recommendedChunk: defaultChunk).contains {
+                $0.chunk == defaultChunk && $0.denseLayers.count == weights.denseGroupBytes.count
+            })
+        let selectable = keepsNoLayers ? legal.filter { $0.denseLayers.isEmpty } : legal
         // Speed and Balanced first preserve as much dense residency as fits at
         // a useful context. Context may trade residency for a larger window.
         let affordablePool: [Candidate]
-        if cacheDominates || (streamsDense && !DenseResidencyPolicy.readsAhead) {
+        if cacheDominates || keepsNoLayers || (streamsDense && !DenseResidencyPolicy.readsAhead) {
             // Mandatory expert caches and pageable dense layers can thrash when
             // partial residency nearly fills memory. Start with streaming;
             // comparable healthy observations may still select residency.
@@ -306,14 +316,14 @@ enum AppAutomaticLayoutPlanner {
         // The usual pool holds only the qualified cache size, so a step down
         // may have to look at every legal plan.
         let fallback = preferred(affordablePool, steppingDown: ceiling != nil)
-            ?? (ceiling == nil ? nil : preferred(legal, steppingDown: true))
+            ?? (ceiling == nil ? nil : preferred(selectable, steppingDown: true))
             ?? pool.min { $0.selection.peakAllocatedBytes < $1.selection.peakAllocatedBytes }!
         let objective = InferencePlanningObjective(rawValue: profile.rawValue) ?? .balanced
-        guard let selected = try? InferencePlanSelector.select(candidates: legal.map(\.selection),
+        guard let selected = try? InferencePlanSelector.select(candidates: selectable.map(\.selection),
             observations: observations, workloadKey: workloadKey, objective: objective,
             budgetBytes: budget, requiredContextTokens: required, expectedOutputTokens: 128,
             fallbackID: fallback.selection.id),
-              let candidate = legal.first(where: { $0.selection.id == selected.candidate.id }) else { return nil }
+              let candidate = selectable.first(where: { $0.selection.id == selected.candidate.id }) else { return nil }
         let dense = !weights.denseGroupBytes.isEmpty
         return AppAutomaticMemoryPlan(profile: profile, contextTokens: candidate.selection.contextTokens,
             expertCacheSlots: candidate.slots, estimatedWorkingSetBytes: candidate.estimate.peakAllocatedBytes,

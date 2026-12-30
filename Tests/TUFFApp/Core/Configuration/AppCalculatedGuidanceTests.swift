@@ -61,6 +61,44 @@ import TUFFRuntimeDescriptions
             #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes - device.unifiedMemoryBytes / 16)
         }
     }
+    /// Context is the low-memory choice for a dense model larger than memory:
+    /// no layers kept on any Mac that has to stream it, even when saved
+    /// timings favor a plan that keeps some.
+    @Test func contextKeepsNoLayersOfADenseModelLargerThanMemory() throws {
+        let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.qwen38_27B)
+        let summary = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: descriptor))
+        for context in [nil, 8_192] as [Int?] {
+            let observations = [0, 34].flatMap { layers in (0..<3).map { _ in
+                InferencePlanObservation(candidateID: "c8192-e16-d\(layers)-p256", workloadKey: "fixture",
+                    decodeTokens: 16, decodeSeconds: layers == 0 ? 80 : 16, timeToFirstTokenSeconds: 5)
+            } }
+            let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device, profile: .context,
+                layoutSummary: summary, observations: observations, workloadKey: "fixture", contextTokens: context))
+            #expect(plan.residentLayerCount == 0)
+            #expect(plan.residencyMode == .streamed)
+            #expect(plan.contextTokens >= 8_192)
+            #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes)
+        }
+        // The same timings do move Balanced, so they are ones it could use.
+        let balanced = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device, profile: .balanced,
+            layoutSummary: summary, observations: (0..<3).map { _ in
+                InferencePlanObservation(candidateID: "c8192-e16-d34-p256", workloadKey: "fixture",
+                    decodeTokens: 16, decodeSeconds: 16, timeToFirstTokenSeconds: 5)
+            }, workloadKey: "fixture", contextTokens: 8_192))
+        #expect(balanced.residentLayerCount == 34)
+        #expect(balanced.evidence == .observed)
+    }
+    /// A dense model that fits at a short context still trades layers for the
+    /// longest one, and asking for that context by name gives the same plan.
+    @Test func contextStillKeepsLayersOfADenseModelThatFits() throws {
+        let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.gemma4_12B_QAT)
+        let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device,
+            profile: .context, useBundledLayout: true))
+        let named = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device,
+            profile: .context, useBundledLayout: true, contextTokens: plan.contextTokens))
+        #expect(try #require(plan.residentLayerCount) > 0)
+        #expect(named.residentLayerCount == plan.residentLayerCount)
+    }
     /// Saved timings can pick among plans, but no plan that wires layers may
     /// use the room left for other apps.
     @Test func noPlanThatKeepsSomeLayersUsesTheSpareRoom() throws {
