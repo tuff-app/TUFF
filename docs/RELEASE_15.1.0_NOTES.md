@@ -12,8 +12,8 @@
 | Code with Faster replies, 48 tokens | 0.290 tok/s | 1.214 tok/s | 3 |
 | Reading a 918-token prompt | 52.2 s | 19.3 s | 2 |
 
-- It is still a slow model on 16 GB, and it now uses more memory: about 11.6 GB instead of about 4 GB. In some runs macOS moved up to about 2 GB of other apps' memory to swap when the model loaded. Auto leaves 1 GB more free than before for this kind of model, and uses less when the Mac is short of memory.
-- The same change applies to Bonsai 27B and Gemma 4 12B on Macs with 8 GB. I haven't measured those.
+- It is still a slow model on 16 GB, and it now uses more memory. Auto sets aside about 11.6 GB for it instead of 4.1 GB, and the app showed 9.3 GB in use. In some runs macOS moved up to about 2 GB of other apps' memory to swap. Auto leaves an extra 1 GB free for this kind of model, and keeps fewer layers when the Mac is short of memory.
+- The same change applies to Bonsai 27B and Gemma 4 12B on Macs with 8 GB. I haven't tested on one. With the layers Auto would keep there, Gemma 4 12B went from 0.27 to 0.73 tok/s on my 16 GB Mac, in one run of each.
 - `TUFF_DENSE_READAHEAD=off` goes back to the old way.
 
 ## Compatibility
