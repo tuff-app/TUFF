@@ -24,7 +24,7 @@ public enum AppAutomaticMemoryProfile: String, Codable, CaseIterable,
         case .balanced:
             "Balances response latency, memory and context. A dense model too big for memory keeps as many layers in memory as fit. Larger caches are used when observations support them."
         case .context:
-            "Uses the longest context that fits. A dense model too big for memory keeps no layers in memory, so it uses the least memory in short chats and replies more slowly."
+            "Uses the longest context that fits. A dense model too big for memory keeps no layers in memory: short chats use much less memory, and replies are slower. The calculated allocation is for a full chat."
         }
     }
 

@@ -13,7 +13,7 @@
 | Reading a 918-token prompt | 52.2 s | 19.3 s | 2 |
 
 - It is still a slow model on 16 GB, and it now uses more memory. Auto sets aside about 11.6 GB for it instead of 4.1 GB, and the app showed 9.3 GB in use. In some runs macOS moved up to about 2 GB of other apps' memory to swap. Auto leaves an extra 1 GB free for this kind of model, and keeps fewer layers when the Mac is short of memory.
-- If you'd rather have the memory back, pick Context under Settings > Generation > Auto profile. It keeps no layers of a dense model that doesn't fit, like before. In one 6-token run each, Context gave 0.19 tok/s, Balanced 0.61, and 13.8.0 0.12.
+- If you'd rather have the memory back, pick Context under Settings > Generation > Auto profile. It keeps no layers of a dense model that doesn't fit, like before. In the app, a short chat on Context used 1 to 2.2 GB. In one 6-token run each, Context gave 0.19 tok/s, Balanced 0.61, and 13.8.0 0.12. The memory it uses grows with the chat, up to 64K tokens.
 - The same change applies to Bonsai 27B and Gemma 4 12B on Macs with 8 GB, if you bypass TUFF's 16 GB minimum for them. I haven't tested on one. With the layers Auto would keep there, Gemma 4 12B went from 0.27 to 0.73 tok/s on my 16 GB Mac, in one run of each.
 - `TUFF_DENSE_READAHEAD=off` goes back to the old way.
 
