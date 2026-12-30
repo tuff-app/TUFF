@@ -1,16 +1,14 @@
+import Foundation
+
 /// Controlled layer residency. The bounded path keeps global tables and the
-/// given layers resident, and reads each other layer while an earlier one is
-/// computed.
+/// given layers resident, and streams the others.
 public enum DenseResidencyPolicy: Sendable, Equatable, Codable {
     case automatic(weightBudgetBytes: UInt64)
     case resident
     case bounded(residentLayers: Set<Int>)
 
-    /// `count` of a model's layers to keep in memory, spread evenly, so each
-    /// streamed layer is read while the ones between are computed.
-    public static func spreadLayers(_ count: Int, of total: Int) -> Set<Int> {
-        let kept = min(count, total)
-        guard kept > 0 else { return [] }
-        return Set((0..<kept).map { $0 * total / kept })
-    }
+    /// A dense model reads one streamed layer while it computes another, and
+    /// wires the layers it keeps. `TUFF_DENSE_READAHEAD=off` reads them one
+    /// after another into pageable memory and has Auto keep none, as before 15.1.
+    public static let readsAhead = ProcessInfo.processInfo.environment["TUFF_DENSE_READAHEAD"] != "off"
 }

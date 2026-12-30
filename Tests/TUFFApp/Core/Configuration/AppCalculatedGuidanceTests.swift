@@ -47,23 +47,25 @@ import TUFFRuntimeDescriptions
         let kept = try #require(plan.residentLayerCount)
         #expect(kept >= 32 && kept < 48)
         #expect(plan.residencyMode == .partial)
-        #expect(plan.denseResidencyPolicy == .bounded(residentLayers: DenseResidencyPolicy.spreadLayers(kept, of: 64)))
+        #expect(plan.denseResidencyPolicy == .bounded(residentLayers: AppAutomaticLayoutPlanner.spreadLayers(kept, of: 64)))
         #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes)
     }
     /// The default context comes before more layers, and some memory stays free.
     @Test func aStreamedDenseModelKeepsItsDefaultContextAndSomeRoom() throws {
         let catalog = TUFFModelCatalog.qwen38_27B
-        let plan = try #require(AppAutomaticMemoryPlanner.plan(for: AppModelInstallDescriptor(catalog: catalog),
-            on: device, profile: .speed, useBundledLayout: true))
-        #expect(plan.contextTokens == catalog.runtimeDefaults.contextTokens)
-        #expect(plan.residencyMode == .partial)
-        #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes - device.unifiedMemoryBytes / 16)
+        for profile in [AppAutomaticMemoryProfile.speed, .balanced] {
+            let plan = try #require(AppAutomaticMemoryPlanner.plan(for: AppModelInstallDescriptor(catalog: catalog),
+                on: device, profile: profile, useBundledLayout: true))
+            #expect(plan.contextTokens >= catalog.runtimeDefaults.contextTokens)
+            #expect(plan.residencyMode == .partial)
+            #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes - device.unifiedMemoryBytes / 16)
+        }
     }
     @Test func keptLayersAreSpreadEvenly() {
-        #expect(DenseResidencyPolicy.spreadLayers(0, of: 8) == [])
-        #expect(DenseResidencyPolicy.spreadLayers(4, of: 8) == [0, 2, 4, 6])
-        #expect(DenseResidencyPolicy.spreadLayers(9, of: 8) == Set(0..<8))
-        for count in 0...64 { #expect(DenseResidencyPolicy.spreadLayers(count, of: 64).count == count) }
+        #expect(AppAutomaticLayoutPlanner.spreadLayers(0, of: 8) == [])
+        #expect(AppAutomaticLayoutPlanner.spreadLayers(4, of: 8) == [0, 2, 4, 6])
+        #expect(AppAutomaticLayoutPlanner.spreadLayers(9, of: 8) == Set(0..<8))
+        for count in 0...64 { #expect(AppAutomaticLayoutPlanner.spreadLayers(count, of: 64).count == count) }
     }
     @Test func automaticCandidatesIncludeTheQualifiedLargePrefillChunk() throws {
         let descriptor = AppModelInstallDescriptor.gemma4_26B_A4B

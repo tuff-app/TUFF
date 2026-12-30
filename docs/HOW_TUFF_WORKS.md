@@ -128,7 +128,7 @@ These aren't app settings; they exist so changes can be compared.
 | --- | --- |
 | `TUFF_PHASES=1` | Print expert-cache and timing counters. |
 | `TUFF_EXPERT_LOOKAHEAD=off` | Turn off lookahead. |
-| `TUFF_DENSE_READAHEAD=off` | Read streamed layers one after another into pageable memory, as before 15.1. |
+| `TUFF_DENSE_READAHEAD=off` | For dense models larger than memory, read layers one after another and have Auto keep none, as before 15.1. |
 | `TUFF_EARLY_EXPERT_PREFETCH=off` | Run the shared branch and the predicted cached experts only after the router result, as TUFF did up to 13.6.0. |
 | `TUFF_SPECULATIVE=off` | Never turn speculation on automatically (Faster replies and guesses from the chat). An explicit `--speculative` still applies. |
 | `TUFF_EXPERT_LOOKAHEAD=staged` | Experimental: read only the best predicted expert into a spare buffer, used only if the next layer misses it, so the expert cache behaves as with lookahead off. |

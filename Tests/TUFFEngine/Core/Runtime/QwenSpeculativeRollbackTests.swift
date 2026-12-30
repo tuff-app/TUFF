@@ -9,11 +9,11 @@ import Metal
 /// if it had decoded the accepted tokens one at a time.
 @Suite(.serialized) struct QwenSpeculativeRollbackTests {
 
-    private func makeRunner(dense: Bool) throws -> (URL, MetalContext, RealForwardRunner) {
+    private func makeRunner(dense: Bool, residency: DenseResidencyPolicy = .resident) throws -> (URL, MetalContext, RealForwardRunner) {
         let directory = try QwenToySynthetic.write(dense: dense)
         let context = try MetalContext()
         let model = try Model.load(directoryURL: directory, device: context.device,
-            expecting: .qwen36Toy(dense: dense)).withSlotCache()
+            expecting: .qwen36Toy(dense: dense), denseResidency: residency).withSlotCache()
         let runner = try RealForwardRunner(model: model, context: context, maxContext: 64)
         return (directory, context, runner)
     }
@@ -36,8 +36,11 @@ import Metal
         #expect(runner.supportsSpeculativeVerification)
     }
 
-    @Test(arguments: [0, 1, 2, 4]) func partialAcceptContinuesLikeScalarDecode(accepted: Int) async throws {
-        let (directory, context, runner) = try makeRunner(dense: false)
+    /// `streamed` runs a dense model that reads all but one layer as it goes.
+    @Test(arguments: [0, 1, 2, 4], [false, true])
+    func partialAcceptContinuesLikeScalarDecode(accepted: Int, streamed: Bool) async throws {
+        let (directory, context, runner) = try makeRunner(dense: streamed,
+            residency: streamed ? .bounded(residentLayers: [1]) : .resident)
         defer { try? FileManager.default.removeItem(at: directory) }
         let output = try #require(context.device.makeBuffer(length: 1024 * 2,
                                                             options: .storageModeShared))

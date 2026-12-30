@@ -56,7 +56,7 @@ public enum AppAutoPerformanceRecords {
                 volume = "\(info.f_fsid.val.0):\(info.f_fsid.val.1):\(info.f_bsize)"
             }
         }
-        let switches = ["TUFF_CONVERSATION_CACHE_MB", "TUFF_EXPERT_LOOKAHEAD", "TUFF_SHARED_EXPERT_OVERLAP"]
+        let switches = ["TUFF_CONVERSATION_CACHE_MB", "TUFF_EXPERT_LOOKAHEAD", "TUFF_SHARED_EXPERT_OVERLAP", "TUFF_DENSE_READAHEAD"]
             .map { ProcessInfo.processInfo.environment[$0] ?? "default" }.joined(separator: ":")
         // macOS major and minor only: a security patch or a new build of the
         // same release doesn't change GPU or disk speed enough to retune.

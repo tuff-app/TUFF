@@ -490,7 +490,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
             "KeepAlive": false,
             "ProcessType": "Interactive",
             "EnvironmentVariables": ProcessInfo.processInfo.environment.filter {
-                ["TUFF_APPLICATION_SUPPORT_ROOT", "TUFF_ENGINE_CATALOG_PATH"].contains($0.key)
+                ["TUFF_APPLICATION_SUPPORT_ROOT", "TUFF_ENGINE_CATALOG_PATH", "TUFF_DENSE_READAHEAD"].contains($0.key)
             },
         ]
         let propertyListData = try PropertyListSerialization.data(

@@ -98,8 +98,9 @@ final class DenseLayerStorage {
     /// The same plan for a file that stores each layer in one piece: a layer is
     /// one range, copied as it is, page by page. Only aligned reads skip the
     /// file cache, which would push out the layers that stay. A page shared by
-    /// two neighbours is read with both. Nil if layers are interleaved.
-    static func wholeLayers(_ plan: Plan) -> (plan: Plan, spans: [Int: Range<UInt64>])? {
+    /// two neighbours is read with both. Nil if layers are interleaved or one
+    /// does not fit in a buffer.
+    static func wholeLayers(_ plan: Plan, maximumBytes: UInt64) -> (plan: Plan, spans: [Int: Range<UInt64>])? {
         let page = UInt64(getpagesize())
         var spans: [Int: Range<UInt64>] = [:], layers: [Int: [Slice]] = [:], exact: [Range<UInt64>] = []
         for (layer, slices) in plan.layers {
@@ -115,7 +116,14 @@ final class DenseLayerStorage {
         }
         exact.sort { $0.lowerBound < $1.lowerBound }
         guard zip(exact, exact.dropFirst()).allSatisfy({ $0.upperBound <= $1.lowerBound }) else { return nil }
-        return (Plan(layers: layers, stagingBytes: spans.values.map { $0.upperBound - $0.lowerBound }.max() ?? 0), spans)
+        let staging = spans.values.map { $0.upperBound - $0.lowerBound }.max() ?? 0
+        guard staging <= maximumBytes else { return nil }
+        return (Plan(layers: layers, stagingBytes: staging), spans)
+    }
+
+    /// How many staging buffers a plan gets.
+    static func bufferCount(_ plan: Plan, whole: Bool) -> Int {
+        whole ? min(wholeLayerBuffers, plan.layers.count) : 1
     }
 
     init(index: ResidentIndex, residentLayers: Set<Int>, numLayers: Int,
@@ -123,11 +131,11 @@ final class DenseLayerStorage {
         let packed = try Self.makePlan(index: index, residentLayers: residentLayers,
                                        numLayers: numLayers,
                                        maximumBytes: UInt64(device.maxBufferLength))
-        let whole = readsWholeLayers ? Self.wholeLayers(packed) : nil
+        let whole = readsWholeLayers ? Self.wholeLayers(packed, maximumBytes: UInt64(device.maxBufferLength)) : nil
         (plan, spans) = whole ?? (packed, [:])
         guard plan.stagingBytes > 0 else { throw ModelError.residentBufferWrapFailed }
         let layers = plan.layers.keys.sorted(), stagingBytes = Int(plan.stagingBytes)
-        let count = whole != nil ? min(Self.wholeLayerBuffers, layers.count) : 1
+        let count = Self.bufferCount(plan, whole: whole != nil)
         fileSize = index.header.indexSize + index.header.residentSize
         turns = (0..<count).map { first in stride(from: first, to: layers.count, by: count).map { layers[$0] } }
         buffers = try turns.map { _ in

@@ -36,10 +36,23 @@ enum AppAutomaticLayoutPlanner {
             rowAccessTables: weights.rowAccessTables)
     }
 
-    /// Room for streamed layers. One is read while another is computed.
+    /// `count` layers to keep in memory, spread evenly, so each streamed layer
+    /// is read while the ones between are computed.
+    static func spreadLayers(_ count: Int, of total: Int) -> Set<Int> {
+        let kept = min(count, total)
+        return Set((0..<kept).map { $0 * total / kept })
+    }
+
+    /// Whether streamed layers are read ahead: dense models, and DeepSeek.
+    private static func readsAhead(_ summary: ModelWeightLayoutSummary) -> Bool {
+        summary.architectureID == ModelVariant.deepseekV41Flash.rawValue
+            || (summary.layout.expertLayers.isEmpty && DenseResidencyPolicy.readsAhead)
+    }
+
+    /// Room for streamed layers. Reading ahead takes a second buffer.
     static func stagingBytes(_ summary: ModelWeightLayoutSummary, streamed: [UInt64]) -> UInt64 {
         guard let largest = streamed.max() else { return 0 }
-        return max(summary.minimumDenseStagingBytes, largest * UInt64(min(2, streamed.count)))
+        return max(summary.minimumDenseStagingBytes, largest * UInt64(readsAhead(summary) ? min(2, streamed.count) : 1))
     }
 
     static func estimate(catalog: TUFFModelDescriptor, summary: ModelWeightLayoutSummary,
@@ -129,8 +142,8 @@ enum AppAutomaticLayoutPlanner {
                     prefillChunkTokens: chunk, physicalMemory: memoryBytes).prefillScratchBytes
                 for cache in slots {
                     for count in groupCounts {
-                        let layers = weights.expertLayers.isEmpty
-                            ? DenseResidencyPolicy.spreadLayers(count, of: denseOrder.count) : Set(denseOrder.prefix(count))
+                        let layers = weights.expertLayers.isEmpty && DenseResidencyPolicy.readsAhead
+                            ? spreadLayers(count, of: denseOrder.count) : Set(denseOrder.prefix(count))
                         // Whole-page accounting can exceed the compact staged
                         // span. Reserving the larger value is conservative.
                         let staging = stagingBytes(summary,
@@ -233,27 +246,27 @@ enum AppAutomaticLayoutPlanner {
         }
         // Balanced favors a usable conversation snapshot over a few extra
         // projection mappings. A tiny unusable reserve buys no prefix reuse.
-        let pool = profile == .balanced && !reusable.isEmpty ? reusable : initialPool
+        let useful = profile == .balanced && !reusable.isEmpty ? reusable : initialPool
         // A dense model that has to stream keeps its default context before it
         // keeps more layers: a layer is worth a percent or two of speed. The
         // layers it keeps are wired, so other apps also need some room.
         let streamsDense = weights.expertLayers.isEmpty
-            && !pool.contains { $0.denseLayers.count == weights.denseGroupBytes.count }
-        let minimumContext = contextOverride ?? min(streamsDense ? catalog.runtimeDefaults.contextTokens : 2_048,
+            && !useful.contains { $0.denseLayers.count == weights.denseGroupBytes.count }
+        let roomy = streamsDense && DenseResidencyPolicy.readsAhead ? useful.filter {
+            $0.selection.peakAllocatedBytes + device.unifiedMemoryBytes / 16 <= budget
+        } : []
+        let pool = roomy.isEmpty ? useful : roomy
+        let minimumContext = contextOverride ?? min(!roomy.isEmpty ? catalog.runtimeDefaults.contextTokens : 2_048,
                                                     pool.map { $0.selection.contextTokens }.max()!)
-        let retentionBudget = streamsDense ? budget - device.unifiedMemoryBytes / 16 : budget
         // Speed and Balanced first preserve as much dense residency as fits at
         // a useful context. Context may trade residency for a larger window.
         let affordablePool: [Candidate]
-        if cacheDominates {
-            // Mandatory expert caches can thrash when partial residency nearly
-            // fills memory. Start with streaming; comparable healthy
-            // observations may still select residency. A dense model has no
-            // such cache: the layers it keeps are wired and the others bypass
-            // the file cache, so it keeps as many as fit.
+        if cacheDominates || (streamsDense && !DenseResidencyPolicy.readsAhead) {
+            // Mandatory expert caches and pageable dense layers can thrash when
+            // partial residency nearly fills memory. Start with streaming;
+            // comparable healthy observations may still select residency.
             affordablePool = pool.filter { $0.denseLayers.isEmpty }
-        } else if profile != .context, let retained = pool.filter({ $0.selection.contextTokens >= minimumContext
-            && $0.selection.peakAllocatedBytes <= retentionBudget }).map({ $0.denseLayers.count }).max() {
+        } else if profile != .context, let retained = pool.filter({ $0.selection.contextTokens >= minimumContext }).map({ $0.denseLayers.count }).max() {
             affordablePool = pool.filter { $0.denseLayers.count == retained }
         } else { affordablePool = pool }
         let affordable = affordablePool.map { $0.selection.contextTokens }.max() ?? minimumContext

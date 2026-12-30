@@ -429,7 +429,6 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         variant: model.config.variant))
     }
 
-    private let residency: QueueResidency?
     init(model: Model, context: MetalContext, maxContext: Int,
          runtimeConfiguration: RuntimeConfiguration,
          sharedExpertOverlap: SharedExpertOverlapPolicy = .disabled) throws {
@@ -448,7 +447,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             maxContext: maxContext))
         self.model = model
         self.ctx = context
-        self.residency = QueueResidency(model.residentBuffers.residency, on: context.queue)
+        model.residentBuffers.attachResidency(to: context.queue)
         self.cfg = config
         self.maxContext = maxContext
         self.qwenSparseAttention = config.attentionIndexer.isEnabled

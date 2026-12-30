@@ -998,6 +998,7 @@ extension Model {
             // a region with weights the GPU binds.
             splitsRegions: expecting.family == .deepseekV41,
             keepsResident: expecting.family == .deepseekV41,
+            readsAhead: expecting.numExperts == 0 && DenseResidencyPolicy.readsAhead,
             numLayers: expecting.numLayers)
 
         return Model(

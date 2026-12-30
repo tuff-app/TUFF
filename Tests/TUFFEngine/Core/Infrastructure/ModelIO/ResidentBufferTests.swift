@@ -189,6 +189,80 @@ import Darwin
         }
     }
 
+    /// Five layers that share pages with their neighbours, the last one ending
+    /// partway through a page. Layer 2 stays in memory.
+    private func streamedLayers(device: MTLDevice) throws -> (set: ResidentBufferSet, url: URL, size: Int) {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gturbo-streamed-\(UUID().uuidString).bin")
+        let start = 137, layer = 3 * Int(getpagesize()) + 1_001, size = start + 5 * layer
+        try Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 ^ $0 >> 8) }).write(to: url)
+        let entries = (0..<5).map {
+            Self.entry("language_model.model.layers.\($0).w", weights: (UInt64(start + $0 * layer), UInt64(layer)))
+        }
+        let fd = open(url.path, O_RDONLY)
+        defer { close(fd) }
+        let set = try ResidentBufferSet(
+            fileURL: url,
+            index: ResidentIndex(header: ResidentIndexHeader(indexSize: UInt64(start), residentSize: UInt64(5 * layer),
+                                                             entryCount: 5),
+                                 entries: Dictionary(uniqueKeysWithValues: entries.map { ($0.name, $0) })),
+            device: device, fileDescriptor: fd, denseResidency: .bounded(residentLayers: [2]),
+            readsAhead: true, numLayers: 5)
+        return (set, url, size)
+    }
+
+    private func expectLayer(_ layer: Int, in set: ResidentBufferSet, matches file: Data) throws {
+        let view = try set.resolve(tensorName: "language_model.model.layers.\(layer).w")
+        let count = (file.count - 137) / 5, from = 137 + layer * count
+        let bytes = Data(bytes: view.buffer.contents() + Int(view.bufferOffset) + from - Int(view.regionFileOffset),
+                         count: count)
+        #expect(bytes == file[from..<from + bytes.count], "layer \(layer)")
+    }
+
+    @Test func layersReadAheadHoldTheirOwnBytesOnEveryPass() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let (set, url, _) = try streamedLayers(device: device)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try Data(contentsOf: url)
+        #expect(set.streamedProjectionLayers == [0, 1, 3, 4])
+        for _ in 0..<3 {
+            for layer in 0..<5 {
+                set.finishDenseLayer(layer == 0 ? 4 : layer - 1)
+                try set.prepareDenseLayer(layer)
+                try expectLayer(layer, in: set, matches: file)
+            }
+        }
+        // A pass that stopped partway starts again from the first layer.
+        for layer in [0, 1, 0, 1, 2, 3, 0] {
+            try set.prepareDenseLayer(layer)
+            try expectLayer(layer, in: set, matches: file)
+        }
+    }
+
+    @Test func aFailedLayerReadThrowsAndCanBeTriedAgain() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let (set, url, size) = try streamedLayers(device: device)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try Data(contentsOf: url)
+        #expect(truncate(url.path, off_t(size - 2 * Int(getpagesize()))) == 0)
+        #expect(throws: ModelError.self) { try set.prepareDenseLayer(4) }
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.write(contentsOf: file)
+        try handle.close()
+        try set.prepareDenseLayer(4)
+        try expectLayer(4, in: set, matches: file)
+    }
+
+    @Test func runnersOnOneQueueAttachTheWiredWeightsOnce() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let queue = try #require(device.makeCommandQueue())
+        let (set, url, _) = try streamedLayers(device: device)
+        defer { try? FileManager.default.removeItem(at: url) }
+        set.attachResidency(to: queue)
+        set.attachResidency(to: queue)
+        #expect(set.residencyQueueCount == 1)
+    }
+
     @Test func followsCallerSelectedSymlinkToRegularFile() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let directory = FileManager.default.temporaryDirectory

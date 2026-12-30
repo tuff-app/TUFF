@@ -165,12 +165,6 @@ final class ResidentBufferSet {
         return payloadSize <= physicalMemory / splitPayloadMemoryShareDenominator
     }
 
-    /// A model that streams some of its layers wires the ones that stay and
-    /// reads the others whole, two at a time. `TUFF_DENSE_READAHEAD=off` reads
-    /// one after another into pageable memory, as before 15.1.
-    static let keepsStagedWeightsResident =
-        ProcessInfo.processInfo.environment["TUFF_DENSE_READAHEAD"] != "off"
-
     private let denseLayers: DenseLayerStorage?
     var stagesDenseLayers: Bool { denseLayers != nil }
     var denseStagingBytes: UInt64 { denseLayers.map { $0.plan.stagingBytes * UInt64($0.buffers.count) } ?? 0 }
@@ -190,6 +184,7 @@ final class ResidentBufferSet {
          denseResidency: DenseResidencyPolicy = .resident,
          splitsRegions: Bool = false,
          keepsResident: Bool = false,
+         readsAhead: Bool = false,
          numLayers: Int = 0) throws {
         let streamedNames: Set<String>
         let selectedResidency: DenseResidencyPolicy
@@ -218,32 +213,31 @@ final class ResidentBufferSet {
                     }
                     return total
                 }
-                let fixedBytes = try mappedBytes(fixedPlans)
-                var layerBytes: [Int: UInt64] = [:]
-                for (layer, slices) in all.layers {
-                    layerBytes[layer] = try mappedBytes(Self.planRegions(
+                var used = try mappedBytes(fixedPlans)
+                let whole = readsAhead
+                    ? DenseLayerStorage.wholeLayers(all, maximumBytes: UInt64(device.maxBufferLength))?.plan : nil
+                let baseline = used.addingReportingOverflow((whole ?? all).stagingBytes
+                    * UInt64(DenseLayerStorage.bufferCount(all, whole: whole != nil)))
+                guard !baseline.overflow, baseline.partialValue <= budget else {
+                    throw ModelError.indexCorrupt(detail: "weight budget cannot hold global tables and one dense layer")
+                }
+                used = baseline.partialValue
+                var retained: Set<Int> = []
+                // Keep complete layers; the staging allocation remains reserved.
+                // Local tuning can request other subsets through .bounded.
+                for layer in 0..<numLayers {
+                    guard let slices = all.layers[layer] else { continue }
+                    let retainedPlans = try Self.planRegions(
                         entries: slices.compactMap { index.entries[$0.name] },
                         payloadOffset: index.header.indexSize, payloadSize: index.header.residentSize,
-                        maximumLength: 1, hardMaximumLength: UInt64(device.maxBufferLength)))
-                }
-                // Keep complete layers, as many as fit beside the staging
-                // buffers. Local tuning can request other subsets through .bounded.
-                let staging = all.stagingBytes.multipliedReportingOverflow(
-                    by: Self.keepsStagedWeightsResident ? 2 : 1)
-                func fits(_ layers: Set<Int>) -> Bool {
-                    var used = fixedBytes.addingReportingOverflow(staging.partialValue)
-                    guard !staging.overflow, !used.overflow else { return false }
-                    for layer in layers {
-                        used = used.partialValue.addingReportingOverflow(layerBytes[layer] ?? 0)
-                        guard !used.overflow else { return false }
+                        maximumLength: 1, hardMaximumLength: UInt64(device.maxBufferLength))
+                    let bytes = try mappedBytes(retainedPlans)
+                    let total = used.addingReportingOverflow(bytes)
+                    if !total.overflow && total.partialValue <= budget {
+                        retained.insert(layer)
+                        used = total.partialValue
                     }
-                    return used.partialValue <= budget
                 }
-                guard fits([]) else {
-                    throw ModelError.indexCorrupt(detail: "weight budget cannot hold global tables and the streamed layers' buffers")
-                }
-                let retained = (0..<numLayers).reversed().lazy
-                    .map { DenseResidencyPolicy.spreadLayers($0, of: numLayers) }.first(where: fits) ?? []
                 selectedResidency = .bounded(residentLayers: retained)
             }
         } else { selectedResidency = denseResidency }
@@ -261,7 +255,7 @@ final class ResidentBufferSet {
             } else {
                 let storage = try DenseLayerStorage(index: index, residentLayers: layers,
                     numLayers: numLayers, device: device, fileDescriptor: fileDescriptor,
-                    readsWholeLayers: keepsResident || Self.keepsStagedWeightsResident)
+                    readsWholeLayers: keepsResident || readsAhead)
                 denseLayers = storage
                 streamedNames = Set(storage.plan.layers.values.flatMap { $0 }.map(\.name))
             }
@@ -285,7 +279,8 @@ final class ResidentBufferSet {
                 : UInt64(device.maxBufferLength)),
             hardMaximumLength: UInt64(device.maxBufferLength))
 
-        let wires = keepsResident || (denseLayers != nil && Self.keepsStagedWeightsResident)
+        // A model that streams some of its layers wires the ones that stay.
+        let wires = keepsResident || (denseLayers != nil && readsAhead)
         var opened: [ResidentBuffer] = []
         opened.reserveCapacity(plans.count)
         var lookup: [String: Int] = [:]
@@ -319,7 +314,21 @@ final class ResidentBufferSet {
     /// The weights to keep wired. macOS lets go of a set a second or so after
     /// its last use, so a runner attaches it to its command queue.
     let residency: MTLResidencySet?
-    deinit { residency?.endResidency() }
+    private var residencyQueues: [MTLCommandQueue] = []
+    var residencyQueueCount: Int { residencyQueues.count }
+    deinit {
+        guard let residency else { return }
+        for queue in residencyQueues { queue.removeResidencySet(residency) }
+        residency.endResidency()
+    }
+
+    /// Attaches the wired weights to a queue until the weights are released.
+    /// Runners that share the weights can share the queue too.
+    func attachResidency(to queue: MTLCommandQueue) {
+        guard let residency, !residencyQueues.contains(where: { $0 === queue }) else { return }
+        queue.addResidencySet(residency)
+        residencyQueues.append(queue)
+    }
 
     /// Frees the memory of a tensor that nothing will read for a while, and
     /// returns how many bytes that is. 0, and nothing happens, if the weights
@@ -450,16 +459,4 @@ final class ResidentBufferSet {
         appendCurrent()
         return plans
     }
-}
-
-/// Keeps a model's wired weights attached to a runner's command queue for as
-/// long as the runner lives.
-final class QueueResidency {
-    private let set: MTLResidencySet, queue: MTLCommandQueue
-    init?(_ set: MTLResidencySet?, on queue: MTLCommandQueue) {
-        guard let set else { return nil }
-        (self.set, self.queue) = (set, queue)
-        queue.addResidencySet(set)
-    }
-    deinit { queue.removeResidencySet(set) }
 }
