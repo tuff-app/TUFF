@@ -333,6 +333,7 @@ import TUFFInferenceTypes
             let model = makeAppModel(modelDirectory: directory, client: client,
                                      installer: RepackModelInstallerClient(descriptor: descriptor))
             model.autoCalibratesOnFirstLoad = true
+            model.autoCalibrationIsOnBattery = { false }
             model.autoCalibrationLayoutProvider = { _ in summary }
 
             model.loadModel()
@@ -353,6 +354,7 @@ import TUFFInferenceTypes
             let coldModel = makeAppModel(modelDirectory: directory, client: coldClient,
                                          installer: RepackModelInstallerClient(descriptor: descriptor))
             coldModel.autoCalibratesOnFirstLoad = true
+            coldModel.autoCalibrationIsOnBattery = { false }
             coldModel.autoCalibrationLayoutProvider = { _ in summary }
             coldModel.loadModel()
             try await waitForLoadState(coldModel, \.isReady)
@@ -376,6 +378,7 @@ import TUFFInferenceTypes
             let flakyModel = makeAppModel(modelDirectory: directory, client: flakyClient,
                                           installer: RepackModelInstallerClient(descriptor: descriptor))
             flakyModel.autoCalibratesOnFirstLoad = true
+            flakyModel.autoCalibrationIsOnBattery = { false }
             flakyModel.autoCalibrationLayoutProvider = { _ in summary }
             flakyModel.loadModel()
             try await waitForLoadState(flakyModel, \.isReady)
@@ -389,6 +392,7 @@ import TUFFInferenceTypes
             let cancelModel = makeAppModel(modelDirectory: directory, client: slowClient,
                                            installer: RepackModelInstallerClient(descriptor: descriptor))
             cancelModel.autoCalibratesOnFirstLoad = true
+            cancelModel.autoCalibrationIsOnBattery = { false }
             cancelModel.autoCalibrationLayoutProvider = { _ in summary }
             cancelModel.loadModel()
             try await waitForLoadState(cancelModel) {

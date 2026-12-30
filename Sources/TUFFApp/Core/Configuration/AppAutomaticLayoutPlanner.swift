@@ -234,7 +234,14 @@ enum AppAutomaticLayoutPlanner {
         // Balanced favors a usable conversation snapshot over a few extra
         // projection mappings. A tiny unusable reserve buys no prefix reuse.
         let pool = profile == .balanced && !reusable.isEmpty ? reusable : initialPool
-        let minimumContext = contextOverride ?? min(2_048, pool.map { $0.selection.contextTokens }.max()!)
+        // A dense model that has to stream keeps its default context before it
+        // keeps more layers: a layer is worth a percent or two of speed. The
+        // layers it keeps are wired, so other apps also need some room.
+        let streamsDense = weights.expertLayers.isEmpty
+            && !pool.contains { $0.denseLayers.count == weights.denseGroupBytes.count }
+        let minimumContext = contextOverride ?? min(streamsDense ? catalog.runtimeDefaults.contextTokens : 2_048,
+                                                    pool.map { $0.selection.contextTokens }.max()!)
+        let retentionBudget = streamsDense ? budget - device.unifiedMemoryBytes / 16 : budget
         // Speed and Balanced first preserve as much dense residency as fits at
         // a useful context. Context may trade residency for a larger window.
         let affordablePool: [Candidate]
@@ -245,7 +252,8 @@ enum AppAutomaticLayoutPlanner {
             // such cache: the layers it keeps are wired and the others bypass
             // the file cache, so it keeps as many as fit.
             affordablePool = pool.filter { $0.denseLayers.isEmpty }
-        } else if profile != .context, let retained = pool.filter({ $0.selection.contextTokens >= minimumContext }).map({ $0.denseLayers.count }).max() {
+        } else if profile != .context, let retained = pool.filter({ $0.selection.contextTokens >= minimumContext
+            && $0.selection.peakAllocatedBytes <= retentionBudget }).map({ $0.denseLayers.count }).max() {
             affordablePool = pool.filter { $0.denseLayers.count == retained }
         } else { affordablePool = pool }
         let affordable = affordablePool.map { $0.selection.contextTokens }.max() ?? minimumContext

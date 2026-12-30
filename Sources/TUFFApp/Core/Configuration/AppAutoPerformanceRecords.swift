@@ -32,7 +32,7 @@ public enum AppAutoPerformanceRecords {
     /// Bump when a change makes old calibrations wrong, such as new planner
     /// candidates, a different probe, or an engine change that moves the
     /// cache and residency tradeoffs. Every model then calibrates again once.
-    static let calibrationRevision = "auto-v4"
+    static let calibrationRevision = "auto-v5"
 
     /// `engineIdentity` is used only when there is no engine catalog, as in a
     /// development build. With one, the engine family and major version are

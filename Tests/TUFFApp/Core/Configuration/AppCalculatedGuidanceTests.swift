@@ -50,6 +50,15 @@ import TUFFRuntimeDescriptions
         #expect(plan.denseResidencyPolicy == .bounded(residentLayers: DenseResidencyPolicy.spreadLayers(kept, of: 64)))
         #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes)
     }
+    /// The default context comes before more layers, and some memory stays free.
+    @Test func aStreamedDenseModelKeepsItsDefaultContextAndSomeRoom() throws {
+        let catalog = TUFFModelCatalog.qwen38_27B
+        let plan = try #require(AppAutomaticMemoryPlanner.plan(for: AppModelInstallDescriptor(catalog: catalog),
+            on: device, profile: .speed, useBundledLayout: true))
+        #expect(plan.contextTokens == catalog.runtimeDefaults.contextTokens)
+        #expect(plan.residencyMode == .partial)
+        #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes - device.unifiedMemoryBytes / 16)
+    }
     @Test func keptLayersAreSpreadEvenly() {
         #expect(DenseResidencyPolicy.spreadLayers(0, of: 8) == [])
         #expect(DenseResidencyPolicy.spreadLayers(4, of: 8) == [0, 2, 4, 6])

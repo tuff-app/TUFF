@@ -40,9 +40,10 @@ computes each expert as soon as it arrives. The SSD still sets the pace: at
 123 GB table on disk (Engram), a few dozen small reads per token.
 
 Dense models have no routed experts. Auto keeps every projection resident when
-it safely fits. Oversized dense packs can retain selected whole layers and stage
-the remaining layers through one bounded buffer after prior GPU work completes.
-Reading most weights for every token can be very slow. Affine MoE models can also
+it safely fits. A dense model larger than memory keeps as many whole layers as
+fit, spread evenly, and streams the others through two buffers: one layer is read
+while the GPU computes an earlier one. Reading weights for every token is still
+slow. Affine MoE models can also
 stage their attention/shared projections; lookahead is disabled while staging.
 GPT-OSS row-access projections currently remain resident.
 
@@ -127,6 +128,7 @@ These aren't app settings; they exist so changes can be compared.
 | --- | --- |
 | `TUFF_PHASES=1` | Print expert-cache and timing counters. |
 | `TUFF_EXPERT_LOOKAHEAD=off` | Turn off lookahead. |
+| `TUFF_DENSE_READAHEAD=off` | Read streamed layers one after another into pageable memory, as before 15.1. |
 | `TUFF_EARLY_EXPERT_PREFETCH=off` | Run the shared branch and the predicted cached experts only after the router result, as TUFF did up to 13.6.0. |
 | `TUFF_SPECULATIVE=off` | Never turn speculation on automatically (Faster replies and guesses from the chat). An explicit `--speculative` still applies. |
 | `TUFF_EXPERT_LOOKAHEAD=staged` | Experimental: read only the best predicted expert into a spare buffer, used only if the next layer misses it, so the expert cache behaves as with lookahead off. |
