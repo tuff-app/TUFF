@@ -1,0 +1,21 @@
+# TUFF 15.1.0
+
+## Faster dense models that don't fit in memory
+
+- Qwen 3.8 27B is about 4 times faster on a 16 GB Mac, with the same replies.
+- Auto used to keep none of its layers in memory, and the GPU waited while each one was read from the SSD. Now Auto keeps as many layers as fit, 34 of 64 on a 16 GB Mac, and TUFF reads the next layer while the GPU works on the current one.
+- On a 16 GB M2 MacBook Air, compared with 13.8.0 (the last Qwen engine), taking turns, median of every run:
+
+| Qwen 3.8 27B | 13.8.0 | 15.1.0 | Runs each |
+| --- | --- | --- | --- |
+| Plain replies, 12 tokens | 0.138 tok/s | 0.559 tok/s | 3 |
+| Code with Faster replies, 48 tokens | 0.290 tok/s | 1.214 tok/s | 3 |
+| Reading a 918-token prompt | 52.2 s | 19.3 s | 2 |
+
+- It is still a slow model on 16 GB, and it now uses more memory: about 11.6 GB instead of about 4 GB. In some runs macOS moved up to about 2 GB of other apps' memory to swap when the model loaded. Auto leaves 1 GB more free than before for this kind of model, and uses less when the Mac is short of memory.
+- The same change applies to Bonsai 27B and Gemma 4 12B on Macs with 8 GB. I haven't measured those.
+- `TUFF_DENSE_READAHEAD=off` goes back to the old way.
+
+## Compatibility
+
+The Qwen and Gemma engines are updated to 15.1.0, and TUFF downloads the new one the first time you load one of those models. Other models keep the engine they have. Auto tunes dense models again once. Mixture-of-experts models keep their saved tuning. Existing models, chats, and settings are preserved.
