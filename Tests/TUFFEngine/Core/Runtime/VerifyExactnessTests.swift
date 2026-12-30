@@ -50,7 +50,9 @@ import TUFFTestSupport
     private func check(_ path: String?, prefix: Int = 0, maxContext requestedContext: Int = 128) async throws {
         let path = try #require(path)
         let context = try MetalContext()
-        let model = try Model.load(directoryURL: URL(fileURLWithPath: path), device: context.device)
+        // A model too large for this Mac streams the layers that do not fit.
+        let model = try Model.load(directoryURL: URL(fileURLWithPath: path), device: context.device,
+            denseResidency: .automatic(weightBudgetBytes: ProcessInfo.processInfo.physicalMemory / 2))
         // A model with Qwen's attention indexer builds it only for a context
         // past the budget; below the threshold it still keeps the index.
         let indexer = model.config.attentionIndexer
