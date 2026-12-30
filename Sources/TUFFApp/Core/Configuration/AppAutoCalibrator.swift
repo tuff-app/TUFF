@@ -57,9 +57,9 @@ public enum AppAutoCalibrator {
             summary: summary, budget: baseline.safeBudgetBytes,
             memoryBytes: device.unifiedMemoryBytes, contextOverride: baseline.contextTokens,
             recommendedChunk: catalog.recommendedPrefillChunkTokens(on: device))
-        let keepsNoLayers = AppAutomaticLayoutPlanner.keepsNoLayers(catalog: catalog, summary: summary,
-            profile: baseline.profile, budget: baseline.safeBudgetBytes, chunk: baseline.prefillChunkTokens,
-            memoryBytes: device.unifiedMemoryBytes)
+        let keepsNoLayers = baseline.profile == .context && AppAutomaticLayoutPlanner.mustStream(
+            catalog: catalog, summary: summary, budget: baseline.safeBudgetBytes,
+            chunk: baseline.prefillChunkTokens, memoryBytes: device.unifiedMemoryBytes)
         let comparable = all.filter { $0.selection.contextTokens == baseline.contextTokens
             && (!keepsNoLayers || $0.denseLayers.isEmpty)
             && (heavy || $0.estimate.streamedDenseBytesPerToken <= 512 << 20) }

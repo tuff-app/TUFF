@@ -106,6 +106,35 @@ import TUFFRuntimeDescriptions
             #expect(try #require(paged.residentLayerCount) > 0)
         }
     }
+    /// Paging on a plan that keeps three layers leaves room for none, so the
+    /// good timings of a much larger plan must not bring that one back.
+    @Test func theLastPagingStepKeepsNoLayers() throws {
+        let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.qwen38_27B)
+        let good = (0..<3).map { _ in
+            InferencePlanObservation(candidateID: "c8192-e16-d34-p256", workloadKey: "fixture",
+                decodeTokens: 16, decodeSeconds: 16, timeToFirstTokenSeconds: 5)
+        }
+        let paged = InferencePlanObservation(candidateID: "c8192-e16-d3-p256", workloadKey: "fixture",
+            decodeTokens: 16, decodeSeconds: 16, timeToFirstTokenSeconds: 5, swapGrowthBytes: 3 << 30)
+        let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device, profile: .speed,
+            layoutSummary: AppAutomaticMemoryPlanner.predictedLayout(for: descriptor),
+            observations: good + [paged], workloadKey: "fixture"))
+        #expect(plan.residentLayerCount == 0)
+    }
+    /// Timings of a model that fits count the same with and without a named context.
+    @Test func timingsOfADenseModelThatFitsDoNotDependOnNamingTheContext() throws {
+        let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.gemma4_12B_QAT)
+        let summary = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: descriptor))
+        let observations = (0..<3).map { _ in
+            InferencePlanObservation(candidateID: "c204800-e16-d0-p256", workloadKey: "fixture",
+                decodeTokens: 16, decodeSeconds: 16, timeToFirstTokenSeconds: 5)
+        }
+        for context in [nil, 204_800] as [Int?] {
+            let plan = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device, profile: .speed,
+                layoutSummary: summary, observations: observations, workloadKey: "fixture", contextTokens: context))
+            #expect(plan.candidateID == "c204800-e16-d0-p256")
+        }
+    }
     /// A dense model that fits at a short context still trades layers for the
     /// longest one, and asking for that context by name gives the same plan.
     @Test func contextStillKeepsLayersOfADenseModelThatFits() throws {

@@ -89,12 +89,11 @@ enum AppAutomaticLayoutPlanner {
                 hostAndHelperBytes: 1 << 30, transitionReserveBytes: kv.growthOverlapBytes,
                 residentRowsByTable: weights.rowAccessTables.map { _ in 0 }))
     }
-    /// Context is the low-memory choice for a dense model that can't keep all
-    /// its layers even at a short context: it keeps none of them.
-    static func keepsNoLayers(catalog: TUFFModelDescriptor, summary: ModelWeightLayoutSummary,
-                              profile: AppAutomaticMemoryProfile, budget: UInt64, chunk: Int,
-                              memoryBytes: UInt64) -> Bool {
-        guard profile == .context, summary.layout.expertLayers.isEmpty, DenseResidencyPolicy.readsAhead,
+    /// Whether a dense model can't keep all its layers even at a short context.
+    /// Context is the low-memory choice for such a model: it keeps none of them.
+    static func mustStream(catalog: TUFFModelDescriptor, summary: ModelWeightLayoutSummary,
+                           budget: UInt64, chunk: Int, memoryBytes: UInt64) -> Bool {
+        guard summary.layout.expertLayers.isEmpty, DenseResidencyPolicy.readsAhead,
               let whole = estimate(catalog: catalog, summary: summary, context: 2_048,
                   slots: catalog.runtimeDefaults.expertCacheSlots, chunk: chunk, densePolicy: .resident,
                   retainedBytes: 0, memoryBytes: memoryBytes) else { return false }
@@ -270,8 +269,9 @@ enum AppAutomaticLayoutPlanner {
         let minimumContext = contextOverride ?? min(streamsDense && DenseResidencyPolicy.readsAhead
                                                         ? catalog.runtimeDefaults.contextTokens : 2_048,
                                                     pool.map { $0.selection.contextTokens }.max()!)
-        let keepsNoLayers = keepsNoLayers(catalog: catalog, summary: summary, profile: profile, budget: budget,
+        let mustStream = mustStream(catalog: catalog, summary: summary, budget: budget,
             chunk: defaultChunk, memoryBytes: device.unifiedMemoryBytes)
+        let keepsNoLayers = mustStream && profile == .context
         // Speed and Balanced first preserve as much dense residency as fits at
         // a useful context. Context may trade residency for a larger window.
         let affordablePool: [Candidate]
@@ -309,12 +309,13 @@ enum AppAutomaticLayoutPlanner {
         let selectable: [Candidate]
         if keepsNoLayers {
             selectable = legal.filter { $0.denseLayers.isEmpty }
-        } else if streamsDense && DenseResidencyPolicy.readsAhead && profile != .context {
-            let keeping = legal.filter {
-                !$0.denseLayers.isEmpty && $0.selection.contextTokens >= required && belowCeiling($0)
+        } else if mustStream {
+            let healthy = legal.filter {
+                $0.selection.contextTokens >= required && belowCeiling($0)
                     && !InferencePlanSelector.isQuarantined($0.selection.id, observations: observations)
             }
-            selectable = keeping.isEmpty ? legal : keeping
+            let keeping = healthy.filter { !$0.denseLayers.isEmpty }
+            selectable = !keeping.isEmpty ? keeping : healthy.isEmpty ? legal : healthy
         } else { selectable = legal }
         let chunkedPrefillFloor = RuntimeConfiguration.minimumExpertCacheSlotsForChunkedPrefill
         func preferred(_ candidates: [Candidate], steppingDown: Bool = false) -> Candidate? {
