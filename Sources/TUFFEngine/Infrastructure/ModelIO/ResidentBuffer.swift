@@ -188,6 +188,7 @@ final class ResidentBufferSet {
          numLayers: Int = 0) throws {
         let streamedNames: Set<String>
         let selectedResidency: DenseResidencyPolicy
+        var readsWholeLayers = keepsResident || readsAhead
         if case .automatic(let budget) = denseResidency {
             if index.header.residentSize <= budget {
                 selectedResidency = .resident
@@ -218,6 +219,8 @@ final class ResidentBufferSet {
                     ? DenseLayerStorage.wholeLayers(all, maximumBytes: UInt64(device.maxBufferLength))?.plan : nil
                 let baseline = used.addingReportingOverflow((whole ?? all).stagingBytes
                     * UInt64(DenseLayerStorage.bufferCount(all, whole: whole != nil)))
+                // The budget holds the buffers counted here, not more.
+                if readsAhead { readsWholeLayers = whole != nil }
                 guard !baseline.overflow, baseline.partialValue <= budget else {
                     throw ModelError.indexCorrupt(detail: "weight budget cannot hold global tables and one dense layer")
                 }
@@ -255,7 +258,7 @@ final class ResidentBufferSet {
             } else {
                 let storage = try DenseLayerStorage(index: index, residentLayers: layers,
                     numLayers: numLayers, device: device, fileDescriptor: fileDescriptor,
-                    readsWholeLayers: keepsResident || readsAhead)
+                    readsWholeLayers: readsWholeLayers)
                 denseLayers = storage
                 streamedNames = Set(storage.plan.layers.values.flatMap { $0 }.map(\.name))
             }

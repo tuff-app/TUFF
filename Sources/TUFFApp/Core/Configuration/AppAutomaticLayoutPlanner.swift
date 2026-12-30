@@ -142,6 +142,11 @@ enum AppAutomaticLayoutPlanner {
                     prefillChunkTokens: chunk, physicalMemory: memoryBytes).prefillScratchBytes
                 for cache in slots {
                     for count in groupCounts {
+                        // Dense layers kept beside streamed ones are wired, so
+                        // those plans leave some room for other apps.
+                        let wiresSome = weights.expertLayers.isEmpty && DenseResidencyPolicy.readsAhead
+                            && count > 0 && count < denseOrder.count
+                        let limit = wiresSome ? budget - min(budget, memoryBytes / 16) : budget
                         let layers = weights.expertLayers.isEmpty && DenseResidencyPolicy.readsAhead
                             ? spreadLayers(count, of: denseOrder.count) : Set(denseOrder.prefix(count))
                         // Whole-page accounting can exceed the compact staged
@@ -156,10 +161,10 @@ enum AppAutomaticLayoutPlanner {
                             transitionReserveBytes: kv.growthOverlapBytes,
                             residentRowsByTable: weights.rowAccessTables.map { _ in 0 }) }
                         guard let base = try? InferenceMemoryEstimate.calculate(weights: weights,
-                            state: state, allocation: allocation(retained: 0)), base.peakAllocatedBytes <= budget else { continue }
+                            state: state, allocation: allocation(retained: 0)), base.peakAllocatedBytes <= limit else { continue }
                         // Snapshots are expendable. Never force a dense pack to
                         // stream simply to reserve an unused 1 GiB cache.
-                        let availableRetention = UInt64(ConversationRetentionBudget.budget(safeBudgetBytes: budget,
+                        let availableRetention = UInt64(ConversationRetentionBudget.budget(safeBudgetBytes: limit,
                             workingSetBytes: base.peakAllocatedBytes))
                         let minimumRetention = minimumUsefulRetention(config: config, context: context)
                         // A large mandatory expert cache needs breathing room
@@ -246,17 +251,13 @@ enum AppAutomaticLayoutPlanner {
         }
         // Balanced favors a usable conversation snapshot over a few extra
         // projection mappings. A tiny unusable reserve buys no prefix reuse.
-        let useful = profile == .balanced && !reusable.isEmpty ? reusable : initialPool
+        let pool = profile == .balanced && !reusable.isEmpty ? reusable : initialPool
         // A dense model that has to stream keeps its default context before it
-        // keeps more layers: a layer is worth a percent or two of speed. The
-        // layers it keeps are wired, so other apps also need some room.
+        // keeps more layers: a layer is worth a percent or two of speed.
         let streamsDense = weights.expertLayers.isEmpty
-            && !useful.contains { $0.denseLayers.count == weights.denseGroupBytes.count }
-        let roomy = streamsDense && DenseResidencyPolicy.readsAhead ? useful.filter {
-            $0.selection.peakAllocatedBytes + device.unifiedMemoryBytes / 16 <= budget
-        } : []
-        let pool = roomy.isEmpty ? useful : roomy
-        let minimumContext = contextOverride ?? min(!roomy.isEmpty ? catalog.runtimeDefaults.contextTokens : 2_048,
+            && !pool.contains { $0.denseLayers.count == weights.denseGroupBytes.count }
+        let minimumContext = contextOverride ?? min(streamsDense && DenseResidencyPolicy.readsAhead
+                                                        ? catalog.runtimeDefaults.contextTokens : 2_048,
                                                     pool.map { $0.selection.contextTokens }.max()!)
         // Speed and Balanced first preserve as much dense residency as fits at
         // a useful context. Context may trade residency for a larger window.

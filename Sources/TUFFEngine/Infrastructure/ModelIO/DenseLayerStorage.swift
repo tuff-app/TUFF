@@ -98,8 +98,8 @@ final class DenseLayerStorage {
     /// The same plan for a file that stores each layer in one piece: a layer is
     /// one range, copied as it is, page by page. Only aligned reads skip the
     /// file cache, which would push out the layers that stay. A page shared by
-    /// two neighbours is read with both. Nil if layers are interleaved or one
-    /// does not fit in a buffer.
+    /// two neighbours is read with both. Nil if a layer has other tensors
+    /// inside it or does not fit in a buffer.
     static func wholeLayers(_ plan: Plan, maximumBytes: UInt64) -> (plan: Plan, spans: [Int: Range<UInt64>])? {
         let page = UInt64(getpagesize())
         var spans: [Int: Range<UInt64>] = [:], layers: [Int: [Slice]] = [:], exact: [Range<UInt64>] = []
@@ -108,7 +108,13 @@ final class DenseLayerStorage {
                   let end = slices.map({ $0.sourceOffset + $0.size }).max() else { continue }
             let start = first / page * page
             exact.append(first..<end)
-            spans[layer] = start..<((end + page - 1) / page * page)
+            let span = start..<((end + page - 1) / page * page)
+            // No more than mapping the tensors would take, as Auto assumes.
+            let mapped = Dictionary(slices.map { ($0.sourceOffset, $0.size) }, uniquingKeysWith: max).reduce(UInt64(0)) {
+                $0 + ($1.key + $1.value + page - 1) / page * page - $1.key / page * page
+            }
+            guard span.upperBound - span.lowerBound <= mapped else { return nil }
+            spans[layer] = span
             layers[layer] = slices.map {
                 Slice(name: $0.name, sourceOffset: $0.sourceOffset, size: $0.size,
                       destinationOffset: $0.sourceOffset - start)

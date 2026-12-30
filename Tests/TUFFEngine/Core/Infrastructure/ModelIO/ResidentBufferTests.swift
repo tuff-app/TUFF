@@ -239,6 +239,20 @@ import Darwin
         }
     }
 
+    /// Another tensor inside a layer would make the whole-layer read, and both
+    /// buffers, larger than the layer.
+    @Test func aLayerWithOtherTensorsInsideIsNotReadWhole() {
+        let page = UInt64(getpagesize())
+        func plan(_ second: UInt64) -> DenseLayerStorage.Plan {
+            .init(layers: [0: [.init(name: "a", sourceOffset: 100, size: 2 * page, destinationOffset: 0),
+                               .init(name: "b", sourceOffset: second, size: 2 * page, destinationOffset: 2 * page)]],
+                  stagingBytes: 4 * page)
+        }
+        #expect(DenseLayerStorage.wholeLayers(plan(100 + 2 * page), maximumBytes: 1 << 30) != nil)
+        #expect(DenseLayerStorage.wholeLayers(plan(100 + 9 * page), maximumBytes: 1 << 30) == nil)
+        #expect(DenseLayerStorage.wholeLayers(plan(100 + 2 * page), maximumBytes: 4 * page) == nil)
+    }
+
     @Test func aFailedLayerReadThrowsAndCanBeTriedAgain() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let (set, url, size) = try streamedLayers(device: device)

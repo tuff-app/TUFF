@@ -61,6 +61,18 @@ import TUFFRuntimeDescriptions
             #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes - device.unifiedMemoryBytes / 16)
         }
     }
+    /// Saved timings can pick among plans, but no plan that wires layers may
+    /// use the room left for other apps.
+    @Test func noPlanThatKeepsSomeLayersUsesTheSpareRoom() throws {
+        let catalog = TUFFModelCatalog.qwen38_27B
+        let descriptor = AppModelInstallDescriptor(catalog: catalog)
+        let summary = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: descriptor))
+        let budget = device.safeAppMemoryBudgetBytes
+        let partial = AppAutomaticLayoutPlanner.candidates(catalog: catalog, descriptor: descriptor, summary: summary,
+            budget: budget, memoryBytes: device.unifiedMemoryBytes).filter { !$0.denseLayers.isEmpty }
+        #expect(!partial.isEmpty)
+        #expect(partial.allSatisfy { $0.estimate.peakAllocatedBytes <= budget - device.unifiedMemoryBytes / 16 })
+    }
     @Test func keptLayersAreSpreadEvenly() {
         #expect(AppAutomaticLayoutPlanner.spreadLayers(0, of: 8) == [])
         #expect(AppAutomaticLayoutPlanner.spreadLayers(4, of: 8) == [0, 2, 4, 6])
