@@ -79,14 +79,32 @@ import TUFFRuntimeDescriptions
             #expect(plan.contextTokens >= 8_192)
             #expect(plan.estimatedWorkingSetBytes <= plan.safeBudgetBytes)
         }
-        // The same timings do move Balanced, so they are ones it could use.
-        let balanced = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device, profile: .balanced,
-            layoutSummary: summary, observations: (0..<3).map { _ in
-                InferencePlanObservation(candidateID: "c8192-e16-d34-p256", workloadKey: "fixture",
-                    decodeTokens: 16, decodeSeconds: 16, timeToFirstTokenSeconds: 5)
-            }, workloadKey: "fixture", contextTokens: 8_192))
-        #expect(balanced.residentLayerCount == 34)
-        #expect(balanced.evidence == .observed)
+    }
+    /// Three slow answers on Context must not leave Speed and Balanced on its
+    /// zero-layer plan, whether or not they have timings of their own.
+    @Test func contextTimingsDoNotSlowTheOtherProfiles() throws {
+        let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.qwen38_27B)
+        let summary = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: descriptor))
+        func plan(_ profile: AppAutomaticMemoryProfile, _ observations: [InferencePlanObservation]) throws -> AppAutomaticMemoryPlan {
+            try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device, profile: profile,
+                layoutSummary: summary, observations: observations, workloadKey: "fixture"))
+        }
+        let context = try plan(.context, [])
+        let slow = (0..<3).map { _ in
+            InferencePlanObservation(candidateID: context.candidateID!, workloadKey: "fixture",
+                decodeTokens: 16, decodeSeconds: 80, timeToFirstTokenSeconds: 5)
+        }
+        for profile in [AppAutomaticMemoryProfile.speed, .balanced] {
+            let fresh = try plan(profile, [])
+            let after = try plan(profile, slow)
+            #expect(try #require(fresh.residentLayerCount) >= 32)
+            #expect(after.candidateID == fresh.candidateID)
+            // Paging still steps it down.
+            let paged = try plan(profile, slow + [.init(candidateID: fresh.candidateID!, workloadKey: "fixture",
+                decodeTokens: 16, decodeSeconds: 16, timeToFirstTokenSeconds: 5, swapGrowthBytes: 3 << 30)])
+            #expect(paged.estimatedWorkingSetBytes <= fresh.estimatedWorkingSetBytes / 10 * 9)
+            #expect(try #require(paged.residentLayerCount) > 0)
+        }
     }
     /// A dense model that fits at a short context still trades layers for the
     /// longest one, and asking for that context by name gives the same plan.
@@ -138,13 +156,13 @@ import TUFFRuntimeDescriptions
         let descriptor = AppModelInstallDescriptor(catalog: TUFFModelCatalog.qwen38_27B)
         let summary = try #require(AppAutomaticMemoryPlanner.predictedLayout(for: descriptor))
         let observations = (0..<3).map { _ in
-            InferencePlanObservation(candidateID: "c2048-e16-d0-p128", workloadKey: "fixture",
+            InferencePlanObservation(candidateID: "c2048-e16-d1-p128", workloadKey: "fixture",
                 decodeTokens: 16, decodeSeconds: 16, timeToFirstTokenSeconds: 5)
-        } + [.init(candidateID: "c2048-e16-d1-p128", workloadKey: "fixture",
+        } + [.init(candidateID: "c2048-e16-d2-p128", workloadKey: "fixture",
                   decodeTokens: 16, decodeSeconds: 0.1, timeToFirstTokenSeconds: 0.1)]
         let selected = try #require(AppAutomaticMemoryPlanner.plan(for: descriptor, on: device,
             layoutSummary: summary, observations: observations, workloadKey: "fixture", contextTokens: 2_048))
-        #expect(selected.residentLayerCount == 0)
+        #expect(selected.residentLayerCount == 1)
         #expect(selected.evidence == .observed)
     }
 }

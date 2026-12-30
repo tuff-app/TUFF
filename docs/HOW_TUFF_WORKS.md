@@ -43,7 +43,7 @@ Dense models have no routed experts. Auto keeps every projection resident when
 it safely fits. A dense model larger than memory keeps as many whole layers as
 fit, spread evenly, and streams the others through two buffers: one layer is read
 while the GPU computes an earlier one. The Context profile keeps none of the
-layers of such a model, so it uses the least memory. Reading weights for every token is still
+layers of such a model, so it uses the least memory in short chats. Reading weights for every token is still
 slow. Affine MoE models can also
 stage their attention/shared projections; lookahead is disabled while staging.
 GPT-OSS row-access projections currently remain resident.

@@ -89,6 +89,17 @@ enum AppAutomaticLayoutPlanner {
                 hostAndHelperBytes: 1 << 30, transitionReserveBytes: kv.growthOverlapBytes,
                 residentRowsByTable: weights.rowAccessTables.map { _ in 0 }))
     }
+    /// Context is the low-memory choice for a dense model that can't keep all
+    /// its layers even at a short context: it keeps none of them.
+    static func keepsNoLayers(catalog: TUFFModelDescriptor, summary: ModelWeightLayoutSummary,
+                              profile: AppAutomaticMemoryProfile, budget: UInt64, chunk: Int,
+                              memoryBytes: UInt64) -> Bool {
+        guard profile == .context, summary.layout.expertLayers.isEmpty, DenseResidencyPolicy.readsAhead,
+              let whole = estimate(catalog: catalog, summary: summary, context: 2_048,
+                  slots: catalog.runtimeDefaults.expertCacheSlots, chunk: chunk, densePolicy: .resident,
+                  retainedBytes: 0, memoryBytes: memoryBytes) else { return false }
+        return whole.peakAllocatedBytes > budget
+    }
     struct Candidate {
         let selection: InferencePlanCandidate
         let estimate: InferenceMemoryEstimate
@@ -259,16 +270,8 @@ enum AppAutomaticLayoutPlanner {
         let minimumContext = contextOverride ?? min(streamsDense && DenseResidencyPolicy.readsAhead
                                                         ? catalog.runtimeDefaults.contextTokens : 2_048,
                                                     pool.map { $0.selection.contextTokens }.max()!)
-        // Context is the low-memory choice for a dense model that has to stream
-        // even at a short context: it keeps no layers, whatever saved timings
-        // say about faster plans.
-        let keepsNoLayers = profile == .context && streamsDense && (contextOverride == nil
-            || !candidates(catalog: catalog, descriptor: descriptor, summary: summary, budget: budget,
-                           memoryBytes: device.unifiedMemoryBytes, contextOverride: min(2_048, contextOverride!),
-                           recommendedChunk: defaultChunk).contains {
-                $0.chunk == defaultChunk && $0.denseLayers.count == weights.denseGroupBytes.count
-            })
-        let selectable = keepsNoLayers ? legal.filter { $0.denseLayers.isEmpty } : legal
+        let keepsNoLayers = keepsNoLayers(catalog: catalog, summary: summary, profile: profile, budget: budget,
+            chunk: defaultChunk, memoryBytes: device.unifiedMemoryBytes)
         // Speed and Balanced first preserve as much dense residency as fits at
         // a useful context. Context may trade residency for a larger window.
         let affordablePool: [Candidate]
@@ -299,6 +302,20 @@ enum AppAutomaticLayoutPlanner {
         let belowCeiling: (Candidate) -> Bool = { candidate in
             ceiling.map { candidate.selection.peakAllocatedBytes <= $0 } ?? true
         }
+        // Saved timings are shared by the profiles, and a measured plan beats
+        // an unmeasured one. So Context considers no plan that keeps layers,
+        // and Speed and Balanced consider the slow plans that keep none only
+        // when nothing else is left.
+        let selectable: [Candidate]
+        if keepsNoLayers {
+            selectable = legal.filter { $0.denseLayers.isEmpty }
+        } else if streamsDense && DenseResidencyPolicy.readsAhead && profile != .context {
+            let keeping = legal.filter {
+                !$0.denseLayers.isEmpty && $0.selection.contextTokens >= required && belowCeiling($0)
+                    && !InferencePlanSelector.isQuarantined($0.selection.id, observations: observations)
+            }
+            selectable = keeping.isEmpty ? legal : keeping
+        } else { selectable = legal }
         let chunkedPrefillFloor = RuntimeConfiguration.minimumExpertCacheSlotsForChunkedPrefill
         func preferred(_ candidates: [Candidate], steppingDown: Bool = false) -> Candidate? {
             candidates.filter { $0.selection.contextTokens == required && belowCeiling($0) }.sorted {
