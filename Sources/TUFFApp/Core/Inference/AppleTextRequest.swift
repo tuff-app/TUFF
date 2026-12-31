@@ -24,8 +24,8 @@ public enum AppleTextRequest {
                 }
                 instructions.append(text)
             case .user:
-                guard pending == nil else { throw invalid("User and assistant messages must alternate.") }
-                pending = text
+                // User messages in a row are one message, as with every other model.
+                pending = [pending ?? "", text].filter { !$0.isEmpty }.joined(separator: "\n\n")
             case .assistant:
                 guard let prompt = pending else { throw invalid("An assistant reply needs a preceding user message.") }
                 history.append(AppChatTurn(prompt: prompt, response: text))

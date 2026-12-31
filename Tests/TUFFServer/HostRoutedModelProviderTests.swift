@@ -503,10 +503,32 @@ private func post(_ port: Int, _ body: [String: Any], path: String = "/v1/chat/c
         #expect(turn.toolRounds?.first?.results.first?.content == "ok")
     }
 
+    /// opencode's title request, and what agents send when someone stops a
+    /// turn after a tool ran and then writes again.
+    @Test func userMessagesInARowAndAfterToolResultsAreAccepted() throws {
+        let messages: [[String: Any]] = [
+            user("one"), user("two"),
+            ["role": "assistant", "content": NSNull(), "tool_calls": [[
+                "id": "c", "type": "function", "function": ["name": "f", "arguments": "{}"]]]],
+            ["role": "tool", "tool_call_id": "c", "content": "ok"],
+            user("stop"), user("do this instead")]
+        let decoded = try JSONDecoder().decode(OpenAIChatRequest.self, from: try JSONSerialization.data(
+            withJSONObject: ["model": "m", "messages": messages]))
+        let request = try OpenAIRequestValidator.validate(decoded, modelID: "m", dialect: .gemma)
+        let payload = try HostServingTranslation.decodeRequest(
+            request, generationID: UUID(), maxContextTokens: 8_192,
+            runtimeOptions: DecodeRuntimeOptions(), images: [:])
+        #expect(payload.prompt == "stop\n\ndo this instead")
+        #expect(payload.currentRounds == nil && payload.history.count == 1)
+        let turn = payload.history[0]
+        #expect(turn.prompt == "one\n\ntwo" && turn.response.isEmpty)
+        #expect(turn.toolRounds?.first?.results.first?.content == "ok")
+    }
+
     @Test(arguments: [
-        #"[{"role":"user","content":"a"},{"role":"user","content":"b"}]"#,
         #"[{"role":"assistant","content":"a"},{"role":"user","content":"b"}]"#,
         #"[{"role":"user","content":"a"},{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}],"content":null}]"#,
+        #"[{"role":"user","content":"a"},{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}],"content":null},{"role":"user","content":"b"}]"#,
     ])
     func messageShapesTheDecodePathCannotExpressAreRefused(json: String) async throws {
         let messages = try #require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [[String: Any]])

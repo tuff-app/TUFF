@@ -14,9 +14,14 @@ import TUFFInferenceTypes
         #expect(request.history.map(\.response) == ["OK"])
         #expect(request.prompt == "Which color?")
     }
+    @Test func joinsUserMessagesInARow() throws {
+        let request = try AppleTextRequest.make(messages: [
+            .init(role: .user, content: "one"), .init(role: .user, content: "two")],
+            maxNewTokens: 32, temperature: 0)
+        #expect(request.prompt == "one\n\ntwo" && request.history.isEmpty)
+    }
     @Test func refusesUnrepresentableConversations() {
         for messages: [InferenceChatMessage] in [[], [.init(role: .assistant, content: "prefix")],
-            [.init(role: .user, content: "one"), .init(role: .user, content: "two")],
             [.init(role: .user, content: "one"), .init(role: .system, content: "late")]] {
             #expect(throws: AppInferenceError.self) {
                 try AppleTextRequest.make(messages: messages, maxNewTokens: 16, temperature: 0)

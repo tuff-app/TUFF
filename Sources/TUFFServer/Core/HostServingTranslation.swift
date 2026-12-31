@@ -8,9 +8,11 @@ import TUFFInferenceTypes
 /// system prompt, completed turns (user message, tool rounds, assistant
 /// reply), and the current message with its tool rounds. OpenAI messages map
 /// onto that form directly when they alternate the way a real conversation
-/// does. A message list the form cannot express is refused with
-/// `unsupported_value` rather than reshaped into something the model never
-/// saw.
+/// does. Two shapes agents often send are mapped onto it too: user messages in
+/// a row become one user message, and a user message straight after tool
+/// results starts a new turn, as if the assistant had ended its own with
+/// nothing more to say. Anything else the form cannot express is refused with
+/// `unsupported_value`.
 enum HostServingTranslation {
     /// One staged image: where its bytes are, and what they hash to.
     struct ImageSource: Equatable {
@@ -55,6 +57,13 @@ enum HostServingTranslation {
         var open: OpenRound?
     }
 
+    private static func completed(_ turn: OpenTurn, response: String, thinking: String?) -> DecodeChatTurn {
+        DecodeChatTurn(
+            prompt: turn.prompt, response: response, thinking: thinking,
+            images: turn.images.isEmpty ? nil : turn.images,
+            toolRounds: turn.rounds.isEmpty ? nil : turn.rounds)
+    }
+
     /// - Parameter images: The host-readable attachment for each staged image.
     static func decodeRequest(
         _ request: ValidatedChatRequest, generationID: UUID,
@@ -91,11 +100,18 @@ enum HostServingTranslation {
             case .system, .developer:
                 throw unsupported("system or developer guidance must precede the conversation")
             case .user:
-                guard current == nil else {
-                    throw unsupported(
-                        "a user message must be answered by the assistant before the next user message; "
-                            + "consecutive user messages, or a user message directly after tool results, "
-                            + "are not supported")
+                if var turn = current {
+                    guard turn.open == nil else {
+                        throw unsupported("an assistant message with tool calls must be followed by a tool result for each call")
+                    }
+                    if turn.rounds.isEmpty {
+                        turn.prompt = [turn.prompt, message.content ?? ""]
+                            .filter { !$0.isEmpty }.joined(separator: "\n\n")
+                        turn.images += attachments(at: index)
+                        current = turn
+                        break
+                    }
+                    turns.append(completed(turn, response: "", thinking: nil))
                 }
                 current = OpenTurn(prompt: message.content ?? "", images: attachments(at: index))
             case .assistant:
@@ -116,11 +132,8 @@ enum HostServingTranslation {
                     }
                     prefix = message.content ?? ""
                 } else {
-                    turns.append(DecodeChatTurn(
-                        prompt: turn.prompt, response: message.content ?? "",
-                        thinking: message.thinking,
-                        images: turn.images.isEmpty ? nil : turn.images,
-                        toolRounds: turn.rounds.isEmpty ? nil : turn.rounds))
+                    turns.append(completed(turn, response: message.content ?? "",
+                                           thinking: message.thinking))
                     current = nil
                 }
             case .tool:
