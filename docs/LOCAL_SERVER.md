@@ -254,5 +254,7 @@ tokens per second is `completion_tokens / decode`.
 
 ## Agents
 
-[OMP](OMP.md) has a tested setup. Big models can take minutes to read an
-agent's instructions before they answer, so give your client a long timeout.
+There are tested setups for [opencode, Crush, Pi, aider and Qwen
+Code](CODING_AGENTS.md), and for [OMP](OMP.md). Big models can take minutes to
+read an agent's instructions before they answer, so give your client a long
+timeout.
