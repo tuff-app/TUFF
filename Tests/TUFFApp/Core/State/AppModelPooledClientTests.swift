@@ -77,6 +77,7 @@ import Testing
         let finished = try #require(model.conversationStore.conversations.first { $0.id == firstChat })
         #expect(finished.turns.last?.response == "answer one")
         #expect(model.isSelectedConversationRunning, "the selected chat is still answering")
+        #expect(model.lastFinishedAnswer?.conversationID == firstChat, "each answer is reported as it ends")
 
         client.release(directory: second, text: "answer two")
         await waitUntil { !model.isRunning }
@@ -203,12 +204,14 @@ import Testing
         await waitUntil { !model.isRunning }
 
         model.clearOutput()
+        let finished = try #require(model.lastFinishedAnswer)
         model.promptText = "Another chat, please"
         model.run()
         await waitUntil { client.started.count == 3 }
         model.cancel()
         await waitUntil { !model.isRunning }
         #expect(!model.isRunning && client.activeCount == 0)
+        #expect(model.lastFinishedAnswer == finished, "a stopped answer did not finish")
     }
 
     @MainActor

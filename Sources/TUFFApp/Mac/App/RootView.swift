@@ -251,13 +251,16 @@ struct RootView: View {
         }
         // VoiceOver has no other way to know that an answer or a load it is
         // waiting for has ended. Failures speak through their notice.
-        .onChange(of: model.isRunning) { _, running in
-            guard !running, model.error == nil else { return }
-            let edits = model.workspaceEdits.count
-            TUFFAnnouncer.say(edits == 0 ? "Answer finished"
-                : "Answer finished. \(edits) file change\(edits == 1 ? "" : "s") to review.")
+        .onChange(of: model.lastFinishedAnswer?.id) { _, _ in
+            guard let answer = model.lastFinishedAnswer else { return }
+            let edits = answer.proposedEdits
+            let isOpen = answer.conversationID == model.conversationStore.selectedConversationID
+            TUFFAnnouncer.say((isOpen ? "Answer finished" : "Answer finished in \(answer.title)")
+                + (edits == 0 ? "" : ". \(edits) file change\(edits == 1 ? "" : "s") to review."))
         }
-        .onChange(of: model.loadState) { _, state in
+        .onChange(of: model.loadState) { old, state in
+            // Only the end of a load: an unload that fails goes back to ready.
+            guard case .loading = old else { return }
             if state.isReady { TUFFAnnouncer.say("\(model.selectedModelName) loaded") }
             if state.isFailed { TUFFAnnouncer.say("The model could not be loaded") }
         }

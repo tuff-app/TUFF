@@ -93,7 +93,7 @@ private struct WorkspaceEditSection: View {
     private var accessibilityTitle: String {
         var parts = [safePath]
         if edit.isDeletion { parts.append("deletes this file") }
-        if let lines { parts.append(WorkspaceDiffCounts(lines: lines).spoken) }
+        if let lines { parts.append(WorkspaceDiffCounts(edit.changeCounts(in: lines)).spoken) }
         return parts.joined(separator: ", ")
     }
 
@@ -122,7 +122,7 @@ private struct WorkspaceEditSection: View {
                                 .foregroundStyle(TUFFMacTheme.accentTextColor)
                         }
                         if let lines {
-                            WorkspaceDiffCounts(lines: lines)
+                            WorkspaceDiffCounts(edit.changeCounts(in: lines))
                         }
                         Spacer(minLength: 8)
                     }
@@ -158,10 +158,11 @@ private struct WorkspaceEditSection: View {
 }
 
 private struct WorkspaceDiffCounts: View {
-    let lines: [AppWorkspaceEdit.Line]
+    let added: Int
+    let removed: Int
 
-    private var added: Int { lines.count { $0.kind == .added } }
-    private var removed: Int { lines.count { $0.kind == .removed } }
+    init(_ counts: (added: Int, removed: Int)) { (added, removed) = counts }
+
     var spoken: String { "\(added) line\(added == 1 ? "" : "s") added, \(removed) removed" }
 
     var body: some View {

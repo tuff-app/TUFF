@@ -242,6 +242,15 @@ import TUFFTestSupport
         #expect(left == ["draft.txt"])
     }
 
+    /// The shown diff of a deletion stops at 200 lines; its count doesn't.
+    @Test func changeCountsCoverAWholeDeletion() {
+        let long = Array(repeating: "line", count: 1_000).joined(separator: "\n")
+        let deletion = AppWorkspaceEdit(root: "/w", path: "a", original: long, proposed: "", isDeletion: true)
+        #expect(deletion.changeCounts(in: deletion.diff()) == (0, 1_000))
+        let edit = AppWorkspaceEdit(root: "/w", path: "a", original: "one\ntwo", proposed: "one\nthree\nfour")
+        #expect(edit.changeCounts(in: edit.diff()) == (2, 1))
+    }
+
     @Test func fileCapabilitiesAreIndependent() throws {
         let write = AppToolCall(id: "w", name: "write_file", arguments: .object([
             "path": .string("x"), "content": .string("content")]))

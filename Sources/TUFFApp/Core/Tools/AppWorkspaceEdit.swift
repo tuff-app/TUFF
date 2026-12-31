@@ -25,6 +25,13 @@ public struct AppWorkspaceEdit: Identifiable, Sendable {
         public let text: String
     }
 
+    /// Lines this edit adds and removes. The shown diff of a long deletion
+    /// stops early, so its own lines can't be counted for that.
+    public func changeCounts(in lines: [Line]) -> (added: Int, removed: Int) {
+        if isDeletion { return (0, original.map { $0.components(separatedBy: "\n").count } ?? 0) }
+        return (lines.count { $0.kind == .added }, lines.count { $0.kind == .removed })
+    }
+
     public func diff() -> [Line] {
         let before = original.map { $0.components(separatedBy: "\n") } ?? []
         if isDeletion {

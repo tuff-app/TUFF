@@ -1258,6 +1258,9 @@ public final class AppModel {
 
     public var isRunning: Bool { !activeAnswerRuns.isEmpty }
 
+    /// The latest answer to finish in any chat, for telling VoiceOver.
+    public private(set) var lastFinishedAnswer: FinishedAnswer?
+
     /// A run is using the selected model's loaded runtime.
     private var selectedModelIsRunning: Bool {
         activeAnswerRuns.values.contains { $0.modelProfileKey == selectedProviderKey }
@@ -4501,6 +4504,15 @@ public final class AppModel {
         finishTerminalRun()
     }
 
+    /// An answer that ran to its end, not one stopped or failed.
+    public struct FinishedAnswer: Equatable, Sendable {
+        public let id = UUID()
+        public let conversationID: UUID
+        public let title: String
+        /// File changes waiting for review in that chat.
+        public let proposedEdits: Int
+    }
+
     private func finishTerminalRun() {
         guard let conversationID = handlingAnswerConversationID else { return }
         let completedRun = activeAnswerRuns.removeValue(forKey: conversationID)
@@ -4510,6 +4522,13 @@ public final class AppModel {
                 conversationStore.setSubagentStatus(completedRun.terminalSubagentStatus, for: conversationID)
             } else if completedRun.terminalSubagentStatus == .finished {
                 conversationStore.setSidebarState(.done, for: conversationID)
+                #if os(macOS)
+                let edits = workspaceReviews[conversationID]?.edits.count ?? 0
+                #else
+                let edits = 0
+                #endif
+                lastFinishedAnswer = FinishedAnswer(
+                    conversationID: conversationID, title: record.title, proposedEdits: edits)
             }
         }
         runState = activeAnswerRuns.isEmpty ? .idle : .running
