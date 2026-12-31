@@ -7,6 +7,7 @@ import SwiftUI
 public struct RollingText: View {
     let text: String
     var animated: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// When the text last changed, and whether the gap before that change
     /// was long enough to roll. A count that changes faster than once a
     /// second just updates: rolling every few frames read as a blur.
@@ -48,7 +49,7 @@ public struct RollingText: View {
         // Set here so it survives the transcript turning animations off
         // while a run is in progress.
         // Quick enough that a fast count finishes each turn before the next.
-        .animation(animated && isSlow ? .spring(response: 0.3, dampingFraction: 0.88) : nil, value: text)
+        .animation(animated && isSlow && !reduceMotion ? .spring(response: 0.3, dampingFraction: 0.88) : nil, value: text)
         .onChange(of: text) { _, _ in
             let now = Date()
             isSlow = now.timeIntervalSince(lastChange) >= 1

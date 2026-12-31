@@ -91,32 +91,33 @@ public enum TUFFMacTheme {
     public static var accentColor: Color { Color(nsColor: accentNSColor) }
 
     /// The accent for text, icons and outlines: the chosen color, darkened in
-    /// light mode or lightened in dark mode until it reads at 3:1 on the page.
-    /// A pale custom accent otherwise made accent text invisible (white menu
-    /// labels on white rows). Fills keep `accentColor` exactly.
+    /// light mode or lightened in dark mode until it reads at 4.5:1 on the
+    /// page, on cards and on the tiles inside them. A pale custom accent
+    /// otherwise made accent text invisible (white menu labels on white rows).
+    /// Fills keep `accentColor` exactly.
     @MainActor
-    public static var accentTextColor: Color {
-        let accent = accentNSColor
-        return Color(nsColor: NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            var resolved = NSColor.black
-            appearance.performAsCurrentDrawingAppearance {
-                resolved = accent.usingColorSpace(.sRGB) ?? accent
+    public static var accentTextColor: Color { Color(nsColor: textColor(for: accentNSColor)) }
+
+    static func textColor(for accent: NSColor) -> NSColor {
+        NSColor(name: nil) { appearance in
+            func resolve(_ color: NSColor) -> NSColor {
+                var resolved = color
+                appearance.performAsCurrentDrawingAppearance {
+                    resolved = color.usingColorSpace(.sRGB) ?? color
+                }
+                return resolved
             }
-            let page = TUFFDesign.page
-            var pageResolved = NSColor.black
-            appearance.performAsCurrentDrawingAppearance {
-                pageResolved = page.usingColorSpace(.sRGB) ?? page
-            }
-            let target: NSColor = isDark ? .white : .black
-            var color = resolved
+            let original = resolve(accent)
+            let surfaces = [TUFFDesign.page, TUFFDesign.card, TUFFDesign.inset].map(resolve)
+            let target: NSColor = appearance.isDark ? .white : .black
+            var color = original
             var step: CGFloat = 0
-            while TUFFDesign.contrast(color, pageResolved) < 3, step < 1 {
-                step += 0.1
-                color = resolved.blended(withFraction: step, of: target) ?? color
+            while surfaces.contains(where: { TUFFDesign.contrast(color, $0) < 4.5 }), step < 1 {
+                step += 0.05
+                color = original.blended(withFraction: step, of: target) ?? color
             }
             return color
-        })
+        }
     }
 
     /// Text and icons drawn on an accent fill: white, or black when the

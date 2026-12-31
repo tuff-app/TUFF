@@ -64,6 +64,11 @@ public enum TUFFDesign {
     public static let secondaryText = dynamic(light: 0x55555C, dark: 0xADADB4)
     public static let tertiaryText = dynamic(light: 0x5E5E65, dark: 0xA0A0A7)
 
+    /// "Installed" and other finished states. The system green is under 2:1
+    /// on a light card.
+    public static let success = dynamic(light: 0x1E7434, dark: 0x32D74B)
+
+    public static var successColor: Color { Color(nsColor: success) }
     public static var pageColor: Color { Color(nsColor: page) }
     public static var sidebarColor: Color { Color(nsColor: sidebar) }
     public static var cardColor: Color { Color(nsColor: card) }
@@ -71,6 +76,13 @@ public enum TUFFDesign {
     public static var hairlineColor: Color { Color(nsColor: hairline) }
     public static var secondaryTextColor: Color { Color(nsColor: secondaryText) }
     public static var tertiaryTextColor: Color { Color(nsColor: tertiaryText) }
+
+    /// The fine edge of a control or floating surface, much stronger under
+    /// Increase Contrast, where the faint one is not enough to find it by.
+    public static func controlEdge(dark: Bool, contrast: ColorSchemeContrast) -> Color {
+        let strong = contrast == .increased
+        return dark ? .white.opacity(strong ? 0.6 : 0.14) : .black.opacity(strong ? 0.55 : 0.08)
+    }
 
     static func dynamic(light: UInt32, dark: UInt32) -> NSColor {
         NSColor(name: nil) { appearance in
@@ -310,14 +322,13 @@ public struct TUFFRowToggleStyle: ToggleStyle {
     public init() {}
 
     public func makeBody(configuration: Configuration) -> some View {
-        // The visible label is decoration for VoiceOver; the switch carries
-        // the same label, hidden on screen, so it keeps its accessible name.
         HStack(alignment: .center, spacing: TUFFDesign.Space.sm) {
             configuration.label
                 .accessibilityHidden(true)
             Spacer(minLength: TUFFDesign.Space.sm)
+            // The switch is what VoiceOver reads, named by the row's label.
             TUFFSwitch(isOn: configuration.$isOn)
-                .accessibilityLabel(Text("Toggle"))
+                .accessibilityLabel { _ in configuration.label }
         }
     }
 }
@@ -332,9 +343,20 @@ public struct TUFFSwitch: View {
 
     public init(isOn: Binding<Bool>) { _isOn = isOn }
 
+    // A button, so the keyboard can reach it and Space flips it. A tap
+    // gesture on a shape left every switch out of the Tab order.
     public var body: some View {
+        Button { isOn.toggle() } label: { track }
+            .buttonStyle(TUFFSwitchButtonStyle())
+            .onHover { isHovered = $0 }
+            .animation(TUFFMotion.standard, value: isOn)
+            .animation(TUFFMotion.hover, value: isHovered)
+            .accessibilityValue(isOn ? "On" : "Off")
+    }
+
+    private var track: some View {
         let dark = colorScheme == .dark
-        Capsule()
+        return Capsule()
             .fill(isOn ? AnyShapeStyle(TUFFMacTheme.accentColor)
                        : AnyShapeStyle(dark ? Color.white.opacity(0.16) : Color.black.opacity(0.12)))
             .frame(width: 38, height: 22)
@@ -347,13 +369,13 @@ public struct TUFFSwitch: View {
             }
             .opacity(isEnabled ? 1 : 0.45)
             .contentShape(Capsule())
-            .onTapGesture { if isEnabled { isOn.toggle() } }
-            .onHover { isHovered = $0 }
-            .animation(TUFFMotion.standard, value: isOn)
-            .animation(TUFFMotion.hover, value: isHovered)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityValue(isOn ? "On" : "Off")
-            .accessibilityAction { if isEnabled { isOn.toggle() } }
+    }
+}
+
+/// The switch draws its own states; the system styles would dim or tint it.
+private struct TUFFSwitchButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.tuffRevealsFocus()
     }
 }
 
@@ -431,7 +453,8 @@ struct TUFFGlassButtonBody: View {
                        highlighted: lit)
             .overlay(shape.fill(Color.black.opacity(configuration.isPressed ? 0.12 : 0)))
             .contentShape(shape)
-            .scaleEffect(configuration.isPressed ? 0.97 : lit ? 1.03 : 1)
+            .tuffRevealsFocus()
+            .tuffLift(configuration.isPressed ? 0.97 : lit ? 1.03 : 1)
             .animation(TUFFMotion.hover, value: lit)
             .animation(TUFFMotion.hover, value: configuration.isPressed)
             .onHover { isHovered = $0 }
@@ -457,6 +480,7 @@ struct TUFFGlassModifier<S: Shape>: ViewModifier {
     let highlighted: Bool
     let interactive: Bool
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
         let dark = colorScheme == .dark
@@ -470,7 +494,7 @@ struct TUFFGlassModifier<S: Shape>: ViewModifier {
                 if highlighted { shape.fill(dark ? Color.white.opacity(0.07) : Color.black.opacity(0.04)) }
             }
             .overlay {
-                shape.stroke(dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08), lineWidth: 1)
+                shape.stroke(TUFFDesign.controlEdge(dark: dark, contrast: contrast), lineWidth: 1)
                     .allowsHitTesting(false)
             }
     }
@@ -478,6 +502,43 @@ struct TUFFGlassModifier<S: Shape>: ViewModifier {
 
 public extension ButtonStyle where Self == TUFFSecondaryButtonStyle {
     static var tuffSecondary: TUFFSecondaryButtonStyle { TUFFSecondaryButtonStyle() }
+}
+
+// MARK: - Keyboard focus
+
+public extension View {
+    /// Scrolls this control into view when the keyboard moves to it. SwiftUI
+    /// leaves the scroll position alone, so Tab went on to rows below the
+    /// fold with nothing on screen to show where it was. Goes inside the
+    /// button's label or style, where `isFocused` is the button's own.
+    func tuffRevealsFocus() -> some View { modifier(TUFFRevealsFocus()) }
+}
+
+private struct TUFFRevealsFocus: ViewModifier {
+    @Environment(\.isFocused) private var isFocused
+
+    func body(content: Content) -> some View {
+        content.background { if isFocused { FocusRevealer() } }
+    }
+}
+
+private struct FocusRevealer: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { RevealingView() }
+    func updateNSView(_ view: NSView, context: Context) {}
+
+    private final class RevealingView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            guard window != nil else { return }
+            // After this pass has given the view its frame.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                // Clear of the fades at the edges of the scrolling areas.
+                self.scrollToVisible(self.bounds.insetBy(dx: 0, dy: -44))
+            }
+        }
+    }
 }
 
 // MARK: - Disclosure
@@ -507,6 +568,7 @@ public struct TUFFDisclosureGroupStyle: DisclosureGroupStyle {
                 }
                 .frame(minHeight: 24)
                 .contentShape(Rectangle())
+                .tuffRevealsFocus()
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(.isButton)
@@ -547,7 +609,7 @@ public struct TUFFGlassPill: View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius ?? 999, style: .continuous)
         Color.clear
             .tuffGlass(shape, tint: nil, highlighted: isHovered)
-            .scaleEffect(isHovered ? 1.03 : 1)
+            .tuffLift(isHovered ? 1.03 : 1)
             .animation(TUFFMotion.hover, value: isHovered)
     }
 }
@@ -567,13 +629,41 @@ struct TUFFHoverGlass<S: Shape>: ViewModifier {
                         .transition(.opacity)
                 }
             }
-            .scaleEffect(isHovered ? 1.06 : 1)
+            .tuffLift(isHovered ? 1.06 : 1)
             .animation(TUFFMotion.hover, value: isHovered)
             .onHover { isHovered = $0 }
     }
 }
 
+/// A control growing under the pointer or shrinking when pressed. Reduce
+/// Motion keeps it still; its highlight still shows the state.
+private struct TUFFLiftModifier: ViewModifier {
+    let scale: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.scaleEffect(reduceMotion ? 1 : scale)
+    }
+}
+
+/// A view arriving with movement. Reduce Motion keeps only the fade.
+private struct TUFFTransitionModifier: ViewModifier {
+    let transition: AnyTransition
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.transition(reduceMotion ? .opacity : transition)
+    }
+}
+
 public extension View {
+    func tuffLift(_ scale: CGFloat) -> some View {
+        modifier(TUFFLiftModifier(scale: scale))
+    }
+
+    func tuffTransition(_ transition: AnyTransition) -> some View {
+        modifier(TUFFTransitionModifier(transition: transition))
+    }
 
     func tuffHoverGlass() -> some View {
         modifier(TUFFHoverGlass(shape: Circle()))
@@ -633,21 +723,26 @@ public extension View {
     /// beneath shows only faintly, with the glass's fine edge. Plain glass
     /// let the conversation show through clearly enough to clash with the
     /// strip's labels and the typed message.
-    func tuffChrome<S: Shape>(_ shape: S) -> some View {
-        modifier(TUFFChromeModifier(shape: shape))
+    /// `solid` is for chrome that carries sentences and can land on top of
+    /// other sentences, like a notice over the chat.
+    func tuffChrome<S: Shape>(_ shape: S, solid: Bool = false) -> some View {
+        modifier(TUFFChromeModifier(shape: shape, solid: solid))
     }
 }
 
 struct TUFFChromeModifier<S: Shape>: ViewModifier {
     let shape: S
+    var solid = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
-        let dark = colorScheme == .dark
         content
-            .background(TUFFDesign.cardColor.opacity(0.9), in: shape)
+            .background(TUFFDesign.cardColor.opacity(solid || reduceTransparency ? 1 : 0.9), in: shape)
             .overlay {
-                shape.stroke(dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08), lineWidth: 1)
+                shape.stroke(TUFFDesign.controlEdge(dark: colorScheme == .dark, contrast: contrast),
+                             lineWidth: 1)
                     .allowsHitTesting(false)
             }
     }

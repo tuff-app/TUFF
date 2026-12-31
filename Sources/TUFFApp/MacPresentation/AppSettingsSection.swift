@@ -23,7 +23,7 @@ public enum AppSettingsSection: String, CaseIterable, Hashable, Identifiable, Se
         case .general: "switch.2"
         case .models: "memorychip"
         case .search: "magnifyingglass"
-        case .providers: "network"
+        case .providers: "cloud"
         case .advanced: "gearshape.2"
         }
     }
