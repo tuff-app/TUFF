@@ -1021,6 +1021,22 @@ private func post(_ port: Int, _ body: [String: Any], path: String = "/v1/chat/c
         #expect(throws: ServerRequestError.self) { try payload(a, b) }
     }
 
+    /// GPT-OSS writes its reply in a channel that isn't open yet.
+    @Test func aGPTOSSChatCannotEndWithAPartialReply() throws {
+        func payload(_ dialect: ChatDialect, _ messages: [[String: Any]]) throws -> DecodeGenerationRequest {
+            let decoded = try JSONDecoder().decode(OpenAIChatRequest.self, from: try JSONSerialization.data(
+                withJSONObject: ["model": "m", "messages": messages]))
+            return try HostServingTranslation.decodeRequest(
+                try OpenAIRequestValidator.validate(decoded, modelID: "m", dialect: dialect),
+                generationID: UUID(), maxContextTokens: 8_192,
+                runtimeOptions: DecodeRuntimeOptions(), images: [:])
+        }
+        let partial: [[String: Any]] = [user("say"), ["role": "assistant", "content": "Well,"]]
+        #expect(try payload(.chatml, partial).assistantPrefix == "Well,")
+        #expect(try payload(.harmony, [user("say")]).assistantPrefix == nil)
+        #expect(throws: ServerRequestError.self) { try payload(.harmony, partial) }
+    }
+
     /// The renderer for chats with images can't continue a reply, and would
     /// start over without saying so.
     @Test func aChatWithImagesCannotEndWithAPartialReply() throws {

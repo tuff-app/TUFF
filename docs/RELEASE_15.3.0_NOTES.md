@@ -7,7 +7,7 @@ More coding agents work with TUFF's local server, with setup guides I tested on 
 - There are new setup guides for [opencode, Crush, Pi, aider and Qwen Code](https://github.com/tuff-app/TUFF/blob/main/docs/CODING_AGENTS.md). Each one ran a small project's tests, fixed the bug they showed and ran them again, using Gemma 4 26B-A4B on my 16 GB M2.
 - opencode's chat titles work. The server used to refuse two user messages in a row, which is how opencode and Cline start. They are now joined into one message.
 - You can stop an agent after it ran a tool and send something else. The server used to refuse a user message straight after a tool result, so that session was stuck.
-- A chat with images that ends in a partial assistant reply now gets a clear error. The server used to ignore the partial reply and start over.
+- A chat that ends in a partial assistant reply now gets a clear error if it has images or goes to a GPT-OSS model. The server used to ignore the partial reply and start over.
 
 ## Gemma 4 26B
 

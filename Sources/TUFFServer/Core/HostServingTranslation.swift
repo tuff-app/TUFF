@@ -172,11 +172,15 @@ enum HostServingTranslation {
             throw unsupported("an assistant message with tool calls must be followed by a tool result for each call")
         }
 
-        if let prefix, !prefix.isEmpty,
-           !final.images.isEmpty || turns.contains(where: { $0.images?.isEmpty == false }) {
-            // The renderer for chats with images has nowhere to put it, so
-            // the model would start its reply over.
-            throw unsupported("a chat with images cannot end with an assistant message to continue")
+        if let prefix, !prefix.isEmpty {
+            // Neither renderer has anywhere to put it, so the model would
+            // start its reply over. Only GPT-OSS requests carry a date.
+            guard request.harmonyCurrentDate == nil else {
+                throw unsupported("this model cannot continue an assistant message")
+            }
+            guard final.images.isEmpty, turns.allSatisfy({ $0.images?.isEmpty ?? true }) else {
+                throw unsupported("a chat with images cannot end with an assistant message to continue")
+            }
         }
 
         let config = request.generationConfig
