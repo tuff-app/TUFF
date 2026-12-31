@@ -113,7 +113,9 @@ public final class AppModel {
     @ObservationIgnored private var filesSandboxTask: Task<Void, Never>?
     #endif
     public let deviceCapabilities: TUFFDeviceCapabilities
-    private var runsAfterCurrentLoad = false
+    private var runsAfterCurrentLoad = false {
+        didSet { if !runsAfterCurrentLoad { continuationAfterLoad = nil } }
+    }
     private var autoWorkloadKey = "text-cold-short-t0"
     /// Runs the bounded one-time Auto calibration the first time each model
     /// loads on this Mac. Enabled whenever settings persistence is active;
@@ -1599,15 +1601,16 @@ public final class AppModel {
         }
     }
 
-    public var canRun: Bool {
+    public var canRun: Bool { hasComposedInput && canStartRun }
+
+    /// Whether a run could start now if there were something to send.
+    private var canStartRun: Bool {
         if isAppleSelected {
             return selectedAppleAvailability.canGenerate && !isRunning && !loadState.isLoading && !isAddingImages
                 && imageAttachments.isEmpty && conversation.allSatisfy { $0.images.isEmpty && $0.toolRounds.isEmpty }
-                && hasComposedInput
         }
         if isRemoteSelected {
             return selectedRemoteProvider != nil && !isRunning && !loadState.isLoading && !isAddingImages
-                && hasComposedInput
         }
         // Staging copies the files a request will carry. Starting a run while
         // it is in flight sent a request without those images and then landed
@@ -1626,7 +1629,6 @@ public final class AppModel {
             && admissionCompatible && !isAddingImages && isModelAvailable && !loadState.isLoading
             && !isVisionCompanionOperationInProgress
             && !hasStaleLoadedRuntime
-            && hasComposedInput
     }
 
     /// Anything worth sending: typed text, an image, or an attached file.
@@ -3429,8 +3431,15 @@ public final class AppModel {
             error = loadError
         }
         if case .ready = state, runsAfterCurrentLoad {
+            let continuation = continuationAfterLoad
             runsAfterCurrentLoad = false
-            run()
+            guard let continuation else { return run() }
+            // Only the answer Continue was pressed on, in the chat it is in,
+            // and not once something else was typed.
+            if conversationStore.selectedConversationID == continuation.conversationID,
+               conversation.last?.id == continuation.turnID, canStartContinuation {
+                continueAnswer()
+            }
         }
     }
 
@@ -3622,11 +3631,9 @@ public final class AppModel {
         do {
             request = try makeRequest(capabilities: capabilities)
         } catch let appError as AppInferenceError {
-            pendingAssistantPrefix = nil
             error = appError
             return
         } catch {
-            pendingAssistantPrefix = nil
             let appError = AppInferenceError.unknown("\(error)")
             self.error = appError
             return
@@ -4013,9 +4020,10 @@ public final class AppModel {
     /// Only ever offered for the newest message: continuing an older one would
     /// mean rewriting the middle of a conversation the model has already been
     /// shown.
-    public var canContinueLastAnswer: Bool {
-        guard !isSelectedConversationRunning, !loadState.isLoading, isModelAvailable,
-              !hasStaleLoadedRuntime, promptText.isEmpty,
+    public var canContinueLastAnswer: Bool { canStartContinuation && lastRunWasCutOff }
+
+    private var canStartContinuation: Bool {
+        guard canStartRun, !runsAfterCurrentLoad, promptText.isEmpty,
               imageAttachments.isEmpty, documentAttachments.isEmpty,
               supportsAssistantContinuation,
               let last = conversation.last,
@@ -4027,8 +4035,7 @@ public final class AppModel {
         // Continuing replaces the turn and sends only its partial text, so
         // what its tools returned would be gone, and with it the reason an
         // always-allowed MCP tool asks again after web content.
-        guard last.toolRounds.isEmpty, last.sources.isEmpty else { return false }
-        return lastRunWasCutOff
+        return last.toolRounds.isEmpty && last.sources.isEmpty
     }
 
     /// Harmony writes its answer inside a channel the prompt has not opened at
@@ -4052,15 +4059,43 @@ public final class AppModel {
     /// re-asked as a new question, so the model finishes the sentence it was in
     /// rather than starting again.
     public func continueLastAnswer() {
-        guard canContinueLastAnswer, let last = conversation.last else { return }
-        guard editMessage(last) else { return }
-        pendingAssistantPrefix = last.response
-        resendAfterStagingCompletes()
+        guard canContinueLastAnswer else { return }
+        continueAnswer()
     }
 
-    /// Text the next run should treat as the beginning of the answer. Cleared
-    /// as soon as it is spent, so it applies to one run only.
+    /// Takes the last turn out and sends it again with its text as the start
+    /// of the reply. If the run doesn't start here and now, the turn goes back
+    /// and nothing of it is left behind for whatever is sent next.
+    func continueAnswer() {
+        guard let last = conversation.last, let chat = conversationStore.selectedConversation,
+              let saved = chat.turns.last, saved.id == last.id else { return }
+        let previous = (error: error, diagnostics: diagnostics)
+        #if os(macOS)
+        let review = workspaceReviews[chat.id]
+        #endif
+        guard editMessage(last) else { return }
+        pendingAssistantPrefix = last.response
+        submit()
+        guard pendingAssistantPrefix != nil else { return }
+        pendingAssistantPrefix = nil
+        promptText = ""
+        clearDocuments()
+        conversationStore.putBack(saved, in: chat.id)
+        #if os(macOS)
+        workspaceReviews[chat.id] = review
+        #endif
+        diagnostics = previous.diagnostics
+        if error == nil { error = previous.error }
+        if runsAfterCurrentLoad { continuationAfterLoad = (chat.id, last.id) }
+    }
+
+    /// Text the run being started should treat as the beginning of the answer.
+    /// Set only while `continueAnswer` starts that run.
     private var pendingAssistantPrefix: String?
+
+    /// The answer to carry on once the model has loaded. It stays in its chat
+    /// until then.
+    private var continuationAfterLoad: (conversationID: UUID, turnID: UUID)?
 
     // MARK: - System prompt
 

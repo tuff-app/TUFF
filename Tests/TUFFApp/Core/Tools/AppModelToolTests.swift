@@ -225,6 +225,53 @@ import TUFFEngine
         #expect(client.requests.count == 4)
     }
 
+    /// A Continue that can't start must leave the answer where it is, and its
+    /// text must not reach whatever is sent next.
+    @MainActor
+    @Test func aContinueThatCannotStartKeepsTheAnswerAndItsText() async throws {
+        let client = ScriptedInferenceClient([
+            [ToolLoopFixtures.token("A private start"),
+             .finished(ToolLoopFixtures.diagnostics(stop: .maxTokens))],
+            ToolLoopFixtures.answer("Fresh."),
+        ])
+        let model = readyModel(client: client,
+                               transport: FixtureHTTPTransport { _ in .html(DuckDuckGoFixtures.ordinary) })
+        model.promptText = "First"
+        model.run()
+        try await waitUntilIdle(model)
+        let turn = try #require(model.conversation.last)
+        let chat = try #require(model.conversationStore.selectedConversationID)
+        #expect(model.canContinueLastAnswer)
+
+        // Nothing can run while image support downloads.
+        model.visionInstallState = .discarding
+        #expect(!model.canContinueLastAnswer)
+        model.continueLastAnswer()
+        #expect(model.conversation == [turn])
+        model.visionInstallState = .idle
+
+        // The run itself refuses this one, after the button was offered.
+        model.maxNewTokensOverride = 0
+        #expect(model.canContinueLastAnswer)
+        model.continueLastAnswer()
+        #expect(model.error != nil)
+        #expect(model.conversation == [turn])
+        #expect(model.promptText.isEmpty)
+        #expect(model.canContinueLastAnswer)
+        model.maxNewTokensOverride = nil
+        #expect(client.requests.count == 1)
+
+        model.clearOutput()
+        model.promptText = "Unrelated"
+        model.run()
+        try await waitUntilIdle(model)
+        #expect(client.requests.last?.prompt == "Unrelated")
+        #expect(client.requests.last?.assistantPrefix == "")
+        #expect(model.conversation.last?.response == "Fresh.")
+        let saved = try #require(model.conversationStore.conversations.first { $0.id == chat })
+        #expect(saved.turns.map(\.response) == ["A private start"])
+    }
+
     @MainActor
     @Test func offlinePausePreservesIntent() throws {
         let model = readyModel(client: ScriptedInferenceClient([]),

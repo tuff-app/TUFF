@@ -74,6 +74,57 @@ import Testing
         #expect(model.canSubmit)
     }
 
+    /// Continue may have to load the model first. The answer stays in its chat
+    /// until then, and nothing is sent if the user moved on.
+    @MainActor
+    @Test(arguments: ["stay", "new chat", "type", "fail"])
+    func continueWaitsForTheModelWithoutLosingTheAnswer(meanwhile: String) async throws {
+        let directory = try makeCompleteModelInstall("load-then-continue")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let client = MockLifecycleInferenceClient()
+        client.suspendLoads = true
+        let model = makeAppModel(modelDirectory: directory, client: client)
+        model.conversationStore.recordCompletedTurn(
+            AppChatTurn(prompt: "Question", response: "A private start"),
+            attachments: [], modelID: model.selectedProviderKey)
+        let turn = try #require(model.conversation.last)
+        let chat = try #require(model.conversationStore.selectedConversationID)
+
+        // Not loaded stands in for a run that reloads for a larger context.
+        model.continueAnswer()
+        await client.waitForLoadStart()
+        #expect(model.isLoadingForSubmission)
+        #expect(model.conversation == [turn])
+        #expect(model.promptText.isEmpty)
+        switch meanwhile {
+        case "new chat": model.clearOutput()
+        case "type": model.promptText = "Something else"
+        default: break
+        }
+        if meanwhile == "fail" { client.failNextLoad(.modelLoadFailed("synthetic")) } else { client.releaseLoads() }
+        for _ in 0..<200 where model.loadState.isLoading || (meanwhile == "stay" && client.generationCallCount() == 0) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        if meanwhile == "stay" {
+            #expect(client.generationCallCount() == 1)
+            #expect(client.lastGenerationRequest()?.prompt == "Question")
+            #expect(client.lastGenerationRequest()?.assistantPrefix == "A private start")
+            #expect(client.lastGenerationRequest()?.history.isEmpty == true)
+            return
+        }
+        #expect(client.generationCallCount() == 0)
+        let saved = try #require(model.conversationStore.conversations.first { $0.id == chat })
+        #expect(saved.turns.map(\.response) == ["A private start"])
+        if meanwhile == "fail" { try #require(model.canSubmit == false); model.loadModel() }
+        model.promptText = "Unrelated"
+        for _ in 0..<200 where !model.canRun { try? await Task.sleep(for: .milliseconds(5)) }
+        model.submit()
+        for _ in 0..<200 where client.generationCallCount() == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(client.lastGenerationRequest()?.prompt == "Unrelated")
+        #expect(client.lastGenerationRequest()?.assistantPrefix == "")
+    }
+
     @MainActor
     @Test func canLoadModelOnlyFromNotLoadedOrFailed() throws {
         let directory = try makeCompleteModelInstall("can-load")

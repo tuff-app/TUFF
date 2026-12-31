@@ -9,13 +9,14 @@ Security and bug fixes for the tools added in 14.0.0. I'd update if you use MCP 
 - A web page that can't be read now counts as web content too, so an MCP tool you always allow asks again after it.
 - A file path with an unusual character after a slash could follow a link out of the chosen folder. It can't now.
 - Continue is no longer offered for a cut-off answer that used tools. It dropped what the tools had returned, so an MCP tool you always allow could run without asking after the model had read a web page. Send a new message instead.
+- If Continue can't start, the unfinished answer stays where it is. It used to be removed, and its text went out with your next message, even in another chat.
 - The approval card spells out hidden characters and ones that reorder text, so what you read is what runs.
 - If you moved TUFF's data folder to another disk, chat file tools and commands can no longer change it there.
 
 ## MCP
 
 - A call you denied, or one that timed out, isn't tried again in the same answer, by the model or its sub-agents.
-- If you turn off MCP, a server or a tool, or revoke an approval, while its server is restarting, the waiting call doesn't run.
+- If you turn off MCP, a server or a tool, or revoke an approval, while its server is restarting, the waiting call doesn't run. A call you just allowed on its card still runs if you only revoke approvals.
 - Approvals you revoke, and servers and tools you turn off, stay that way after a restart even if the disk was full.
 - `tuff mcp` answers other requests while a chat is running. Cancelling a chat, or closing the app that started it, now stops the model. Before, the chat ran to the end and held up other API requests.
 - `tuff mcp` no longer gives up on a reply after 5 minutes.

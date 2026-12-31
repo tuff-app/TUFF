@@ -475,6 +475,15 @@ public final class AppConversationStore {
         return removed
     }
 
+    /// Undoes a `truncate` that took only this last turn.
+    func putBack(_ turn: AppPersistedChatTurn, in conversationID: UUID) {
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
+              !conversations[index].turns.contains(where: { $0.id == turn.id }) else { return }
+        conversations[index].turns.append(turn)
+        if selectedConversationID == conversationID { restoreSelectedTurns() }
+        persistArchive()
+    }
+
     public func renameConversation(id: UUID, title: String) {
         let cleaned = Self.cleanedTitle(title)
         guard !cleaned.isEmpty,
