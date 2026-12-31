@@ -96,7 +96,10 @@ public enum TUFFMacTheme {
     /// otherwise made accent text invisible (white menu labels on white rows).
     /// Fills keep `accentColor` exactly.
     @MainActor
-    public static var accentTextColor: Color { Color(nsColor: textColor(for: accentNSColor)) }
+    public static var accentTextColor: Color { Color(nsColor: accentTextNSColor) }
+
+    @MainActor
+    public static var accentTextNSColor: NSColor { textColor(for: accentNSColor) }
 
     static func textColor(for accent: NSColor) -> NSColor {
         NSColor(name: nil) { appearance in

@@ -434,6 +434,8 @@ private struct PromptTextEditor: NSViewRepresentable {
         // re-applied here or the message box keeps the size it was made with.
         let font = PromptComposerMetrics.nsFont(scale: fontScale)
         if textView.font != font { textView.font = font }
+        // TUFF's accent, not the Mac's.
+        textView.insertionPointColor = TUFFMacTheme.accentTextNSColor
         textView.onContentHeightChange = { measured in contentHeight = measured }
         textView.canAcceptImages = canAcceptImages
         textView.canAcceptDocuments = canAcceptDocuments
