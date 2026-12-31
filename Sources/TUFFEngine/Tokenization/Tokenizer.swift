@@ -698,14 +698,7 @@ public struct GFTokenizer: @unchecked Sendable {
     /// is a no-op for that dialect.
     public func encode(_ text: String, addBOS: Bool = true) -> [Int32] {
         let base = encodingCache.value(for: TokenizerEncodingCache.textKey(text)) {
-            // A DeepSeek prompt marks where text that spells a control token
-            // has to be cut, so that it stays text.
-            guard dialect == .deepseek, text.unicodeScalars.contains(DeepSeekPrompt.separator) else {
-                return tokenizer.encode(text: text, addSpecialTokens: false).map(Int32.init)
-            }
-            return text.unicodeScalars.split(separator: DeepSeekPrompt.separator).flatMap {
-                tokenizer.encode(text: String($0), addSpecialTokens: false).map(Int32.init)
-            }
+            tokenizer.encode(text: text, addSpecialTokens: false).map(Int32.init)
         }
         guard addBOS, let bosPrefixID else { return base }
         return [bosPrefixID] + base
@@ -778,7 +771,7 @@ public struct GFTokenizer: @unchecked Sendable {
         preserveThinking: Bool,
         reasoningEffort: ModelReasoningEffort? = nil
     ) throws -> String {
-        let messages = Self.mergingLeadingSystemMessages(messages)
+        let messages = ControlText.messages(Self.mergingLeadingSystemMessages(messages), dialect: dialect)
         switch dialect {
         case .gemma:
             return try gemmaChatTemplate(
@@ -839,8 +832,8 @@ public struct GFTokenizer: @unchecked Sendable {
             throw GFTokenizerError.unsupportedForDialect("Harmony prompt rendering")
         }
         return try HarmonyPromptRenderer().render(
-            messages: messages,
-            tools: tools,
+            messages: ControlText.messages(messages, dialect: dialect),
+            tools: ControlText.tools(tools, dialect: dialect),
             reasoningEffort: reasoningEffort,
             currentDate: currentDate,
             modelIdentity: modelIdentity)
@@ -1020,6 +1013,8 @@ public struct GFTokenizer: @unchecked Sendable {
                                preserveThinking: Bool,
                                addGenerationPrompt: Bool = true,
                                reasoningEffort: ModelReasoningEffort? = nil) throws -> [Int32] {
+        let messages = ControlText.messages(messages, dialect: dialect)
+        let tools = ControlText.tools(tools, dialect: dialect)
         if dialect == .flint {
             let prompt = try FlintPrompt.render(messages: messages, tools: tools,
                 preserveThinking: preserveThinking, addGenerationPrompt: addGenerationPrompt)
@@ -1116,7 +1111,8 @@ public struct GFTokenizer: @unchecked Sendable {
         modelVariant: ModelVariant? = nil,
         reasoning: ChatReasoning = .off
     ) -> [Int32] {
-        let content = userContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let content = ControlText.chat(userContent, dialect: dialect)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         switch dialect {
         case .gemma:
             let suffix = Self.gemmaGenerationSuffix(modelVariant: modelVariant,
@@ -1193,7 +1189,8 @@ public struct GFTokenizer: @unchecked Sendable {
             separatedBy: policy.placeholder).count - 1 == expected else {
             throw MultimodalPromptRendererError.reservedImageMarker
         }
-        let content = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let content = ControlText.chat(text, dialect: dialect)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let template: [Int32]
         if openingConversation {
             // The same rendering the text path uses for an empty KV, so the
@@ -1462,15 +1459,16 @@ extension GFTokenizer {
         var renderedIncoming = incomingMessages
         renderedIncoming[cachedMessages.count] = assistant
         let renderer = HarmonyPromptRenderer()
+        let tools = ControlText.tools(tools, dialect: dialect)
         let prefix = encode(
             try renderer.render(
-                messages: cachedMessages + [assistant], tools: tools,
+                messages: ControlText.messages(cachedMessages + [assistant], dialect: dialect), tools: tools,
                 reasoningEffort: reasoningEffort, currentDate: currentDate,
                 addGenerationPrompt: false),
             addBOS: false)
         let full = encode(
             try renderer.render(
-                messages: renderedIncoming, tools: tools,
+                messages: ControlText.messages(renderedIncoming, dialect: dialect), tools: tools,
                 reasoningEffort: reasoningEffort, currentDate: currentDate),
             addBOS: false)
         guard let call = harmonyTokenIDs?.call,

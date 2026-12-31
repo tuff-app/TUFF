@@ -50,10 +50,8 @@ enum InklingPrompt {
     /// markers into its control token wherever it appears, so they are
     /// written out as text instead.
     static func safe(_ text: String) -> String {
-        guard text.contains("<|") else { return text.replacingOccurrences(of: "\0", with: "") }
-        var value = text.replacingOccurrences(of: "\0", with: "")
-        value = value.replacingOccurrences(of: markerPattern, with: "&lt;|$1|&gt;", options: .regularExpression)
-        return value
+        text.replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: markerPattern, with: "&lt;|$1|&gt;", options: .regularExpression)
     }
 
     private static let markerPattern =
@@ -64,8 +62,7 @@ enum InklingPrompt {
     /// string, where its angle brackets are written as escapes, so the JSON
     /// still means what it meant.
     static func safeJSON(_ json: String) -> String {
-        guard json.contains("<|") else { return json }
-        return json.replacingOccurrences(of: markerPattern, with: "\\\\u003c|$1|\\\\u003e",
+        json.replacingOccurrences(of: markerPattern, with: "\\\\u003c|$1|\\\\u003e",
                                          options: .regularExpression)
     }
 

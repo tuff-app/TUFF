@@ -39,17 +39,16 @@ enum DeepSeekPrompt {
     // MARK: Text that is not markup
 
     /// Written into a marker's spelling when it comes from a message, so it
-    /// is encoded as the ordinary text it is. `encode` cuts the prompt there
-    /// and the character itself is never tokenized. It is a Unicode
-    /// noncharacter, which text has no use for.
-    static let separator = Unicode.Scalar(0xFDD0 as UInt32)!
+    /// is encoded as the ordinary text it is.
+    static let separator = ControlText.separator
 
     /// Each cut falls where the tokenizer's own pattern already splits the
     /// text, so the tokens are the ones it would give with no such marker.
     static func safe(_ text: String) -> String {
         var value = text
         if value.unicodeScalars.contains(separator) { value.unicodeScalars.removeAll { $0 == separator } }
-        guard value.contains("｜") || value.contains("<") else { return value }
+        // By scalar: a character that joins the one after it hides it from `contains`.
+        guard value.unicodeScalars.contains(where: { $0 == "｜" || $0 == "<" }) else { return value }
         for (pattern, replacement) in [
             ("(<[｜|][/▁]?)(?=\\p{L})", "$1\(separator)"),
             ("｜(?=DSML｜)", "｜\(separator)"),

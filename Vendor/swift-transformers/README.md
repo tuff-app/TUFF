@@ -44,7 +44,13 @@ newline in a pattern as its escape. Foundation took the pair as a single
 character, so `[\r\n]*` with real line breaks matched neither, and DeepSeek
 V4.1 encoded every blank line differently from the reference.
 
+One change is for safety. **U+FDD0 marks a cut.** `encode` in
+`Sources/Tokenizers/Tokenizer.swift` tokenizes the text on each side of that
+noncharacter separately and drops it. `ControlText` in TUFFEngine writes it
+into a special token's spelling when that spelling came from a message, so a
+web page can't write a real turn marker.
+
 To update, copy the new release's `Sources/Hub`, `Sources/Tokenizers` and
 `Package@swift-6.1.swift` over this directory, trim the manifest the same way,
-then reapply the five changes. Check them by encoding every vocabulary entry
+then reapply the six changes. Check them by encoding every vocabulary entry
 of each installed tokenizer with both versions and comparing.

@@ -640,7 +640,13 @@ public class PreTrainedTokenizer: @unchecked Sendable, Tokenizer {
     ///   - addSpecialTokens: Whether to add special tokens during post-processing
     /// - Returns: An array of token IDs
     public func encode(text: String, addSpecialTokens: Bool = true) -> [Int] {
-        postProcess(tokenize(text: text), addSpecialTokens: addSpecialTokens).map { model.convertTokenToId($0)! }
+        // TUFF: U+FDD0 marks a cut. Each side is tokenized on its own, so a
+        // special token's spelling with one inside stays ordinary text.
+        let cut = Unicode.Scalar(0xFDD0 as UInt32)!
+        let tokens = text.unicodeScalars.contains(cut)
+            ? text.unicodeScalars.split(separator: cut).flatMap { tokenize(text: String($0)) }
+            : tokenize(text: text)
+        return postProcess(tokens, addSpecialTokens: addSpecialTokens).map { model.convertTokenToId($0)! }
     }
 
     /// Encodes input text into token IDs with special tokens included by default.
