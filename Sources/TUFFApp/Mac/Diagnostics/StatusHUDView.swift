@@ -5,6 +5,7 @@ import SwiftUI
 struct StatusHUDView: View {
     let model: AppModel
     @Environment(\.windowSidebarIsHidden) private var sidebarIsHidden
+    @Environment(\.windowIsFullScreen) private var isFullScreen
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var ejectTaps = 0
     private let noticeCenter = TUFFNoticeCenter.shared
@@ -19,9 +20,14 @@ struct StatusHUDView: View {
     /// lights that holds the sidebar toggle and the strip.
     static let collapsedTop: CGFloat = 40
     /// Fixed clearance keeps the first message still when the sidebar moves.
-    static let topClearance = collapsedTop + stripHeight
-    /// Where the strip's top edge sits.
-    static func top(collapsed: Bool) -> CGFloat { collapsed ? collapsedTop : contentInset }
+    static func topClearance(fullScreen: Bool) -> CGFloat {
+        top(collapsed: true, fullScreen: fullScreen) + stripHeight
+    }
+    /// Where the strip's top edge sits. Full screen has no traffic lights to
+    /// drop below.
+    static func top(collapsed: Bool, fullScreen: Bool) -> CGFloat {
+        collapsed && !fullScreen ? collapsedTop : contentInset
+    }
 
     var body: some View {
         let collapsed = sidebarIsHidden
@@ -29,7 +35,7 @@ struct StatusHUDView: View {
             // Same height whether or not the sidebar is shown. Collapsed, it
             // only moves right to make room for the small sidebar toggle,
             // centred beside it.
-            .padding(.top, Self.top(collapsed: collapsed))
+            .padding(.top, Self.top(collapsed: collapsed, fullScreen: isFullScreen))
             .padding(.leading, collapsed
                      ? Self.contentInset + SidebarHeaderButtons.collapsedPairWidth + 10
                      : Self.contentInset)

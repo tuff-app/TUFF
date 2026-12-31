@@ -18,6 +18,7 @@ struct OutputPaneView: View {
     /// transcript; the last message scrolls clear of it.
     var bottomInset: CGFloat = 0
     @Environment(\.appFontScale) private var fontScale
+    @Environment(\.windowIsFullScreen) private var isFullScreen
     /// True while the view should keep itself at the newest message. Set by the
     /// reader arriving at the bottom and cleared by the reader leaving it, so
     /// following the answer never fights someone reading back.
@@ -89,7 +90,7 @@ struct OutputPaneView: View {
                 .padding(.vertical, 22)
                 // Reserve the first row inside the scrollable content so later
                 // messages slide behind the floating header without clipping.
-                .padding(.top, model.hasOutputTranscript ? StatusHUDView.topClearance : 0)
+                .padding(.top, model.hasOutputTranscript ? StatusHUDView.topClearance(fullScreen: isFullScreen) : 0)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)

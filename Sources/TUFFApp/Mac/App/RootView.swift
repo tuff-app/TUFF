@@ -10,6 +10,10 @@ extension EnvironmentValues {
     /// over the detail pane and its top chrome must leave room for them.
     @Entry var windowSidebarIsHidden = false
 
+    /// True in full screen, where there are no traffic lights to leave room
+    /// for and no desktop to show through the window.
+    @Entry var windowIsFullScreen = false
+
     /// True for a page shown as a tab of Settings: the Settings header is
     /// already above it, so it drops its own title and top margin.
     @Entry var workspaceEmbedded = false
@@ -58,6 +62,7 @@ struct RootView: View {
     /// undo, so one stray click in a context menu used to lose a chat.
     @State private var deletionTarget: AppConversationRecord?
     @State private var sidebarIsHidden = false
+    @State private var isFullScreen = false
     @State private var footerHovered = false
     @State private var chatSearchText = ""
     @State private var expandedGroups: Set<AppConversationSidebarState> = Self.loadExpandedGroups()
@@ -92,11 +97,10 @@ struct RootView: View {
             TUFFAccentThemeStore.shared.update(
                 mode: model.accentColorMode, customHex: model.customAccentColorHex)
         }
-        // No full screen. There macOS lays the window out its own way: the
-        // toolbar becomes a band that slides in over the status strip, and
-        // the sidebar panel loses its inset and its corners. The green
-        // button fills the screen with the window instead.
-        .windowFullScreenBehavior(.disabled)
+        // In full screen the empty title bar would stay as a band across the
+        // top. It comes down with the menu bar instead.
+        .windowToolbarFullScreenVisibility(.onHover)
+        .environment(\.windowIsFullScreen, isFullScreen)
         #if DEBUG
         // Debug builds only: `TUFF_DEBUG_SIDEBAR=hidden` opens with the
         // sidebar collapsed, for checking that layout without driving the UI.
@@ -288,7 +292,7 @@ struct RootView: View {
     /// the toolbar and content regions differently.
     private var windowSurface: some View {
         Group {
-            if navigation.destination != .chat || reduceTransparency || model.windowTransparency == 0 {
+            if navigation.destination != .chat || reduceTransparency || isFullScreen || model.windowTransparency == 0 {
                 TUFFDesign.pageColor
             } else {
                 ZStack {
@@ -341,6 +345,7 @@ struct RootView: View {
         .overlay(alignment: .topLeading) {
             SidebarHeaderButtons(
                 collapsed: sidebarIsHidden,
+                isFullScreen: isFullScreen,
                 besideStrip: navigation.destination == .chat,
                 sidebarWidth: AppWindowLayout.sidebarIdealWidth * zoom,
                 settingsActive: navigation.destination != .chat,
@@ -353,7 +358,7 @@ struct RootView: View {
         }
         .environment(\.controlActiveState, .active)
         .animation(reduceMotion ? nil : TUFFMotion.sidebar, value: sidebarIsHidden)
-        .background(WindowChromeConfiguration())
+        .background(WindowChromeConfiguration(isFullScreen: $isFullScreen))
         .toolbar { InvisibleToolbarItem() }
         .toolbarBackground(.hidden, for: .windowToolbar)
     }
@@ -395,7 +400,10 @@ struct RootView: View {
         let hasAnyMatch = !doneSection.isEmpty || !workingSection.isEmpty || !settledSection.isEmpty
         return VStack(spacing: 0) {
             VStack(spacing: 8) {
-                brandHeader.padding(.top, sidebarOuterInset + 44)
+                // In full screen the brand takes the traffic lights' place,
+                // level with the buttons.
+                brandHeader.padding(.top, isFullScreen ? SidebarHeaderButtons.fullScreenBrandTop
+                                    : sidebarOuterInset + 44)
                 sidebarTopBar
                     .padding(.horizontal, SidebarMetrics.edgeInset)
                     .padding(.bottom, 6)
@@ -1183,10 +1191,27 @@ private struct SidebarDestinationRow: View {
 /// Keep the native window frame and its controls. Only the toolbar backing
 /// is hidden; the page's background continues through the title bar.
 struct WindowChromeConfiguration: NSViewRepresentable {
-    func makeNSView(context: Context) -> ChromeView { ChromeView() }
+    @Binding var isFullScreen: Bool
+
+    func makeNSView(context: Context) -> ChromeView {
+        let view = ChromeView()
+        view.fullScreenChanged = { isFullScreen = $0 }
+        return view
+    }
     func updateNSView(_ view: ChromeView, context: Context) {}
 
     final class ChromeView: NSView {
+        var fullScreenChanged: (Bool) -> Void = { _ in }
+        private var escapeMonitor: Any?
+        private var settleTask: Task<Void, Never>?
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            NotificationCenter.default.removeObserver(self)
+            settleTask?.cancel()
+            offersEscapeToButtons(false)
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard let window else { return }
@@ -1197,6 +1222,79 @@ struct WindowChromeConfiguration: NSViewRepresentable {
             window.toolbarStyle = .unified
             window.isOpaque = false
             window.backgroundColor = .clear
+            // As a change starts, so the window grows and shrinks already laid
+            // out for where it is going, and again once it has ended.
+            for (name, action) in [
+                (NSWindow.willEnterFullScreenNotification, #selector(entersFullScreen)),
+                (NSWindow.willExitFullScreenNotification, #selector(leavesFullScreen)),
+                (NSWindow.didEnterFullScreenNotification, #selector(settle)),
+                (NSWindow.didExitFullScreenNotification, #selector(settle)),
+            ] {
+                NotificationCenter.default.addObserver(self, selector: action, name: name, object: window)
+            }
+            settleLater(after: .zero)
+        }
+
+        // The toolbar is empty and only gives the title bar its height. In
+        // full screen that would come down over the status strip.
+        @objc private func entersFullScreen() {
+            window?.toolbar?.isVisible = false
+            fullScreenChanged(true)
+            settleLater(after: .seconds(3))
+        }
+
+        // The toolbar can only come back once the change is over, and the
+        // window buttons move down with it. They stay out of sight until then
+        // and fade in where they belong.
+        @objc private func leavesFullScreen() {
+            windowButtons.forEach { $0.alphaValue = 0 }
+            fullScreenChanged(false)
+            settleLater(after: .seconds(3))
+        }
+
+        /// Matches everything to where the window really is. Only the window's
+        /// delegate, which SwiftUI owns, hears about a change that failed, so
+        /// this also runs a while after each one starts.
+        private func settleLater(after delay: Duration) {
+            settleTask?.cancel()
+            settleTask = Task { [weak self] in
+                try? await Task.sleep(for: delay)
+                if !Task.isCancelled { self?.settle() }
+            }
+        }
+
+        @objc private func settle() {
+            guard let window else { return }
+            settleTask?.cancel()
+            let isFullScreen = window.styleMask.contains(.fullScreen)
+            window.toolbar?.isVisible = !isFullScreen
+            offersEscapeToButtons(isFullScreen)
+            fullScreenChanged(isFullScreen)
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
+                windowButtons.forEach { $0.animator().alphaValue = 1 }
+            }
+        }
+
+        /// Escape leaves full screen before any button sees it, so it left a
+        /// reply running. Offer it to Stop and Cancel buttons first.
+        private func offersEscapeToButtons(_ offers: Bool) {
+            guard offers else {
+                escapeMonitor.map(NSEvent.removeMonitor)
+                escapeMonitor = nil
+                return
+            }
+            guard escapeMonitor == nil else { return }
+            escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard event.keyCode == 53, let window = self?.window, event.window === window,
+                      (window.firstResponder as? NSTextView)?.hasMarkedText() != true,
+                      window.contentView?.performKeyEquivalent(with: event) == true else { return event }
+                return nil
+            }
+        }
+
+        private var windowButtons: [NSButton] {
+            [.closeButton, .miniaturizeButton, .zoomButton].compactMap { window?.standardWindowButton($0) }
         }
     }
 }
@@ -1257,6 +1355,7 @@ private struct ChatWorkspaceView: View {
     let openModels: () -> Void
     @State private var conversationChromeHeight: CGFloat = 0
     @Environment(\.windowSidebarIsHidden) private var sidebarIsHidden
+    @Environment(\.windowIsFullScreen) private var isFullScreen
     @State private var transcriptWidth: CGFloat = 0
     @State private var frozenTranscriptWidth: CGFloat?
     /// The message box's latest height while the sidebar slides, applied
@@ -1295,7 +1394,7 @@ private struct ChatWorkspaceView: View {
         Group {
             if model.requiresModelInstallation {
                 ModelInstallView(model: model)
-                    .padding(.top, StatusHUDView.topClearance)
+                    .padding(.top, StatusHUDView.topClearance(fullScreen: isFullScreen))
             } else {
                 conversationView
             }
@@ -1314,7 +1413,7 @@ private struct ChatWorkspaceView: View {
                         // floating status strip, so no text peeks behind it.
                         .mask(alignment: .top) {
                             VStack(spacing: 0) {
-                                Color.clear.frame(height: StatusHUDView.top(collapsed: sidebarIsHidden) + StatusHUDView.stripHeight)
+                                Color.clear.frame(height: StatusHUDView.top(collapsed: sidebarIsHidden, fullScreen: isFullScreen) + StatusHUDView.stripHeight)
                                 LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
                                     .frame(height: 56)
                                 Color.black
@@ -1327,7 +1426,7 @@ private struct ChatWorkspaceView: View {
                         .transition(.opacity)
                 } else if conversationChromeHeight > 0 {
                     OutputPaneView(model: model)
-                        .padding(.top, StatusHUDView.topClearance)
+                        .padding(.top, StatusHUDView.topClearance(fullScreen: isFullScreen))
                         .frame(height: max(0, geometry.size.height - conversationChromeHeight))
                         .frame(maxHeight: .infinity, alignment: .top)
                         .transition(.opacity)
@@ -1642,6 +1741,7 @@ private struct InvisibleToolbarItem: ToolbarContent {
 /// toggle in matching glass circle style.
 struct SidebarHeaderButtons: View {
     let collapsed: Bool
+    let isFullScreen: Bool
     let besideStrip: Bool
     let sidebarWidth: CGFloat
     let settingsActive: Bool
@@ -1654,6 +1754,9 @@ struct SidebarHeaderButtons: View {
     static let panelInset = AppWindowLayout.sidebarPanelInset
     private static let titlebarInset: CGFloat = 23.5
     static let openSize: CGFloat = 30
+    /// Lines the 32 pt brand mark, which has 10 pt above it, up with the
+    /// buttons' centre.
+    static let fullScreenBrandTop = panelInset + titlebarInset - 32 / 2 - 10
     static let collapsedSize = StatusHUDView.stripHeight
     static let spacing: CGFloat = 6
     static let collapsedPairWidth = collapsedSize * 2 + spacing
@@ -1703,9 +1806,9 @@ struct SidebarHeaderButtons: View {
             .accessibilityLabel(collapsed ? "Show sidebar" : "Hide sidebar")
         }
         .padding(.top, collapsed && besideStrip
-                  ? StatusHUDView.collapsedTop + (StatusHUDView.stripHeight - size) / 2
+                  ? StatusHUDView.top(collapsed: true, fullScreen: isFullScreen) + (StatusHUDView.stripHeight - size) / 2
                   : openY)
-        .padding(.leading, collapsed ? (besideStrip ? StatusHUDView.contentInset : 110)
+        .padding(.leading, collapsed ? (besideStrip || isFullScreen ? StatusHUDView.contentInset : 110)
                   : openRightEdge - pairWidth)
     }
 }
