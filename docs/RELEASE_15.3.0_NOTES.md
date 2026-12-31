@@ -10,7 +10,7 @@ More coding agents work with TUFF's local server, with setup guides I tested on 
 
 ## Gemma 4 26B
 
-- Replies no longer fail when memory is tight. With the faster replies download installed, Auto could pick an expert cache too small for it, and every reply ended in an error. TUFF now leaves faster replies off until the cache is big enough.
+- Replies in the app and from the local server no longer fail when memory is tight. With the faster replies download installed, Auto could pick an expert cache too small for it, and every reply ended in an error. TUFF now leaves faster replies off until the cache is big enough.
 
 ## Search
 
