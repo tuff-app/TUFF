@@ -49,7 +49,7 @@ struct StatusHUDView: View {
             Spacer(minLength: 12)
             if let notice = noticeCenter.current, notice.compact {
                 TUFFStripNotice(notice: notice, center: noticeCenter)
-                    .transition(.offset(x: 12).combined(with: .opacity))
+                    .tuffTransition(.offset(x: 12).combined(with: .opacity))
             } else if showsMetrics {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) {
@@ -108,15 +108,16 @@ struct StatusHUDView: View {
                 Image(systemName: "eject.fill")
                     .imageScale(.small)
                     .symbolEffect(.bounce.up, value: ejectTaps)
+                    .symbolEffectsRemoved(reduceMotion)
                     .frame(width: 26, height: 26)
                     .contentShape(Rectangle())
                     .tuffHoverGlass()
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(TUFFDesign.secondaryTextColor)
             .help("Unload this model and free its memory")
             .accessibilityLabel("Unload model")
-            .transition(.asymmetric(
+            .tuffTransition(.asymmetric(
                 insertion: .opacity.combined(with: .scale(scale: 0.6)),
                 removal: .opacity.combined(with: .offset(y: -12))))
         }
@@ -171,7 +172,7 @@ private struct PhaseLabel: View {
                 Text(label).contentTransition(.opacity)
             case .quiet(let label):
                 Text(label)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(TUFFDesign.secondaryTextColor)
                     .contentTransition(.opacity)
             }
         }
@@ -211,11 +212,13 @@ private struct PhaseLabel: View {
 }
 
 private struct PulsingDot: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         Circle()
             .fill(TUFFMacTheme.accentColor)
             .frame(width: 7, height: 7)
-            .phaseAnimator([0.4, 1.0]) { dot, opacity in
+            .phaseAnimator(reduceMotion ? [1.0] : [0.4, 1.0]) { dot, opacity in
                 dot.opacity(opacity)
             } animation: { _ in
                 .easeInOut(duration: 0.7)
@@ -239,6 +242,7 @@ private struct ChatHeaderSurface<S: Shape>: ViewModifier {
     let shape: S
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
         content
@@ -251,7 +255,7 @@ private struct ChatHeaderSurface<S: Shape>: ViewModifier {
                 }
             }
             .overlay {
-                shape.stroke(scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                shape.stroke(TUFFDesign.controlEdge(dark: scheme == .dark, contrast: contrast),
                              lineWidth: 1)
                     .allowsHitTesting(false)
             }

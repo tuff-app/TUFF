@@ -385,6 +385,7 @@ struct AppSettingsView: View {
             LabeledContent("Temperature") {
                 HStack(spacing: 10) {
                     Slider(value: profileBinding(\.temperature), in: 0...2, step: 0.05)
+                        .accessibilityLabel("Temperature")
                     Text(selectedProfile.temperature,
                          format: .number.precision(.fractionLength(2)))
                         .monospacedDigit()
@@ -410,6 +411,7 @@ struct AppSettingsView: View {
                         HStack(spacing: 10) {
                             Slider(value: profileBinding(\.topP),
                                    in: 0.01...1, step: 0.01)
+                                .accessibilityLabel("P value")
                             Text(selectedProfile.topP,
                                  format: .number.precision(.fractionLength(2)))
                                 .monospacedDigit()
@@ -644,6 +646,7 @@ struct TUFFTabBar<Tab: Hashable>: View {
     /// The pointer's x while dragging; the glass follows it directly.
     @State private var dragX: CGFloat?
     @Namespace private var pillSpace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Just after a drag: the dragged glass glides into the chosen slot
     /// before the tab's own glass takes over, so it does not pop.
     @State private var settling = false
@@ -761,6 +764,7 @@ struct TUFFTabBar<Tab: Hashable>: View {
                         }
                     }
                     .contentShape(Capsule())
+                    .tuffRevealsFocus()
                 }
                 .buttonStyle(.plain)
                 .onHover { inside in
@@ -817,7 +821,7 @@ struct TUFFTabBar<Tab: Hashable>: View {
                 })
         .coordinateSpace(name: TabSpace.name)
         .background(showsTrack ? Color.primary.opacity(0.06) : .clear, in: Capsule())
-        .animation(dragX == nil ? TUFFMotion.standard : nil, value: selection)
+        .animation(dragX == nil && !reduceMotion ? TUFFMotion.standard : nil, value: selection)
         .animation(TUFFMotion.hover, value: hovered)
         .accessibilityElement(children: .contain)
     }
@@ -837,10 +841,8 @@ struct GlassChoiceRow<Value: Hashable>: View {
         // beside it than its title needs, and the title wrapped one letter
         // per line. There the title goes above the control instead.
         ViewThatFits(in: .horizontal) {
-            LabeledContent(title) { choices }
+            LabeledContent(title) { choices.accessibilityLabel(title) }
             VStack(alignment: .leading, spacing: TUFFDesign.Space.sm) {
-                // The row no longer pairs the title with the control for
-                // VoiceOver, so the control carries it.
                 Text(title).accessibilityHidden(true)
                 choices.accessibilityLabel(title)
                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -898,6 +900,8 @@ struct GlassMenuPicker<Value: Hashable>: View {
                     Image(systemName: "chevron.up.chevron.down")
                         .appFont(.caption2.weight(.bold))
                         .foregroundStyle(TUFFDesign.secondaryTextColor)
+                        // Read on its own, it was a second, unnamed menu.
+                        .accessibilityHidden(true)
                 }
                 .appFont(.callout.weight(.medium))
                 .foregroundStyle(controlEnabled ? AnyShapeStyle(.primary)
@@ -907,7 +911,8 @@ struct GlassMenuPicker<Value: Hashable>: View {
                 .frame(minHeight: 30)
                 .tuffGlass(Capsule(), highlighted: isHovered && controlEnabled)
                 .contentShape(Capsule())
-                .scaleEffect(isHovered && controlEnabled ? 1.03 : 1)
+                .tuffRevealsFocus()
+                .tuffLift(isHovered && controlEnabled ? 1.03 : 1)
                 .animation(TUFFMotion.hover, value: isHovered)
             }
             .menuStyle(.button)

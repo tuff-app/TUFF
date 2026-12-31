@@ -91,7 +91,7 @@ struct RunnerDiagnosticsSection: View {
             } else {
                 Text("No runs yet")
                     .appFont(.caption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(TUFFDesign.tertiaryTextColor)
             }
         }
     }
@@ -128,7 +128,7 @@ struct RunnerDiagnosticsSection: View {
         Text(title)
             .appFont(.caption)
             .textCase(.uppercase)
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(TUFFDesign.tertiaryTextColor)
             .accessibilityHeading(.h3)
     }
 }
@@ -182,7 +182,7 @@ private struct DiagnosticRow: View {
             Text(value)
                 .appFont(.caption)
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(TUFFDesign.secondaryTextColor)
                 .textSelection(.enabled)
                 .multilineTextAlignment(.trailing)
                 .lineLimit(multiline ? nil : 2)

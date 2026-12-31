@@ -19,6 +19,7 @@ struct BugReportSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Report a Bug").appFont(.title2.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
             Text("Describe what happened in the GitHub bug form. You can include the diagnostic summary below after reviewing it.")
             Toggle("Include diagnostic summary", isOn: $includeDiagnostics)
             ScrollView {
@@ -26,9 +27,10 @@ struct BugReportSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }.frame(height: 240)
             Text("The summary contains system details, model identity, settings and timing. It contains no chat text, images, credentials or file paths.")
-                .appFont(.caption).foregroundStyle(.secondary)
+                .appFont(.caption).foregroundStyle(TUFFDesign.secondaryTextColor)
             HStack {
                 Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Copy Summary") {
                     NSPasteboard.general.clearContents()
@@ -38,6 +40,7 @@ struct BugReportSheet: View {
                     NSWorkspace.shared.open(report.issueURL(includeDiagnostics: includeDiagnostics))
                     dismiss()
                 }.buttonStyle(.tuffProminent)
+                    .keyboardShortcut(.defaultAction)
             }
         }.padding(24).frame(width: 560)
     }

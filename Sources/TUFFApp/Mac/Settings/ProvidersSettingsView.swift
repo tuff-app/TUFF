@@ -54,7 +54,7 @@ struct ProvidersSettingsView: View {
         .tuffConfirm("Remove \(removing?.name ?? "this provider")?",
                      isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                      message: "Its models leave the model menu and its key is deleted from your Keychain. Chats that used it are kept.",
-                     symbol: "network", confirm: "Remove") {
+                     symbol: "cloud", confirm: "Remove") {
             if let removing { try? store.remove(id: removing.id) }
         }
     }
@@ -70,8 +70,10 @@ struct ProvidersSettingsView: View {
             }
             Spacer()
             Button("Edit") { editing = ProviderDraft(provider: provider) }
+                .accessibilityLabel("Edit \(provider.name)")
             Button("Remove", role: .destructive) { removing = provider }
                 .disabled(model.isRunning)
+                .accessibilityLabel("Remove \(provider.name)")
         }
     }
 
@@ -197,6 +199,7 @@ private struct ProviderEditor: View {
                             Text(name).textSelection(.enabled)
                             Spacer()
                             Button("Remove") { draft.provider.models.removeAll { $0 == name } }
+                                .accessibilityLabel("Remove \(name)")
                         }
                     }
                 }

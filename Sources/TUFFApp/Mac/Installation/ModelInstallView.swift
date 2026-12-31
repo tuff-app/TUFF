@@ -33,6 +33,7 @@ struct ModelInstallView: View {
                 .accessibilityHidden(true)
             Text("Choose a model")
                 .appFont(.title.bold())
+                .accessibilityAddTraits(.isHeader)
                 .accessibilityHeading(.h1)
         }
     }

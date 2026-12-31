@@ -41,6 +41,7 @@ struct ModelCatalogView: View {
                                 Text(kind == .onDevice ? "Runs on this Mac." : "Runs on Apple's Private Cloud Compute. Requires a network connection.")
                                     .appFont(.caption).foregroundStyle(TUFFDesign.secondaryTextColor)
                                 Button(model.selectedAppleModel == kind ? "Selected" : "Use Model") { model.selectAppleModel(kind) }
+                                    .accessibilityLabel(model.selectedAppleModel == kind ? "\(kind.name), selected" : "Use \(kind.name)")
                                     .disabled(model.selectedAppleModel == kind || model.isRunning || model.loadState.isLoading)
                             }
                         }
@@ -123,6 +124,8 @@ struct ModelCatalogRow: View {
     @State private var showingDeleteConfirmation = false
 
     private var isSelected: Bool { install.id == model.selectedModelID }
+    /// Every card has the same buttons, so each says which model it is for.
+    private var modelName: String { install.descriptor.displayName }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -157,7 +160,7 @@ struct ModelCatalogRow: View {
         }
         .animation(TUFFMotion.standard, value: isSelected)
         .accessibilityElement(children: .contain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityLabel(isSelected ? "\(modelName), current model" : modelName)
         .tuffConfirm("Discard the saved \(install.descriptor.displayName) download?",
                      isPresented: $showingDiscardConfirmation,
                      message: "Downloaded ranges for this model will be removed. "
@@ -217,7 +220,7 @@ struct ModelCatalogRow: View {
         switch status {
         case .installed:
             Label("Installed", systemImage: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+                .foregroundStyle(TUFFDesign.successColor)
                 .labelStyle(.titleAndIcon)
                 .appFont(.caption)
         case .downloading:
@@ -380,12 +383,14 @@ struct ModelCatalogRow: View {
         HStack(spacing: 8) {
             if install.isInstalling {
                 Button("Cancel") { install.cancel() }
+                    .accessibilityLabel("Cancel \(modelName) download")
                     .disabled(!install.canCancel)
             } else {
                 if install.hasPartialDownload && !install.isInstalled {
                     Button("Discard", role: .destructive) {
                         showingDiscardConfirmation = true
                     }
+                    .accessibilityLabel("Discard \(modelName) download")
                     .disabled(!install.canDiscard)
                 }
                 if install.isInstallPathBlocked {
@@ -401,6 +406,7 @@ struct ModelCatalogRow: View {
                     }
                     .buttonStyle(.tuffProminent)
                     .disabled(!model.canInstallModel(install))
+                    .accessibilityLabel("\(install.hasPartialDownload ? "Resume" : "Download") \(modelName)")
                     .help(downloadHelp)
                 }
             }
@@ -414,10 +420,12 @@ struct ModelCatalogRow: View {
                     Label("Delete", systemImage: "trash")
                 }
                 .disabled(!model.canDeleteInstalledModel(install))
+                .accessibilityLabel("Delete \(modelName)")
                 .help(deleteHelp)
             }
             if !isSelected {
                 Button("Use This Model") { model.selectModel(install) }
+                    .accessibilityLabel("Use \(modelName)")
                     .disabled(!model.canSelectModel(install))
                     .help(selectionHelp)
             }
@@ -521,6 +529,7 @@ struct ModelCatalogRow: View {
             }
         } else if status == .installed {
             Button("Remove", role: .destructive) { showingMTPRemoveConfirmation = true }
+                .accessibilityLabel("Remove Faster replies for \(modelName)")
                 .disabled(!model.canRemoveMTPHead(for: install))
         } else {
             if status == .partial {
@@ -530,6 +539,7 @@ struct ModelCatalogRow: View {
             Button(status == .partial ? "Resume" : "Download") { model.installMTPHead(for: install) }
                 .buttonStyle(.tuffSecondary)
                 .disabled(!model.canInstallMTPHead(for: install))
+                .accessibilityLabel("\(status == .partial ? "Resume" : "Download") Faster replies for \(modelName)")
                 .help("Optional add-on that makes replies faster. The replies are the same.")
         }
     }
@@ -566,6 +576,7 @@ struct ModelCatalogRow: View {
             Button("Remove", role: .destructive) {
                 showingVisionRemoveConfirmation = true
             }
+            .accessibilityLabel("Remove Image Support for \(modelName)")
             .disabled(!model.canRemoveVisionPack(for: install))
         } else if visionIsPrepared {
             if isSelected {
@@ -684,11 +695,11 @@ struct ModelCatalogRow: View {
     }
 
     private var visionStatusColor: Color {
-        if visionIsInstalled { return .green }
+        if visionIsInstalled { return TUFFDesign.successColor }
         if case .partial = model.visionInstallationStatus(for: install) {
             return TUFFMacTheme.accentTextColor
         }
-        return .secondary
+        return TUFFDesign.secondaryTextColor
     }
 
     private var stageLabel: String {

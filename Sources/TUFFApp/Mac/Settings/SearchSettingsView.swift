@@ -162,7 +162,7 @@ struct SearchSettingsView: View {
                 if status.busy { ProgressView().controlSize(.small) }
                 Text(status.text)
                     .appFont(.caption)
-                    .foregroundStyle(status.isProblem ? TUFFMacTheme.accentTextColor : Color.secondary)
+                    .foregroundStyle(status.isProblem ? TUFFMacTheme.accentTextColor : TUFFDesign.secondaryTextColor)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if status.needsContainer, let releases = URL(string: "https://github.com/apple/container/releases") {
@@ -184,7 +184,7 @@ struct SearchSettingsView: View {
                 if status.busy { ProgressView().controlSize(.small) }
                 Text(status.text)
                     .appFont(.caption)
-                    .foregroundStyle(status.isProblem ? TUFFMacTheme.accentTextColor : Color.secondary)
+                    .foregroundStyle(status.isProblem ? TUFFMacTheme.accentTextColor : TUFFDesign.secondaryTextColor)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }

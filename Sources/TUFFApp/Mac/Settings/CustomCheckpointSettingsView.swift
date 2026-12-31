@@ -18,6 +18,7 @@ struct CustomCheckpointSettingsView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     LabeledContent("Name") {
                         TextField("My checkpoint", text: $name)
+                            .accessibilityLabel("Name")
                             .tuffField()
                             .multilineTextAlignment(.trailing)
                             .frame(maxWidth: 240)
@@ -32,6 +33,7 @@ struct CustomCheckpointSettingsView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Button("Choose…") { chooseCheckpoint() }
+                                .accessibilityLabel("Choose folder")
                                 .controlSize(.small)
                         }
                     }
@@ -57,7 +59,7 @@ struct CustomCheckpointSettingsView: View {
             }
             forEachCheckpoint
             if let error = model.customCheckpointImportError {
-                Text(error).font(.caption).foregroundStyle(TUFFMacTheme.accentTextColor).textSelection(.enabled)
+                Text(error).appFont(.caption).foregroundStyle(TUFFMacTheme.accentTextColor).textSelection(.enabled)
             }
         }
     }
@@ -68,6 +70,7 @@ struct CustomCheckpointSettingsView: View {
                 Text(checkpoint.descriptor.displayName)
                 Spacer()
                 Button("Remove entry") { model.removeCustomCheckpoint(checkpoint) }
+                    .accessibilityLabel("Remove entry \(checkpoint.descriptor.displayName)")
                     .disabled(model.isImportingCustomCheckpoint)
             }
         }

@@ -51,7 +51,7 @@ struct BenchmarksWorkspaceView: View {
 
     private var emptyCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("No models installed").appFont(.headline)
+            Text("No models installed").appFont(.headline).accessibilityAddTraits(.isHeader)
             Text("Install a model in the Models tab, then come back to benchmark it.")
                 .appFont(.callout)
                 .foregroundStyle(TUFFDesign.secondaryTextColor)
@@ -62,7 +62,7 @@ struct BenchmarksWorkspaceView: View {
     private var setupCard: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
-                Text("Models").appFont(.headline)
+                Text("Models").appFont(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button(allSelected ? "Select None" : "Select All") {
                     controller.selected = allSelected ? [] : Set(controller.installed.map(\.id))
@@ -82,6 +82,7 @@ struct BenchmarksWorkspaceView: View {
                 TUFFTabBar(tabs: AppBenchmarkMode.allCases, selection: $controller.mode,
                            title: \.title, compact: true)
                     .fixedSize()
+                    .accessibilityLabel("Benchmark length")
                 .disabled(controller.isRunning)
                 .help("Quick runs each test once. Standard runs each three times, which the leaderboard uses.")
                 Spacer(minLength: 8)
@@ -134,7 +135,7 @@ struct BenchmarksWorkspaceView: View {
     private var progressCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(controller.isRunning ? "Running" : "Last run").appFont(.headline)
+                Text(controller.isRunning ? "Running" : "Last run").appFont(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 if controller.isRunning {
                     Text("\(Int(controller.progress * 100))%")
@@ -146,6 +147,7 @@ struct BenchmarksWorkspaceView: View {
             }
             if controller.isRunning {
                 ProgressView(value: controller.progress)
+                    .accessibilityLabel("Benchmark progress")
                     .animation(.smooth(duration: 0.4), value: controller.progress)
             }
             ForEach(controller.installed.filter { controller.states[$0.id] != nil }) { item in
@@ -166,7 +168,7 @@ struct BenchmarksWorkspaceView: View {
     private func resultCard(_ result: AppBenchmarkResult) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
-                Text("Results").appFont(.headline)
+                Text("Results").appFont(.headline).accessibilityAddTraits(.isHeader)
                 Text(result.machine.shortDescription)
                     .appFont(.callout)
                     .foregroundStyle(TUFFDesign.secondaryTextColor)
@@ -268,7 +270,7 @@ struct BenchmarksWorkspaceView: View {
         case .finished?:
             Image(systemName: "minus.circle").foregroundStyle(TUFFDesign.secondaryTextColor)
         default:
-            Image(systemName: "circle").foregroundStyle(.tertiary)
+            Image(systemName: "circle").foregroundStyle(TUFFDesign.tertiaryTextColor)
         }
     }
 

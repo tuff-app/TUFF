@@ -14,7 +14,7 @@ struct InferenceEngineSettingsView: View {
                 HStack {
                     VStack(alignment: .leading) {
                         Text(name(package.reference.packageID) + " " + package.reference.version.directoryName)
-                        Text(summary(package)).appFont(.caption).foregroundStyle(.secondary)
+                        Text(summary(package)).appFont(.caption).foregroundStyle(TUFFDesign.secondaryTextColor)
                     }
                     Spacer()
                     if !package.verified {
@@ -25,14 +25,14 @@ struct InferenceEngineSettingsView: View {
             }
             if packages.isEmpty {
                 Text(busy ? "Checking installed engines…" : "No engines installed.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(TUFFDesign.secondaryTextColor)
             }
             HStack {
                 Button("Refresh") { Task { await refresh() } }
                 Button("Remove unused engines") { Task { await cleanup() } }
                     .help("Engines are shared by compatible models. Required or running engines are kept.")
             }.disabled(busy)
-            if let message { Text(message).appFont(.caption).foregroundStyle(.secondary) }
+            if let message { Text(message).appFont(.caption).foregroundStyle(TUFFDesign.secondaryTextColor) }
         }
         .onAppear { Task { await refresh() } }
     }

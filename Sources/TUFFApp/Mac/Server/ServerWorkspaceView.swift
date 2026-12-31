@@ -52,7 +52,7 @@ struct ServerWorkspaceView: View {
             HStack(spacing: 12) {
                 ServerIcon(isActive: controller.status != nil)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Background API").appFont(.headline)
+                    Text("Background API").appFont(.headline).accessibilityAddTraits(.isHeader)
                     Text(statusText)
                         .appFont(.callout)
                         .foregroundStyle(TUFFDesign.secondaryTextColor)
@@ -68,6 +68,7 @@ struct ServerWorkspaceView: View {
                     set: { value in controller.update { $0.enabled = value } }))
                     .toggleStyle(TUFFSwitchToggleStyle())
                     .labelsHidden()
+                    .accessibilityLabel("Background API")
                     .disabled(controller.isChanging)
                     .accessibilityHint("Starts or stops the login item that serves installed models")
             }
@@ -132,6 +133,7 @@ struct ServerWorkspaceView: View {
         return VStack(alignment: .leading, spacing: 0) {
             Text("Configuration")
                 .appFont(.headline)
+                .accessibilityAddTraits(.isHeader)
                 .padding(.bottom, TUFFDesign.Space.xxs)
             if availableIDs.isEmpty {
                 Text("Install a model in the Models tab to serve it.")
@@ -139,7 +141,6 @@ struct ServerWorkspaceView: View {
                     .foregroundStyle(TUFFDesign.secondaryTextColor)
                     .configurationRow()
             } else {
-                LabeledContent("Default model") {
                     GlassMenuPicker("Default model", selection: Binding(
                         get: { controller.defaultModelID },
                         set: { value in controller.update { $0.defaultModel = value } }),
@@ -159,28 +160,21 @@ struct ServerWorkspaceView: View {
                                 ?? controller.settings.defaultModel
                             return "\(name) (not installed)"
                         })
-                    .labelsHidden()
-                    .fixedSize()
-                    .accessibilityHint("The model used by requests that name default")
-                }
                 .help("Used when a request names \"default\". Separate from the model chosen in Chat.")
                 .configurationRow()
             }
             Divider()
-            LabeledContent("Unload model") {
                 GlassMenuPicker("Unload model", selection: Binding(
                     get: { controller.settings.unloadDelay },
                     set: { value in controller.update { $0.unloadDelay = value } }),
                     options: TUFFModelUnloadDelay.choices,
                     label: { $0.label })
-                .labelsHidden()
-                .fixedSize()
-            }
             .configurationRow()
             Divider()
             LabeledContent("Port") {
                 TextField("Port", text: $portText)
                     .labelsHidden()
+                    .accessibilityLabel("Port")
                     .tuffField()
                     .multilineTextAlignment(.trailing)
                     .frame(width: 80)
@@ -207,7 +201,7 @@ struct ServerWorkspaceView: View {
             if controller.settings.listensBeyondLoopback {
                 networkAccess
                     .padding(.bottom, TUFFDesign.Space.xs)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .tuffTransition(.opacity.combined(with: .move(edge: .top)))
             }
             Text(controller.settings.listensBeyondLoopback
                  ? "Other devices must send the API key as Authorization: Bearer <key> or x-api-key. Requests from this Mac need no key. Anyone with the key can use your models, so only allow this on a network you trust. Chat and the API share one memory budget, so the API declines a request while Chat holds a model the second would not fit beside."
@@ -301,6 +295,7 @@ struct ServerWorkspaceView: View {
         return VStack(alignment: .leading, spacing: 12) {
             Text("MCP server")
                 .appFont(.headline)
+                .accessibilityAddTraits(.isHeader)
             Text("Lets Claude, bots, and other MCP clients call TUFF's local models via \(mcpURL) or `tuff mcp`. Uses the same access and API key rules as the Background API.")
                 .appFont(.caption)
                 .foregroundStyle(TUFFDesign.secondaryTextColor)
@@ -324,7 +319,7 @@ struct ServerWorkspaceView: View {
     private var activityCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Activity").appFont(.headline)
+                Text("Activity").appFont(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button {
                     controller.openLog()
@@ -362,7 +357,7 @@ struct ServerWorkspaceView: View {
             HStack(spacing: 12) {
                 ServerIcon(isActive: false)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Background API").appFont(.headline)
+                    Text("Background API").appFont(.headline).accessibilityAddTraits(.isHeader)
                     Text("Available in the packaged TUFF app")
                         .appFont(.callout)
                         .foregroundStyle(TUFFDesign.secondaryTextColor)
@@ -446,7 +441,7 @@ private struct ServerMetric: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Image(systemName: systemImage)
-                .foregroundStyle(accent ? TUFFMacTheme.accentTextColor : .secondary)
+                .foregroundStyle(accent ? TUFFMacTheme.accentTextColor : TUFFDesign.secondaryTextColor)
             Text(value)
                 .appFont(.title3.weight(.semibold).monospacedDigit())
                 .lineLimit(1)
