@@ -485,6 +485,7 @@ final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
     private func respondToMCP(_ body: Data, context: ChannelHandlerContext) {
         let contextBox = SendableContext(context)
         inFlightRequests += 1
+        ConnectionCloseWatcher.watch(context)
         activeTask = childChannels.startTask {
             defer {
                 contextBox.value.eventLoop.execute { self.inFlightRequests -= 1 }

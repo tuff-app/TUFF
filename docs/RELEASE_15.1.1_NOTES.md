@@ -4,7 +4,7 @@ Security and bug fixes for the tools added in 14.0.0. I'd update if you use MCP 
 
 ## Security
 
-- Text from a web page, file, tool result or another chat can no longer pass itself off as a new message or a tool call by spelling out a model's special tokens. This part is in the new Gemma and Qwen engines.
+- Text from a web page, file, tool result or another chat can no longer pass itself off as a new message or a tool call by spelling out a model's special tokens. This part is in the new Gemma and Qwen engines. A model can still be talked into things by what it reads, so check a call before you allow it.
 - Answering an MCP approval now applies only to the request you were shown. If the server's settings change, or you turn off the server, the tool or MCP while the card is open, the call doesn't run and "Always allow" isn't saved.
 - A file path with an unusual character after a slash could follow a link out of the chosen folder. It can't now.
 - The approval card spells out hidden characters and ones that reorder text, so what you read is what runs.
@@ -13,7 +13,7 @@ Security and bug fixes for the tools added in 14.0.0. I'd update if you use MCP 
 ## MCP
 
 - A call you denied, or one that timed out, isn't tried again in the same answer, by the model or its sub-agents.
-- `tuff mcp` answers other requests while a chat is running. Cancelling a chat, or closing the app that started it, stops the model.
+- `tuff mcp` answers other requests while a chat is running. Cancelling a chat, or closing the app that started it, now stops the model. Before, the chat ran to the end and held up other API requests.
 - `tuff mcp` no longer gives up on a reply after 5 minutes.
 - The MCP `chat` tool reports a setting it can't read instead of ignoring it, and says so when the model runs out of tokens before it writes an answer.
 

@@ -723,7 +723,11 @@ struct HTTPServerTests {
 
     /// A non-streamed answer writes nothing until it is done, so the server
     /// only learns the client left by reading. It must stop generating.
-    @Test func clientLeavingANonStreamedRequestCancelsIt() async throws {
+    @Test(arguments: [
+        ("/v1/chat/completions", #"{"model":"test-model","messages":[{"role":"user","content":"wait"}]}"#),
+        ("/mcp", #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chat","arguments":{"prompt":"wait","model":"test-model"}}}"#),
+    ])
+    func clientLeavingANonStreamedRequestCancelsIt(path: String, body: String) async throws {
         let backend = CancellableServerBackend()
         let server = TUFFHTTPServer(
             modelID: "test-model",
@@ -732,9 +736,8 @@ struct HTTPServerTests {
         let channel = try await server.start(port: 0)
         let port = try #require(channel.localAddress?.port)
         let socket = try connectedSocket(port: port)
-        let body = #"{"model":"test-model","messages":[{"role":"user","content":"wait"}]}"#
         try writeAll(socket: socket, text: httpRequest(
-            port: port, body: body, connection: "keep-alive"))
+            port: port, path: path, body: body, connection: "keep-alive"))
 
         let startDeadline = ContinuousClock.now + .seconds(2)
         while await backend.startedCount != 1, ContinuousClock.now < startDeadline {
@@ -1100,8 +1103,9 @@ func writeAll(socket: Int32, text: String) throws {
     }
 }
 
-func httpRequest(port: Int, body: String, connection: String) -> String {
-    "POST /v1/chat/completions HTTP/1.1\r\n"
+func httpRequest(port: Int, path: String = "/v1/chat/completions", body: String,
+                 connection: String) -> String {
+    "POST \(path) HTTP/1.1\r\n"
         + "Host: 127.0.0.1:\(port)\r\n"
         + "Content-Type: application/json\r\n"
         + "Content-Length: \(body.utf8.count)\r\n"
