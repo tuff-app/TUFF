@@ -34,7 +34,14 @@ minutes.
 
 Gemma 4 26B-A4B got the task right in every agent here, but it does make small
 mistakes. While adding the test it once wrote `__mainname__` for `__main__`,
-and once left the same test in twice. Read the changes before you keep them.
+it once left the same test in twice, and in aider it once made a stray file
+named after a sentence. Read the changes before you keep them.
+
+Cline 3.0.77 connects, but I couldn't get it to finish. It hands files to the
+model with every quote escaped, and Gemma copied the escapes into its edits, so
+none of them matched. Claude Code and Codex are refused on their first request,
+because they send options TUFF's Messages and Responses endpoints don't
+support.
 
 ## opencode
 
@@ -181,6 +188,9 @@ QWEN_STREAM_IDLE_TIMEOUT_MS=1800000 qwen
 ```
 
 Starting again with `qwen -c` reads everything from the beginning, so it's
-slower than carrying on in the same window: my second task hadn't finished after
-15 minutes, though its code was right by then. The background memory feature asks for a forced tool call, which TUFF refuses
-with `tool_choice=required is not supported`. Everything else carries on.
+slower than carrying on in the same window. My second task hadn't finished
+after 15 minutes that way, though its tests passed by then.
+
+Qwen Code's background memory feature asks for a forced tool call, which TUFF
+refuses with `tool_choice=required is not supported`. Everything else carries
+on.

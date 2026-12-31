@@ -10,7 +10,9 @@ public enum AppleTextRequest {
             throw invalid("Apple requires a positive output limit and temperature between 0 and 2.")
         }
         var instructions: [String] = [], history: [AppChatTurn] = []
-        var pending: String?
+        // User messages in a row are one message, as with every other model.
+        var pending: [String] = []
+        func joined() -> String { pending.filter { !$0.isEmpty }.joined(separator: "\n\n") }
         for message in messages {
             guard message.toolCalls.isEmpty, message.toolCallID == nil,
                   message.thinking?.isEmpty ?? true else {
@@ -19,23 +21,22 @@ public enum AppleTextRequest {
             let text = message.content ?? ""
             switch message.role {
             case .system, .developer:
-                guard history.isEmpty, pending == nil else {
+                guard history.isEmpty, pending.isEmpty else {
                     throw invalid("System instructions must precede the conversation.")
                 }
                 instructions.append(text)
             case .user:
-                // User messages in a row are one message, as with every other model.
-                pending = [pending ?? "", text].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                pending.append(text)
             case .assistant:
-                guard let prompt = pending else { throw invalid("An assistant reply needs a preceding user message.") }
-                history.append(AppChatTurn(prompt: prompt, response: text))
-                pending = nil
+                guard !pending.isEmpty else { throw invalid("An assistant reply needs a preceding user message.") }
+                history.append(AppChatTurn(prompt: joined(), response: text))
+                pending = []
             case .tool:
                 throw invalid("Apple tool messages are unsupported.")
             }
         }
-        guard let prompt = pending else { throw invalid("Apple conversations must end with a user message.") }
-        return AppGenerationRequest(modelDirectory: URL(fileURLWithPath: "/"), prompt: prompt,
+        guard !pending.isEmpty else { throw invalid("Apple conversations must end with a user message.") }
+        return AppGenerationRequest(modelDirectory: URL(fileURLWithPath: "/"), prompt: joined(),
             systemPrompt: instructions.joined(separator: "\n\n"), history: history,
             maxNewTokens: maxNewTokens, temperature: temperature, topK: nil, topP: nil)
     }

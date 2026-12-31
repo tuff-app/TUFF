@@ -991,6 +991,36 @@ private func post(_ port: Int, _ body: [String: Any], path: String = "/v1/chat/c
         await down.finish()
     }
 
+    /// Images go before a turn's text, so two messages with images can't be
+    /// joined without parting them from the words about each one.
+    @Test func onlyOneOfSeveralUserMessagesInARowMayHaveImages() throws {
+        func message(_ text: String, image: UUID?) -> MultimodalMessage {
+            MultimodalMessage(role: .user, content: (image.map { [.image(id: $0)] } ?? []) + [.text(text)])
+        }
+        func payload(_ first: UUID?, _ second: UUID?) throws -> DecodeGenerationRequest {
+            let images = [first, second].compactMap { $0 }
+            let request = ValidatedChatRequest(
+                messages: [.init(role: .user, content: "one"), .init(role: .user, content: "two")],
+                multimodalMessages: [message("one", image: first), message("two", image: second)],
+                tools: [], stream: false, includeUsage: false,
+                generationConfig: GenerationConfig(maxNewTokens: 8, temperature: 0),
+                maximumCompletionTokens: 8)
+            return try HostServingTranslation.decodeRequest(
+                request, generationID: UUID(), maxContextTokens: 8_192,
+                runtimeOptions: DecodeRuntimeOptions(),
+                images: Dictionary(uniqueKeysWithValues: images.map {
+                    ($0, DecodeImageAttachment(id: $0, path: "/x", displayName: "x", encodedBytes: 1, sha256: "x"))
+                }))
+        }
+        let (a, b) = (UUID(), UUID())
+        for (first, second) in [(a, nil), (nil, b)] as [(UUID?, UUID?)] {
+            let joined = try payload(first, second)
+            #expect(joined.prompt == "one\n\ntwo")
+            #expect(joined.imageAttachments?.map(\.id) == [first, second].compactMap { $0 })
+        }
+        #expect(throws: ServerRequestError.self) { try payload(a, b) }
+    }
+
     @Test func imagesAreReadableByTheHostUntilTheEndAndThenRemoved() async throws {
         let h = try Harness(vision: true); defer { Task { await h.finish() } }
         let server = TUFFHTTPServer(provider: h.provider)

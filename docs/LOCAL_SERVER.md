@@ -79,11 +79,11 @@ finishes or its model is unloaded.
 The conversation must alternate the way a chat does: system or developer
 messages first (merged into one system prompt), then user and assistant
 messages, with each assistant tool call followed by a result for every call.
-User messages in a row are joined into one, with a blank line between them, and
-a user message straight after tool results starts a new turn. An assistant
-message with tool calls and no results is refused with `unsupported_value`. A
-final assistant message is continued rather than
-answered. `stop` strings are applied by the server and end the reply.
+User messages in a row are joined into one, with a blank line between them, as
+long as only one of them has images. A user message straight after tool results
+starts a new turn. An assistant message with tool calls and no results is
+refused with `unsupported_value`. A final assistant message is continued rather
+than answered. `stop` strings are applied by the server and end the reply.
 
 ## Endpoints
 

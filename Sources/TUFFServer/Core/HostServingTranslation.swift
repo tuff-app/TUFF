@@ -8,11 +8,11 @@ import TUFFInferenceTypes
 /// system prompt, completed turns (user message, tool rounds, assistant
 /// reply), and the current message with its tool rounds. OpenAI messages map
 /// onto that form directly when they alternate the way a real conversation
-/// does. Two shapes agents often send are mapped onto it too: user messages in
-/// a row become one user message, and a user message straight after tool
-/// results starts a new turn, as if the assistant had ended its own with
-/// nothing more to say. Anything else the form cannot express is refused with
-/// `unsupported_value`.
+/// does. Two shapes agents often send are mapped onto it too. User messages in
+/// a row become one user message, when at most one of them has images. A user
+/// message straight after tool results starts a new turn, as if the assistant
+/// had ended its own with nothing more to say. Anything else the form cannot
+/// express is refused with `unsupported_value`.
 enum HostServingTranslation {
     /// One staged image: where its bytes are, and what they hash to.
     struct ImageSource: Equatable {
@@ -51,10 +51,13 @@ enum HostServingTranslation {
     }
 
     private struct OpenTurn {
-        var prompt: String
+        /// The user messages in a row that make up this turn's prompt.
+        var texts: [String]
         var images: [DecodeImageAttachment]
         var rounds: [DecodeToolRound] = []
         var open: OpenRound?
+
+        var prompt: String { texts.filter { !$0.isEmpty }.joined(separator: "\n\n") }
     }
 
     private static func completed(_ turn: OpenTurn, response: String, thinking: String?) -> DecodeChatTurn {
@@ -100,20 +103,25 @@ enum HostServingTranslation {
             case .system, .developer:
                 throw unsupported("system or developer guidance must precede the conversation")
             case .user:
-                if var turn = current {
-                    guard turn.open == nil else {
-                        throw unsupported("an assistant message with tool calls must be followed by a tool result for each call")
-                    }
-                    if turn.rounds.isEmpty {
-                        turn.prompt = [turn.prompt, message.content ?? ""]
-                            .filter { !$0.isEmpty }.joined(separator: "\n\n")
-                        turn.images += attachments(at: index)
-                        current = turn
-                        break
-                    }
-                    turns.append(completed(turn, response: "", thinking: nil))
+                let attached = attachments(at: index)
+                guard current?.open == nil else {
+                    throw unsupported("an assistant message with tool calls must be followed by a tool result for each call")
                 }
-                current = OpenTurn(prompt: message.content ?? "", images: attachments(at: index))
+                if current?.rounds.isEmpty == true {
+                    // A turn's images all come before its text, so joining two
+                    // messages with images would part them from the words
+                    // about each one.
+                    guard attached.isEmpty || current?.images.isEmpty == true else {
+                        throw unsupported(
+                            "only one of several user messages in a row can have images; "
+                                + "put the images and text in one message")
+                    }
+                    current?.texts.append(message.content ?? "")
+                    current?.images += attached
+                    break
+                }
+                if let turn = current { turns.append(completed(turn, response: "", thinking: nil)) }
+                current = OpenTurn(texts: [message.content ?? ""], images: attached)
             case .assistant:
                 guard var turn = current else {
                     throw unsupported("the conversation must begin with a user message")
