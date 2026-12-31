@@ -25,7 +25,7 @@ TUFF can use local [Model Context Protocol](https://modelcontextprotocol.io/) se
 
 ## Approval
 
-Every call asks first: **Deny** (the default), **Allow once**, or **Always allow this tool**. The whole call — including all arguments — is shown before you decide; the card scrolls for long arguments. Permissions belong to the (server, tool) pair and are dropped when the server's command, arguments or environment change. **Revoke all MCP approvals** in Settings clears them.
+Every call asks first: **Deny** (the default), **Allow once**, or **Always allow this tool**. The whole call — including all arguments — is shown before you decide; the card scrolls for long arguments. Permissions belong to the (server, tool) pair and are dropped when the server's command, arguments or environment change. A change while the card is open, or turning the server, tool or MCP off, cancels the call. **Revoke all MCP approvals** in Settings clears them.
 
 A stored "Always allow" does not cover a chat that has web content: a page can contain text that drives a tool, so TUFF asks again. Tool results count as local context and limit web access in the same answer, as files do.
 
@@ -37,4 +37,4 @@ MCP servers are separate local programs running with your user privileges, outsi
 - Changes to `mcp.json` are read at launch or when Settings is refreshed, not live.
 - Servers start disabled, but once enabled they start when the app launches.
 - The background API server does not expose MCP tools.
-- A tool call times out after 30 seconds, restarts its server and cannot be retried automatically. Set `TUFF_MCP_CALL_TIMEOUT=120` in the environment for slow tools (see `HOW_TUFF_WORKS.md`).
+- A tool call times out after 30 seconds and restarts its server. The same call isn't run again in that answer, and neither is one you denied. Set `TUFF_MCP_CALL_TIMEOUT=120` in the environment for slow tools (see `HOW_TUFF_WORKS.md`).
