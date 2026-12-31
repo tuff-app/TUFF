@@ -22,7 +22,7 @@ struct AppWorkspaceFiles: Sendable {
     }
 
     func relativePath(_ path: String) -> String {
-        root == "/" && path.hasPrefix("/") ? String(path.dropFirst()) : path
+        root == "/" && path.utf8.first == UInt8(ascii: "/") ? String(decoding: path.utf8.dropFirst(), as: UTF8.self) : path
     }
 
     /// The names in a relative path, or nil if it has an empty one, `.` or

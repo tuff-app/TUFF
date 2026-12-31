@@ -868,6 +868,23 @@ for line in sys.stdin:
         servers.shutdown()
     }
 
+    /// The switch can go off between the answer's last check and the question.
+    @MainActor
+    @Test func nothingIsAskedOnceMCPIsOff() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let servers = try makeServers(folder, ["alpha": pythonServer(folder)])
+        await servers.setServerEnabled("alpha", enabled: true)
+        let model = makeAppModel(client: ScriptedInferenceClient([]), mcpServers: servers)
+        #expect(!model.mcpEnabled)
+        let call = Task { try await servers.call("mcp_alpha_echo", arguments: .object(["text": .string("x")])) }
+        for _ in 0..<40 where model.mcpApprovalRequest == nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(model.mcpApprovalRequest == nil)
+        if let request = model.mcpApprovalRequest { model.answerMCPApproval(.allowOnce, for: request.id) }
+        await #expect(throws: AppMCPError.denied(server: "alpha", tool: "echo")) { try await call.value }
+        servers.shutdown()
+    }
+
     /// Turning something off answers what it was asking, so turning it on
     /// again does not bring the question back to life.
     @MainActor

@@ -89,6 +89,40 @@ import Testing
         #expect(model.loadState.isReady)
     }
 
+    /// The user can ask a finished sub-agent something themselves. That
+    /// answer is not part of the parent's work.
+    @MainActor
+    @Test func stoppingAParentLeavesTheUsersOwnQuestionToItsSubagent() async throws {
+        let client = FakePooledInferenceClient()
+        let (model, first, second, _) = try twoModelApp(client: client)
+        defer { try? FileManager.default.removeItem(at: first); try? FileManager.default.removeItem(at: second) }
+        model.loadModel()
+        await waitUntil { model.loadState.isReady }
+        let store = model.conversationStore
+        model.promptText = "Parent"
+        model.run()
+        await waitUntil { client.activeCount == 1 }
+        let parent = try #require(store.selectedConversation)
+        let child = store.createSubagentConversation(
+            parentID: parent.id, task: "Look", modelID: parent.modelID, capabilities: .none)
+        store.setSubagentStatus(.finished, for: child)
+        store.selectConversation(id: child)
+        model.promptText = "A question of my own"
+        model.run()
+        await waitUntil { client.activeCount == 2 }
+        #expect(client.activeCount == 2)
+        store.selectConversation(id: parent.id)
+        model.cancel()
+        await waitUntil { client.activeCount < 2 }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(client.activeCount == 1)
+        store.selectConversation(id: child)
+        #expect(!model.isCancellationPending)
+        model.cancel()
+        await waitUntil { !model.isRunning }
+        #expect(!model.isRunning)
+    }
+
     @MainActor
     @Test func aSingleModelClientStillRefusesToSwitchModelsUnderARunningChat() async throws {
         let client = MockLifecycleInferenceClient()

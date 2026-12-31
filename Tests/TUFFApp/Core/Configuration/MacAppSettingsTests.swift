@@ -214,12 +214,16 @@ import TUFFModelCatalog
 
     /// When the unreadable file cannot be set aside, later changes must not
     /// be saved over it either.
-    @Test func settingsThatCouldNotBeSetAsideAreNotOverwritten() throws {
+    @Test(arguments: [
+        #"{"version": 7, "modelProfiles": {"qwen": {"systemPrompt": "Mine"}}}"#,
+        String(decoding: try! JSONEncoder().encode(MacAppSettings(contextTokens: 123)), as: UTF8.self),
+    ])
+    func settingsThatCouldNotBeSetAsideAreNotOverwritten(file: String) throws {
         let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let model = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
         let fileURL = MacAppSettingsFileStore.fileURL(forModelDirectory: model)
-        let mine = Data(#"{"version": 7, "modelProfiles": {"qwen": {"systemPrompt": "Mine"}}}"#.utf8)
+        let mine = Data(file.utf8)
         try mine.write(to: fileURL)
         let backup = root.appendingPathComponent(MacAppSettings.unreadableBackupName)
         try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: false)

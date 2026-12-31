@@ -811,7 +811,7 @@ public final class AppModel {
         #endif
         resolvedMCP.setApprovalHandler { [weak self] request in
             guard let self else { return .deny }
-            return await self.requestMCPApproval(request)
+            return await self.approveMCPCall(request)
         }
     }
 
@@ -3928,14 +3928,10 @@ public final class AppModel {
         _ = stopLocalTitles(for: [run.conversationID])
         run.scopedClient.cancel()
         // Cancel any running child sub-agent tasks belonging to this parent.
-        for child in conversationStore.children(of: conversationID) {
-            if let childRun = activeAnswerRuns[child.id] {
-                childRun.cancellationPending = true
-                childRun.cancellation.cancel()
-                childRun.scopedClient.cancel()
-            } else if child.subagentStatus == .running || child.subagentStatus == .queued {
-                conversationStore.setSubagentStatus(.cancelled, for: child.id)
-            }
+        // One with a run of its own is answering the user, not the parent.
+        for child in conversationStore.children(of: conversationID)
+        where activeAnswerRuns[child.id] == nil && (child.subagentStatus == .running || child.subagentStatus == .queued) {
+            conversationStore.setSubagentStatus(.cancelled, for: child.id)
         }
     }
 
@@ -5053,6 +5049,12 @@ public final class AppModel {
         mcpApprovalContinuation = next.continuation
         mcpApprovalRequest = next.request
         mcpApprovalConversationID = next.conversationID
+    }
+
+    /// Asks only while MCP is on. Turning it off later answers what is waiting.
+    private func approveMCPCall(_ request: AppMCPApprovalRequest) async -> AppMCPApprovalDecision {
+        guard mcpEnabled else { return .deny }
+        return await requestMCPApproval(request)
     }
 
     public func requestMCPApproval(_ request: AppMCPApprovalRequest,

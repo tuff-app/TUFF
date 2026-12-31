@@ -211,6 +211,8 @@ import TUFFTestSupport
         #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path).count == 2)
         try files.write(name, content: "fine")
         #expect(try files.read(name) == "fine")
+        // Whole Mac takes absolute paths.
+        #expect(AppWorkspaceFiles(root: "/").relativePath("/\u{301}a/b") == "\u{301}a/b")
     }
 
     /// A save that lands while a reviewed deletion is being applied is newer

@@ -454,8 +454,8 @@ enum MacAppSettingsFileStore {
                 // nine keys decode with a hard `decode` and a newer build is
                 // entitled to have moved any of them. Decoding first threw on
                 // exactly the files this branch exists to protect, and the throw
-                // reached the `catch` below, so an older
-                // build silently replaced a newer one's settings with its own
+                // reached the `catch` below, so an older build
+                // silently replaced a newer one's settings with its own
                 // defaults. A version gate that cannot survive a schema change
                 // gates nothing.
                 let stamp = try JSONDecoder().decode(VersionStamp.self, from: data)
@@ -514,16 +514,17 @@ enum MacAppSettingsFileStore {
                      fileManager: FileManager = .default) throws {
         guard settings.isValid() else { throw InvalidSettings() }
         let fileURL = fileURL(forModelDirectory: modelDirectory)
-        if let data = try? Data(contentsOf: fileURL),
-           let stamp = try? JSONDecoder().decode(VersionStamp.self, from: data),
-           stamp.version > MacAppSettings.currentVersion {
-            throw NewerSettingsOnDisk(version: stamp.version)
-        }
-        // A file loading could not read or set aside is not replaced either.
-        if fileManager.fileExists(atPath: fileURL.path),
-           (try? JSONDecoder().decode(MacAppSettings.self, from: Data(contentsOf: fileURL))) == nil,
-           !setAside(fileURL, as: MacAppSettings.unreadableBackupName, fileManager: fileManager) {
-            throw InvalidSettings()
+        if fileManager.fileExists(atPath: fileURL.path) {
+            let data = (try? Data(contentsOf: fileURL)) ?? Data()
+            if let stamp = try? JSONDecoder().decode(VersionStamp.self, from: data),
+               stamp.version > MacAppSettings.currentVersion {
+                throw NewerSettingsOnDisk(version: stamp.version)
+            }
+            // One that loading could not use or set aside is not replaced either.
+            if (try? JSONDecoder().decode(MacAppSettings.self, from: data))?.isValid() != true,
+               !setAside(fileURL, as: MacAppSettings.unreadableBackupName, fileManager: fileManager) {
+                throw InvalidSettings()
+            }
         }
         try fileManager.createDirectory(
             at: fileURL.deletingLastPathComponent(),
