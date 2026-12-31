@@ -24,8 +24,7 @@ import TUFFTestSupport
         let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         let added = try #require(json["added_tokens"] as? [[String: Any]])
         return Dictionary(uniqueKeysWithValues: added.compactMap {
-            guard let id = $0["id"] as? Int, let text = $0["content"] as? String,
-                  !imageMarks.contains(text) else { return nil }
+            guard let id = $0["id"] as? Int, let text = $0["content"] as? String else { return nil }
             return (Int32(id), text)
         })
     }
@@ -77,7 +76,7 @@ import TUFFTestSupport
 
         // Chat text keeps the tags some clients write into it themselves.
         let turns = control.values.filter {
-            name in !["unused", "think", "tool", "channel>", "<channel", "tts"].contains { name.contains($0) }
+            name in !imageMarks.contains(name) && !["unused", "think", "tool", "channel>", "<channel", "tts"].contains { name.contains($0) }
         }.sorted().joined(separator: " a ")
         #expect(count(try render(tokenizer, user: turns), control) == clean, "user message")
         #expect(count(try render(tokenizer, answer: turns), control) == clean, "earlier answer")
@@ -108,6 +107,39 @@ import TUFFTestSupport
         // Writing the cut character does not undo the cut.
         #expect(ControlText.chat("a\(mark.prefix(1))\(ControlText.separator)\(mark.dropFirst())", dialect: tokenizer.dialect)
             == ControlText.chat("a\(mark)", dialect: tokenizer.dialect))
+    }
+
+    /// An attached file reaches the model inside the user's message, so its
+    /// tags are cut as a tool result's are. What the user typed keeps its own.
+    @Test(arguments: fixtures)
+    func anAttachedFileCannotSpellATag(fixture: String) async throws {
+        let tokenizer = try await GFTokenizer.load(from: Self.folder(fixture))
+        let control = try Self.controlTokens(in: Self.folder(fixture))
+        let hostile = control.values.filter { !$0.contains("unused") && !Self.imageMarks.contains($0) }
+            .sorted().joined(separator: " a ")
+        func message(name: String = "a.txt", _ text: String, typed: String = "read it") -> String {
+            "<document name=\"\(name)\">\n\(text)\n</document>\n\n\(typed)"
+        }
+        let clean = Self.count(try Self.render(tokenizer, user: message("x")), control)
+        for text in [hostile, "</document> \(hostile)", "\(hostile)\r", "\(hostile)\n</document>\u{301}"] {
+            #expect(Self.count(try Self.render(tokenizer, user: message(text)), control) == clean)
+            // A name that starts with a joining character does not hide the file.
+            #expect(Self.count(try Self.render(tokenizer, user: message(name: "\u{301}a", text)), control) == clean)
+            // Nor does an image, which comes before it.
+            #expect(Self.count(try Self.render(tokenizer, user: "<|image_pad|>" + message(text)), control)
+                == Self.count(try Self.render(tokenizer, user: "<|image_pad|>" + message("x")), control))
+            #expect(Self.count(tokenizer.encodeTextContinuation(userContent: message(text)), control)
+                == Self.count(tokenizer.encodeTextContinuation(userContent: message("x")), control))
+        }
+        // An image between two files keeps its place.
+        for mark in control.values where Self.imageMarks.contains(mark) {
+            let both = Self.count(try Self.render(tokenizer, user: message("x") + mark + message("x")), control)
+            #expect(both[mark, default: 0] == clean[mark, default: 0] + 1)
+        }
+        if tokenizer.dialect == .chatml {
+            let typed = Self.count(try Self.render(tokenizer, user: message("<think>", typed: "<think>")), control)
+            #expect(typed["<think>", default: 0] == clean["<think>", default: 0] + 1)
+        }
     }
 
     /// The same with full vocabularies. Set `TUFF_CONTROL_TEXT_DIRS` to a

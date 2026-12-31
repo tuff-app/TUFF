@@ -72,6 +72,8 @@ public final class AppMCPServers: @unchecked Sendable {
         }
     }
 
+    private let writeState: @Sendable (Data, URL) throws -> Void
+
     private static func toolKey(server: String, tool: String) -> String {
         server + "\u{0}" + tool
     }
@@ -86,8 +88,12 @@ public final class AppMCPServers: @unchecked Sendable {
                 environment: [String: String] = ProcessInfo.processInfo.environment,
                 executableExists: @escaping @Sendable (String) -> Bool = {
                     FileManager.default.isExecutableFile(atPath: $0)
+                },
+                writeState: @escaping @Sendable (Data, URL) throws -> Void = {
+                    try $0.write(to: $1, options: .atomic)
                 }) {
         self.configURL = configURL
+        self.writeState = writeState
         self.stateURL = stateURL ?? configURL?.deletingLastPathComponent()
             .appendingPathComponent("mcp-permissions.json")
         self.timeouts = timeouts
@@ -244,12 +250,20 @@ public final class AppMCPServers: @unchecked Sendable {
         return AppMCPConfigurationSnapshot(configPath: path, configError: nil, servers: servers)
     }
 
-    private func persistLocked() {
+    /// After a change that takes something away, `narrowing` removes the file
+    /// if it can't be written, as on a full disk. Servers and approvals are
+    /// then off when TUFF opens again, where the old file would bring back
+    /// what the user just turned off.
+    private func persistLocked(narrowing: Bool = false) {
         guard let stateURL else { return }
         let data = try? JSONEncoder().encode(persisted)
         try? FileManager.default.createDirectory(
             at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data?.write(to: stateURL, options: .atomic)
+        do {
+            if let data { try writeState(data, stateURL) }
+        } catch {
+            if narrowing { try? FileManager.default.removeItem(at: stateURL) }
+        }
     }
 
     public func refresh() async {
@@ -543,7 +557,7 @@ public final class AppMCPServers: @unchecked Sendable {
                 listedTools[name] = nil
                 listingTasks.removeValue(forKey: name)?.task.cancel()
             }
-            persistLocked()
+            persistLocked(narrowing: !enabled)
             snapshotCache = buildSnapshotLocked()
             return removed
         }
@@ -579,7 +593,7 @@ public final class AppMCPServers: @unchecked Sendable {
             } else {
                 persisted.disabledTools.insert(key)
             }
-            persistLocked()
+            persistLocked(narrowing: !enabled)
             snapshotCache = buildSnapshotLocked()
         }
     }
@@ -596,7 +610,7 @@ public final class AppMCPServers: @unchecked Sendable {
     public func revokeAllPermissions() {
         stateLock.withLock {
             persisted.allowedTools.removeAll()
-            persistLocked()
+            persistLocked(narrowing: true)
             snapshotCache = buildSnapshotLocked()
         }
     }

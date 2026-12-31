@@ -177,6 +177,9 @@ public final class AppConversationStore {
     private var archive = AppConversationArchive()
     private var persistenceIsReadOnly = false
     private var lastSaveError: String?
+    /// Whether this store has read or written the archive. Until it has, one
+    /// it knows nothing about can appear, on a drive that was away.
+    private var knowsArchive = false
     /// The turn each sub-agent was started with. The chat can be edited or
     /// continued once its task is stopped, and the stopped runner's last
     /// updates must not land on what came after.
@@ -186,28 +189,37 @@ public final class AppConversationStore {
         self.repository = repository
         guard let repository else { return }
         do {
+            knowsArchive = repository.hasArchive
             archive = try repository.load()
-            conversations = archive.conversations.map { record in
-                var copy = record
-                if copy.subagentStatus == .running || copy.subagentStatus == .queued || copy.subagentStatus == .waiting {
-                    copy.subagentStatus = .cancelled
-                }
-                return copy
-            }.sorted { $0.updatedAt > $1.updatedAt }
+            conversations = Self.restored(archive)
             selectedConversationID = archive.selectedConversationID.flatMap { selected in
                 conversations.contains(where: { $0.id == selected }) ? selected : nil
             } ?? conversations.first?.id
             restoreSelectedTurns()
         } catch {
-            // Do not overwrite an archive this build cannot understand or
-            // decode. The in-memory chat remains usable.
-            if case .newerSchema? = error as? AppConversationPersistenceError {
-                persistenceError = "Your chats were saved by a newer version of TUFF. Update TUFF to see them. Until then, new chats aren't saved. The saved chats haven't been changed."
-            } else {
-                persistenceError = "TUFF couldn't read your saved chats, so they aren't shown and new chats aren't saved. The file hasn't been changed: \(repository.archiveURL.path)"
-            }
-            persistenceIsReadOnly = true
+            keepUnreadableArchive(repository, error)
         }
+    }
+
+    private static func restored(_ archive: AppConversationArchive) -> [AppConversationRecord] {
+        archive.conversations.map { record in
+            var copy = record
+            if copy.subagentStatus == .running || copy.subagentStatus == .queued || copy.subagentStatus == .waiting {
+                copy.subagentStatus = .cancelled
+            }
+            return copy
+        }.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// Do not overwrite an archive this build cannot understand or decode.
+    /// The in-memory chat remains usable.
+    private func keepUnreadableArchive(_ repository: AppConversationRepository, _ error: any Error) {
+        if case .newerSchema? = error as? AppConversationPersistenceError {
+            persistenceError = "Your chats were saved by a newer version of TUFF. Update TUFF to see them. Until then, new chats aren't saved. The saved chats haven't been changed."
+        } else {
+            persistenceError = "TUFF couldn't read your saved chats, so they aren't shown and new chats aren't saved. The file hasn't been changed: \(repository.archiveURL.path)"
+        }
+        persistenceIsReadOnly = true
     }
 
     public static func persistentDefault() -> AppConversationStore {
@@ -288,7 +300,7 @@ public final class AppConversationStore {
         guard let index = conversations.firstIndex(where: { $0.id == childID }),
               let turn = conversations[index].turns.firstIndex(where: { $0.id == delegatedTurnIDs[childID] }) else { return }
         // A message sent in this chat since then has a status of its own.
-        if pendingTurns[childID] == nil { conversations[index].subagentStatus = status }
+        if turn == conversations[index].turns.count - 1 { conversations[index].subagentStatus = status }
         conversations[index].updatedAt = now
         conversations[index].turns[turn].response = response
         conversations[index].turns[turn].thinking = thinking.isEmpty ? nil : thinking
@@ -758,11 +770,25 @@ public final class AppConversationStore {
 
     private func persistArchive() {
         guard let repository, !persistenceIsReadOnly else { return }
+        if !knowsArchive, repository.hasArchive {
+            // Saved chats that weren't there when TUFF opened. They join the
+            // list, at the end so that callers' indices still hold.
+            do {
+                let found = Self.restored(try repository.load())
+                let known = Set(conversations.map(\.id))
+                conversations += found.filter { !known.contains($0.id) }
+                knowsArchive = true
+            } catch {
+                keepUnreadableArchive(repository, error)
+                return
+            }
+        }
         archive = AppConversationArchive(
             selectedConversationID: selectedConversationID,
             conversations: conversations)
         do {
             try repository.save(archive)
+            knowsArchive = true
             if lastSaveError == persistenceError { persistenceError = nil }
             lastSaveError = nil
         } catch {

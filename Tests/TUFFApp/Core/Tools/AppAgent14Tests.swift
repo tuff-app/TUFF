@@ -187,6 +187,24 @@ struct AppAgent14Tests {
         #expect(child.turns.map(\.response) == ["new"])
     }
 
+    @Test("A late update from a stopped sub-agent leaves a finished follow-up's status alone")
+    @MainActor
+    func lateSubagentUpdateKeepsTheFollowUpStatus() throws {
+        let store = AppConversationStore()
+        store.recordCompletedTurn(AppChatTurn(prompt: "Parent", response: "Done"), attachments: [], modelID: "m")
+        let parentID = try #require(store.selectedConversationID)
+        let childID = store.createSubagentConversation(
+            parentID: parentID, task: "Child task", modelID: "m", capabilities: .none)
+        store.selectConversation(id: childID)
+        store.recordCompletedTurn(AppChatTurn(prompt: "More", response: "answer"), attachments: [], modelID: "m")
+        store.setSubagentStatus(.finished, for: childID)
+        store.updateSubagentTurn(childID: childID, status: .cancelled, response: "partial", thinking: "",
+                                 toolRounds: [], sources: [])
+        let child = try #require(store.conversations.first { $0.id == childID })
+        #expect(child.turns.map(\.response) == ["partial", "answer"])
+        #expect(child.subagentStatus == .finished)
+    }
+
     @Test("Stop in a running sub-agent's chat stops the answer it works for")
     @MainActor
     func stopFromTheSubagentsOwnChat() async throws {

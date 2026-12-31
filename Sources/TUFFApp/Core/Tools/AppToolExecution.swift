@@ -343,8 +343,9 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                     return refused(call, "The query repeats text from the user's files (\"\(copied)...\"). File contents are not sent to search providers.")
                 }
                 webRequests += 1
-                let response = try await toolbox.webSearch(query, count)
+                // Before the call: an error can carry the site's words too.
                 taintWebContent()
+                let response = try await toolbox.webSearch(query, count)
                 return searchResult(call, query: query, response: response,
                                     characterLimit: characterLimit)
             case .readWebpage(let url):
@@ -355,8 +356,8 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                     return refused(call, "Only pages returned by web_search or written by the user can be read.")
                 }
                 webRequests += 1
-                let page = try await toolbox.readWebpage(url)
                 taintWebContent()
+                let page = try await toolbox.readWebpage(url)
                 return pageResult(call, requested: url, page: page, characterLimit: characterLimit)
             case .searchFiles(let query, let count):
                 guard fileSearches < limits.maximumFileSearches else {

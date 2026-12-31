@@ -97,7 +97,7 @@ struct MCPServerEndpointTests {
         #expect(try await chat(["prompt": "Hi", "max_tokens": 20, "temperature": 0.5]) == ("Reply to test", false))
         #expect(try await chat(["prompt": "Hi", "temperature": 1]) == ("Reply to test", false))
         #expect(try await chat(["prompt": "Hi", "max_tokens": NSNull(), "model": NSNull()]) == ("Reply to test", false))
-        for (name, value) in [("max_tokens", "20"), ("max_tokens", 2.5),
+        for (name, value) in [("max_tokens", "20"), ("max_tokens", 2.5), ("max_tokens", true), ("temperature", false),
                               ("temperature", "hot"), ("temperature", 9),
                               ("system_prompt", ["Be brief"]), ("model", 4)] as [(String, Any)] {
             let reply = try await chat(["prompt": "Hi", name: value])

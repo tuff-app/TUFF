@@ -124,7 +124,9 @@ public enum MCPServerEndpoint {
             for name in ["model", "system_prompt"] where !((arguments[name] ?? "") is String) {
                 return toolTextOutcome(id: id, text: "\(name) must be a string.", isError: true)
             }
-            for name in ["max_tokens", "temperature"] where !((arguments[name] ?? 0) is NSNumber) {
+            // JSON's true and false are numbers to Foundation.
+            for name in ["max_tokens", "temperature"]
+            where ((arguments[name] ?? 0) as? NSNumber).map({ CFGetTypeID($0) == CFBooleanGetTypeID() }) ?? true {
                 return toolTextOutcome(id: id, text: "\(name) must be a number.", isError: true)
             }
             let requestedModel = (arguments["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

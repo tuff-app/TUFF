@@ -636,11 +636,10 @@ public struct AppLocalIndexer: Sendable {
                              maximumBytes: Int) throws -> Data {
         guard let canonicalRoot = canonicalPath(folder.path) else { throw AppLocalFileChanged() }
         let rootPath = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
-        guard file.path.hasPrefix(rootPath) else { throw AppLocalFileSkip(reason: "outside the folder") }
-        let components = file.path.dropFirst(rootPath.count)
-            .split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        guard !components.isEmpty,
-              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") }) else {
+        guard let relative = AppRelativePath.below(rootPath, file.path) else {
+            throw AppLocalFileSkip(reason: "outside the folder")
+        }
+        guard let components = AppRelativePath.names(in: relative) else {
             throw AppLocalFileSkip(reason: "unexpected path")
         }
         var parent = Darwin.open(canonicalRoot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)

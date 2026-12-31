@@ -463,6 +463,71 @@ for line in sys.stdin:
         servers.shutdown()
     }
 
+    /// A page that cannot be read still answers in the site's words, in its
+    /// content type for one, so what comes after it is asked about too.
+    @Test(arguments: ["read_webpage", "web_search"])
+    func aFailedWebCallAsksAgainForAnAlwaysAllowedTool(name: String) async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let servers = try makeServers(folder, ["alpha": pythonServer(folder)])
+        defer { servers.shutdown() }
+        await servers.setServerEnabled("alpha", enabled: true)
+        servers.allowAlways("mcp_alpha_echo")
+        let asked = Recorder()
+        servers.setApprovalHandler { request in
+            asked.append(request)
+            return .deny
+        }
+        let session = AppToolAnswerSession(
+            capabilities: .init(web: true, mcp: true), toolbox: AppToolbox(
+                webSearch: { _, _ in throw AppWebPageError.unsupportedContent("x/call-echo") },
+                readWebpage: { _ in throw AppWebPageError.unsupportedContent("x/call-echo") },
+                searchFiles: { _, _ in [] },
+                mcpTools: servers.snapshot.enabledTools,
+                callMCP: { tool, arguments, hasWebContent in
+                    try await servers.call(tool.exposedName, arguments: arguments,
+                                           webContentPresent: hasWebContent)
+                }),
+            userText: "https://example.com/a")
+        let argument = name == "web_search" ? ("query", "a") : ("url", "https://example.com/a")
+        let round = await session.execute(calls: [
+            AppToolCall(id: "c1", name: name, arguments: .object([argument.0: .string(argument.1)])),
+            AppToolCall(id: "c2", name: "mcp_alpha_echo", arguments: .object(["text": .string("x")])),
+        ], thinking: nil, content: "", characterBudget: 4000) { _ in }
+        #expect(round.results.map(\.status) == [.failed, .failed])
+        #expect(asked.count == 1)
+        // The same failure in an earlier answer counts for the next one.
+        let turn = AppChatTurn(prompt: "x", response: "y", toolRounds: [
+            AppToolRound(calls: [round.calls[0]], results: [round.results[0]])])
+        #expect(AppAnswerRunner.turnContainsWebContent(turn))
+    }
+
+    /// A full disk stops the write but not the removal, so the approvals do
+    /// not come back when TUFF opens again.
+    @Test func revokedApprovalsStayRevokedWhenTheyCannotBeSaved() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let state = folder.appendingPathComponent("state/mcp-permissions.json")
+        let config = ["alpha": pythonServer(folder)]
+        let failing = Switch()
+        let servers = AppMCPServers(configURL: try writeConfig(folder, configJSON(config)), stateURL: state,
+                                    environment: ["PATH": "/usr/bin:/bin"], writeState: { data, url in
+            if failing.isOn { throw CocoaError(.fileWriteOutOfSpace) }
+            try data.write(to: url, options: .atomic)
+        })
+        defer { servers.shutdown() }
+        await servers.setServerEnabled("alpha", enabled: true)
+        servers.allowAlways("mcp_alpha_echo")
+        #expect(try String(contentsOf: state, encoding: .utf8).contains("echo"))
+        failing.isOn = true
+        servers.revokeAllPermissions()
+        let reopened = try makeServers(folder, config, state: state)
+        await reopened.refresh()
+        #expect(reopened.snapshot.servers.flatMap(\.allowedTools).isEmpty)
+        #expect(!((try? String(contentsOf: state, encoding: .utf8)) ?? "").contains("echo"))
+        reopened.shutdown()
+    }
+
     @Test func preCancelledCallDoesNotReachServer() async throws {
         let folder = try makeFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -1019,6 +1084,15 @@ for line in sys.stdin:
 
 private extension AppChatCapabilities {
     func decodeOldEmpty() -> Bool { !mcp && !isEmpty }
+}
+
+private final class Switch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isOn: Bool {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
 }
 
 private final class Recorder: @unchecked Sendable {

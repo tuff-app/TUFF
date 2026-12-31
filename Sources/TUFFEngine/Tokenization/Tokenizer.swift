@@ -1115,7 +1115,7 @@ public struct GFTokenizer: @unchecked Sendable {
         modelVariant: ModelVariant? = nil,
         reasoning: ChatReasoning = .off
     ) -> [Int32] {
-        let content = ControlText.chat(userContent, dialect: dialect)
+        let content = ControlText.user(userContent, dialect: dialect)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         switch dialect {
         case .gemma:
@@ -1193,7 +1193,7 @@ public struct GFTokenizer: @unchecked Sendable {
             separatedBy: policy.placeholder).count - 1 == expected else {
             throw MultimodalPromptRendererError.reservedImageMarker
         }
-        let content = ControlText.chat(text, dialect: dialect)
+        let content = ControlText.user(text, dialect: dialect)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let template: [Int32]
         if openingConversation {

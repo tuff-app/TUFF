@@ -272,6 +272,50 @@ import TUFFRuntimeManagement
         try await controller.release(updated)
     }
 
+    /// 15.1.1 closed a hole in these two engines. Going back would open it
+    /// again without telling anyone.
+    @Test func anEngineWithAKnownHoleIsNotUsedAsARollback() async throws {
+        #expect(!InferenceEngineDistributionController.allowsRollback(
+            to: .init(packageID: "gemma-affine", version: .init(major: 15, minor: 1, patch: 0))))
+        #expect(!InferenceEngineDistributionController.allowsRollback(
+            to: .init(packageID: "qwen-hybrid-affine", version: .init(major: 15, minor: 0, patch: 0))))
+        #expect(InferenceEngineDistributionController.allowsRollback(
+            to: .init(packageID: "gemma-affine", version: .init(major: 15, minor: 1, patch: 1))))
+        #expect(InferenceEngineDistributionController.allowsRollback(
+            to: .init(packageID: "gpt-oss-mxfp4", version: .init(major: 13, minor: 8, patch: 0))))
+
+        let fixture = try fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        func signed(_ version: InferenceEngineVersion) throws -> SignedInferenceEngineManifest {
+            var payload = try #require(JSONSerialization.jsonObject(with: fixture.signed.payload) as? [String: Any])
+            payload["packageID"] = "qwen-hybrid-affine"
+            payload["version"] = ["major": version.major, "minor": version.minor, "patch": version.patch]
+            let bytes = try JSONSerialization.data(withJSONObject: payload)
+            return SignedInferenceEngineManifest(publisherKeyID: "test-key", payload: bytes,
+                signature: try fixture.signingKey.signature(for: SignedInferenceEngineManifest.signatureMessage(for: bytes)))
+        }
+        let next = InferenceEngineVersion(major: 15, minor: 1, patch: 1)
+        try await fixture.store.install(extractedDirectory: fixture.source, signedManifest: try signed(fixture.version))
+        try await fixture.store.install(extractedDirectory: fixture.source, signedManifest: try signed(next))
+        let old = InferenceEnginePackageReference(packageID: "qwen-hybrid-affine", version: fixture.version)
+        try await fixture.store.bindModel("model", to: [old])
+        try await fixture.store.markKnownGood("model", reference: old)
+        let catalog = InferenceEngineCatalog(publisherKeys: ["test-key": fixture.publicKey], releases: [
+            .init(packageID: "qwen-hybrid-affine", version: next, architectureIDs: ["ornith-1.5-9b"],
+                minimumMacOSMajorVersion: 15, manifestURL: URL(string: "https://github.com/fixture/manifest")!,
+                archiveURL: URL(string: "https://github.com/fixture/archive")!, archiveBytes: 17, installedBytes: 17)
+        ])
+        let controller = try InferenceEngineDistributionController(root: fixture.root.appendingPathComponent("engines"), catalog: catalog)
+        #expect(try await controller.acquireKnownGood("model", architectureID: "ornith-1.5-9b",
+            quantizationLayout: "affine", protocolVersion: 3, macOSMajorVersion: 15) == nil)
+        // Nor is it kept for later.
+        let updated = try await controller.acquire(architectureID: "ornith-1.5-9b", quantizationLayout: "affine",
+            protocolVersion: 3, macOSMajorVersion: 15)
+        try await controller.bindModel("model", engine: updated)
+        #expect(try await fixture.store.requirements(for: "model") == [.init(packageID: "qwen-hybrid-affine", version: next)])
+        try await controller.release(updated)
+    }
+
     @Test func engineUpdateDropsAKnownGoodSignedByARetiredPublisherKey() async throws {
         let fixture = try fixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }

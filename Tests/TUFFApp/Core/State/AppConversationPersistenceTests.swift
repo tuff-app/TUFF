@@ -178,6 +178,46 @@ private final class SessionCleanupClient: AppSessionInferenceClient, Sendable {
         #expect(try repository.load().conversations.first?.turns.map(\.response) == ["1", "2", "3"])
     }
 
+    /// The chats folder can be a link to a drive that is away when TUFF opens.
+    @MainActor
+    @Test func chatsOnADriveThatComesBackAreKept() throws {
+        let (root, repository) = makeRepository()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let before = AppConversationStore(repository: repository)
+        before.recordCompletedTurn(AppChatTurn(prompt: "old", response: "1"), attachments: [], modelID: "m")
+        let drive = root.deletingLastPathComponent().appendingPathComponent("drive-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: drive) }
+        let away = drive.appendingPathExtension("away")
+        defer { try? FileManager.default.removeItem(at: away) }
+        try FileManager.default.moveItem(at: repository.rootURL, to: away)
+        try FileManager.default.createSymbolicLink(at: repository.rootURL, withDestinationURL: drive)
+
+        let store = AppConversationStore(repository: repository)
+        #expect(store.conversations.isEmpty)
+        store.recordCompletedTurn(AppChatTurn(prompt: "new", response: "2"), attachments: [], modelID: "m")
+        #expect(store.persistenceError != nil)
+
+        try FileManager.default.moveItem(at: away, to: drive)
+        store.recordCompletedTurn(AppChatTurn(prompt: "newer", response: "3"), attachments: [], modelID: "m")
+        #expect(store.persistenceError == nil)
+        #expect(store.conversations.map { $0.turns.map(\.response) } == [["2", "3"], ["1"]])
+        #expect(try repository.load().conversations.map { $0.turns.map(\.response) } == [["2", "3"], ["1"]])
+    }
+
+    /// The same, when what comes back cannot be read.
+    @MainActor
+    @Test func anUnreadableArchiveThatAppearsLaterIsNotReplaced() throws {
+        let (root, repository) = makeRepository()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AppConversationStore(repository: repository)
+        try FileManager.default.createDirectory(at: repository.rootURL, withIntermediateDirectories: true)
+        try Data("not chats".utf8).write(to: repository.archiveURL)
+        store.recordCompletedTurn(AppChatTurn(prompt: "new", response: "2"), attachments: [], modelID: "m")
+        #expect(store.persistenceError != nil)
+        store.recordCompletedTurn(AppChatTurn(prompt: "newer", response: "3"), attachments: [], modelID: "m")
+        #expect(try Data(contentsOf: repository.archiveURL) == Data("not chats".utf8))
+    }
+
     @MainActor
     @Test func completedTurnsRestoreWithNameAndModelBinding() {
         let (root, repository) = makeRepository()

@@ -521,7 +521,12 @@ enum MacAppSettingsFileStore {
                 throw NewerSettingsOnDisk(version: stamp.version)
             }
             // One that loading could not use or set aside is not replaced either.
-            if (try? JSONDecoder().decode(MacAppSettings.self, from: data))?.isValid() != true,
+            // One from an older version is fine: loading migrates it.
+            var existing = try? JSONDecoder().decode(MacAppSettings.self, from: data)
+            if let version = existing?.version, version >= MacAppSettings.minimumMigratableVersion {
+                existing?.version = MacAppSettings.currentVersion
+            }
+            if existing?.isValid() != true,
                !setAside(fileURL, as: MacAppSettings.unreadableBackupName, fileManager: fileManager) {
                 throw InvalidSettings()
             }

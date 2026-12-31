@@ -373,6 +373,32 @@ import Testing
         }
     }
 
+    /// "/" and a combining mark after it are one Swift character. A path cut
+    /// by character hides the folder link before it.
+    @Test func aCombiningMarkDoesNotHideALinkedFolder() throws {
+        let box = try Self.sandbox()
+        defer { box.cleanUp() }
+        let outside = box.root.deletingLastPathComponent().appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let name = "\u{301}secret.txt"
+        try "outside text".write(toFile: outside.path + "/" + name, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: box.root.appendingPathComponent("link"),
+                                                   withDestinationURL: outside)
+        let root = try #require(canonicalPath(box.folder.path))
+        #expect(throws: AppLocalFileChanged.self) {
+            _ = try AppLocalIndexer.readVerified(
+                .init(path: root + "/link/" + name, size: 12, mtime: 0), in: box.folder, maximumBytes: 100)
+        }
+        #if os(macOS)
+        var packages: [String: Bool] = [:]
+        #expect(SandboxFileReader.accept("link/" + name, size: 12, mtime: 0, rootPath: root + "/",
+                                         limits: .standard, packages: &packages) == nil)
+        #expect(!SandboxFileReader.isValidRelativePath("/\u{301}a.txt"))
+        #expect(!SandboxFileReader.isValidCursor("a//\u{301}b"))
+        #expect(SandboxFileReader.isValidRelativePath("a/\u{301}b.txt"))
+        #endif
+    }
+
     // MARK: The tool store's indexing runs
 
     @MainActor

@@ -20,10 +20,13 @@ enum ControlText {
         var turns: String
         /// Tags inside a turn. Clients that keep a model's raw replies send
         /// them back in chat text, and the templates read them there, so only
-        /// tool data loses them.
+        /// tool data and attached files lose them.
         var tags: String
     }
 
+    /// In a user's message these stand for the images sent with it, which can
+    /// be between two attached files, so only tool data loses them.
+    private static let imageMark = "(<\\|)(?=(?:image|image_pad|vision_start|vision_end)\\|>)"
     private static let bracketMark = "(<\\|)(?!(?:image|image_pad|vision_start|vision_end)\\|>)(?=[A-Za-z0-9_]+\\|>)"
 
     private static func marks(_ dialect: ChatDialect) -> Marks? {
@@ -49,18 +52,19 @@ enum ControlText {
         text.replacingOccurrences(of: pattern, with: "$0\(separator)", options: .regularExpression)
     }
 
-    private static func cut(_ text: String, dialect: ChatDialect, tags: Bool) -> String {
+    private static func cut(_ text: String, dialect: ChatDialect, tags: Bool, images: Bool) -> String {
         guard let marks = marks(dialect) else { return text }
         var value = text
         if value.unicodeScalars.contains(separator) { value.unicodeScalars.removeAll { $0 == separator } }
         // By scalar: a character that joins the one after it hides it from `contains`.
         guard value.unicodeScalars.contains(where: { $0 == "<" || $0 == "~" }) else { return value }
-        return cut(value, tags ? marks.turns + "|" + marks.tags : marks.turns)
+        return cut(value, ([marks.turns] + (tags ? [marks.tags] : []) + (images ? [imageMark] : []))
+            .joined(separator: "|"))
     }
 
     private static func cut(_ value: JSONValue, dialect: ChatDialect) -> JSONValue {
         switch value {
-        case .string(let text): return .string(cut(text, dialect: dialect, tags: true))
+        case .string(let text): return .string(cut(text, dialect: dialect, tags: true, images: true))
         case .array(let items): return .array(items.map { cut($0, dialect: dialect) })
         case .object(let fields):
             return .object(Dictionary(fields.map {
@@ -73,19 +77,36 @@ enum ControlText {
     /// Qwen's templates write `<parameter=name>`, so a name can lack the ">"
     /// that would complete a marker.
     private static func cutName(_ name: String, dialect: ChatDialect) -> String {
-        var value = cut(name + ">", dialect: dialect, tags: true)
+        var value = cut(name + ">", dialect: dialect, tags: true, images: true)
         value.unicodeScalars.removeLast()
         return value
     }
 
     // MARK: Prompt parts
 
+    /// A user's message. TUFF puts attached files before what was typed, after
+    /// any images, each as a `<document>` block. They are data, so they lose
+    /// their tags like a tool result. A file can contain a closing
+    /// `</document>`, so the last one counts, and without one it is all file.
+    static func user(_ text: String, dialect: ChatDialect) -> String {
+        // Literal: a name can start with a character that joins the quote.
+        guard marks(dialect) != nil,
+              let start = text.range(of: "<document name=\"", options: .literal)?.lowerBound else {
+            return chat(text, dialect: dialect)
+        }
+        let end = text.range(of: "</document>", options: [.backwards, .literal], range: start..<text.endIndex)?
+            .upperBound ?? text.endIndex
+        return chat(String(text[..<start]), dialect: dialect)
+            + cut(String(text[start..<end]), dialect: dialect, tags: true, images: false)
+            + chat(String(text[end...]), dialect: dialect)
+    }
+
     /// What the user or the model wrote.
     static func chat(_ text: String, dialect: ChatDialect) -> String {
         switch dialect {
         case .inkling: InklingPrompt.safe(text)
         case .deepseek: DeepSeekPrompt.safe(text)
-        default: cut(text, dialect: dialect, tags: false)
+        default: cut(text, dialect: dialect, tags: false, images: false)
         }
     }
 
@@ -96,7 +117,10 @@ enum ControlText {
             guard message.role != .system, message.role != .developer else { return message }
             return InferenceChatMessage(
                 role: message.role,
-                content: message.content.map { cut($0, dialect: dialect, tags: message.role == .tool) },
+                content: message.content.map {
+                    message.role == .user ? user($0, dialect: dialect)
+                        : cut($0, dialect: dialect, tags: message.role == .tool, images: message.role == .tool)
+                },
                 thinking: message.thinking.map { chat($0, dialect: dialect) },
                 toolCalls: message.toolCalls.map {
                     InferenceToolCall(id: $0.id, name: $0.name, arguments: cut($0.arguments, dialect: dialect))
@@ -109,7 +133,7 @@ enum ControlText {
     static func tools(_ tools: [InferenceFunctionDefinition], dialect: ChatDialect) -> [InferenceFunctionDefinition] {
         guard marks(dialect) != nil else { return tools }
         return tools.map {
-            InferenceFunctionDefinition(name: $0.name, description: cut($0.description, dialect: dialect, tags: true),
+            InferenceFunctionDefinition(name: $0.name, description: cut($0.description, dialect: dialect, tags: true, images: true),
                                         parameters: cut($0.parameters, dialect: dialect))
         }
     }

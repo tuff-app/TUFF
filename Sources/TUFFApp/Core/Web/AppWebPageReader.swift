@@ -87,7 +87,9 @@ public struct AppWebPageReader: Sendable {
             // Keep the synchronous fixture parser fail-closed for this type.
             throw AppWebPageError.unsupportedContent("a PDF requiring the parser helper")
         default:
-            throw AppWebPageError.unsupportedContent(type)
+            // The site chooses this text, so only a plain type name is repeated.
+            let plain = type.count <= 100 && type.wholeMatch(of: /[a-z0-9]+\/[a-z0-9.+\-]+/) != nil
+            throw AppWebPageError.unsupportedContent(plain ? type : "an unknown type of file")
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw AppWebPageError.empty }

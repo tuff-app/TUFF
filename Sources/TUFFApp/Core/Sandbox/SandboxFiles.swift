@@ -149,12 +149,12 @@ struct SandboxFileReader: AppLocalFileReading {
     static func accept(_ relative: String, size: Int, mtime: Double, rootPath: String,
                        limits: AppLocalIndexLimits,
                        packages: inout [String: Bool]) -> AppLocalIndexer.FoundFile? {
-        guard isValidRelativePath(relative), size >= 0, mtime.isFinite else { return nil }
-        let components = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard isValidRelativePath(relative), size >= 0, mtime.isFinite,
+              let components = AppRelativePath.names(in: relative) else { return nil }
         // The folder's own children are level 1; the scan walks directories
         // down to `maximumDepth`, so their files sit one level deeper.
         guard components.count <= limits.maximumDepth + 1 else { return nil }
-        guard components.allSatisfy({ !$0.hasPrefix(".") }) else { return nil }
+        guard components.allSatisfy({ $0.utf8.first != UInt8(ascii: ".") }) else { return nil }
         let directories = components.dropLast()
         guard !directories.contains(where: { skippedDirectoryNames.contains($0) }) else { return nil }
         let path = rootPath + relative
@@ -189,13 +189,9 @@ struct SandboxFileReader: AppLocalFileReading {
     /// A path relative to the folder, as the server takes and gives it: not
     /// empty, not long, no empty, `.` or `..` part, no control character.
     static func isValidRelativePath(_ path: String) -> Bool {
-        guard !path.isEmpty, path.unicodeScalars.count <= maximumPathCharacters,
-              !path.hasPrefix("/") else { return false }
-        guard !path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
-            return false
-        }
-        return !path.split(separator: "/", omittingEmptySubsequences: false)
-            .contains { $0.isEmpty || $0 == "." || $0 == ".." }
+        path.unicodeScalars.count <= maximumPathCharacters
+            && !path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f })
+            && AppRelativePath.names(in: path) != nil
     }
 
     /// A cursor is the last path the sandbox looked at, listed or not, so
@@ -203,10 +199,7 @@ struct SandboxFileReader: AppLocalFileReading {
     /// oddly named one). It is sent back unchanged; it only has to be a
     /// plausible relative path.
     static func isValidCursor(_ cursor: String) -> Bool {
-        guard !cursor.isEmpty, cursor.unicodeScalars.count <= 8_192, !cursor.hasPrefix("/"),
-              !cursor.unicodeScalars.contains(where: { $0.value == 0 }) else { return false }
-        return !cursor.split(separator: "/", omittingEmptySubsequences: false)
-            .contains { $0.isEmpty || $0 == "." || $0 == ".." }
+        cursor.unicodeScalars.count <= 8_192 && AppRelativePath.names(in: cursor) != nil
     }
 
     /// Whether the Mac itself sees a file the app would index in the folder
@@ -250,10 +243,9 @@ struct SandboxFileReader: AppLocalFileReading {
             throw AppLocalSearchError.index("The folder could not be read.")
         }
         let rootPath = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
-        guard file.path.hasPrefix(rootPath) else {
+        guard let relative = AppRelativePath.below(rootPath, file.path) else {
             throw AppLocalFileSkip(reason: "outside the folder")
         }
-        let relative = String(file.path.dropFirst(rootPath.count))
         guard Self.isValidRelativePath(relative) else {
             throw AppLocalFileSkip(reason: "the path cannot be sent to the sandbox")
         }

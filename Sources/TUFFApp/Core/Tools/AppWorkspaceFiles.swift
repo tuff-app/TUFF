@@ -25,19 +25,9 @@ struct AppWorkspaceFiles: Sendable {
         root == "/" && path.utf8.first == UInt8(ascii: "/") ? String(decoding: path.utf8.dropFirst(), as: UTF8.self) : path
     }
 
-    /// The names in a relative path, or nil if it has an empty one, `.` or
-    /// `..`. Split by byte, as the file system does: "/" and a combining mark
-    /// after it are one Swift character that does not equal "/".
-    private static func names(in path: String) -> [String]? {
-        let names = path.utf8.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false)
-        guard !path.utf8.contains(0), names.allSatisfy({ !$0.isEmpty }) else { return nil }
-        let strings = names.map { String(decoding: $0, as: UTF8.self) }
-        return strings.contains(".") || strings.contains("..") ? nil : strings
-    }
-
     private func openParent(_ requestedPath: String, writing: Bool = false) throws -> (Int32, String) {
         let path = relativePath(requestedPath)
-        guard let components = Self.names(in: path), let name = components.last,
+        guard let components = AppRelativePath.names(in: path), let name = components.last,
               canonicalPath(root) == root else {
             throw Failure("Use a relative path inside the selected folder, without symlinks.")
         }
@@ -139,7 +129,7 @@ struct AppWorkspaceFiles: Sendable {
         var directory = Darwin.open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard directory >= 0 else { throw Failure("The selected folder is unavailable.") }
         if path != "." {
-            guard let components = Self.names(in: path) else {
+            guard let components = AppRelativePath.names(in: path) else {
                 close(directory); throw Failure("Use a relative directory inside the selected folder.")
             }
             for component in components {

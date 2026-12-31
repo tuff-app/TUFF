@@ -285,7 +285,7 @@ public struct AppAnswerRunner: Sendable {
         }
     }
 
-    private static func turnContainsWebContent(_ turn: AppChatTurn) -> Bool {
+    static func turnContainsWebContent(_ turn: AppChatTurn) -> Bool {
         if turn.sources.contains(where: { $0.kind == .web }) { return true }
         return roundsContainWebContent(turn.toolRounds, commandNetwork: turn.capabilities.commandNetwork)
     }
@@ -305,7 +305,7 @@ public struct AppAnswerRunner: Sendable {
                 }
                 switch AppToolName(rawValue: result.name) {
                 case .webSearch?, .readWebpage?, .listChats?, .searchChats?, .readChat?:
-                    return result.status == .succeeded
+                    return result.status == .succeeded || result.status == .failed
                 case .runCommand?:
                     return commandNetwork && (result.status == .succeeded || result.status == .failed)
                 default:

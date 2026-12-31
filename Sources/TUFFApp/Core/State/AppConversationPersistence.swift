@@ -270,8 +270,10 @@ public struct AppConversationRepository: Sendable {
         rootURL.appendingPathComponent("attachments", isDirectory: true)
     }
 
+    var hasArchive: Bool { FileManager.default.fileExists(atPath: archiveURL.path) }
+
     public func load() throws -> AppConversationArchive {
-        guard FileManager.default.fileExists(atPath: archiveURL.path) else {
+        guard hasArchive else {
             return AppConversationArchive()
         }
         let data = try Data(contentsOf: archiveURL)

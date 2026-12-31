@@ -62,12 +62,24 @@ public actor InferenceEngineDistributionController {
         // A rollback engine whose receipt no longer verifies (for example one
         // signed by an earlier publisher key) can't be used, so it isn't kept.
         var fallback: [InferenceEnginePackageReference] = []
-        for reference in rollback + retained where fallback.isEmpty {
+        for reference in rollback + retained where fallback.isEmpty && Self.allowsRollback(to: reference) {
             if (try? await store.status(packageID: reference.packageID, version: reference.version))?.verified == true {
                 fallback.append(reference)
             }
         }
         try await store.bindModel(modelID, to: [current] + fallback, directory: directory)
+    }
+
+    /// The oldest version of a package that is still safe to go back to. Older
+    /// ones let text from a page or a file pass for a message, so a failed
+    /// update must say so and not quietly run one of them.
+    private static let oldestRollback: [String: InferenceEngineVersion] = [
+        "gemma-affine": .init(major: 15, minor: 1, patch: 1),
+        "qwen-hybrid-affine": .init(major: 15, minor: 1, patch: 1),
+    ]
+
+    public static func allowsRollback(to reference: InferenceEnginePackageReference) -> Bool {
+        oldestRollback[reference.packageID].map { reference.version >= $0 } ?? true
     }
 
     public func markKnownGood(_ modelID: String, engine: InferenceEngineLease) async throws {
@@ -76,7 +88,8 @@ public actor InferenceEngineDistributionController {
 
     public func acquireKnownGood(_ modelID: String, architectureID: String, quantizationLayout: String,
                                  protocolVersion: Int, macOSMajorVersion: Int) async throws -> InferenceEngineLease? {
-        guard let reference = try await store.knownGood(for: modelID) else { return nil }
+        guard let reference = try await store.knownGood(for: modelID),
+              Self.allowsRollback(to: reference) else { return nil }
         return try await store.acquire(packageID: reference.packageID, version: reference.version,
             architectureID: architectureID, modelFormatVersion: 1, quantizationLayout: quantizationLayout,
             protocolVersion: protocolVersion, macOSMajorVersion: macOSMajorVersion)
