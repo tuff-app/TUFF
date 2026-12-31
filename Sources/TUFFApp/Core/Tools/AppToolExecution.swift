@@ -152,6 +152,9 @@ public final class AppToolAnswerSession: @unchecked Sendable {
     private var fileSearches = 0
     private var consecutiveRefusedRounds = 0
     private var failedCodingCalls: [AppToolCall] = []
+    /// MCP calls that timed out, which may still have done their work, and
+    /// ones the user denied. Neither runs again in this answer.
+    private var closedMCPCalls: [AppToolCall] = []
     /// URLs the model may read: those search returned and those the user
     /// wrote. A page's own links are not added, so retrieved text cannot send
     /// the reader somewhere new.
@@ -308,6 +311,9 @@ public final class AppToolAnswerSession: @unchecked Sendable {
             $0.name == call.name && $0.arguments == call.arguments
         }) {
             return refused(call, "This identical workspace call already failed. Inspect the error and change the approach before retrying.")
+        }
+        if closedMCPCalls.contains(where: { $0.name == call.name && $0.arguments == call.arguments }) {
+            return refused(call, "This identical call timed out or was denied. Do not repeat it. Continue without it.")
         }
         do {
             switch validated {
@@ -468,7 +474,10 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                          modelText: limited + (text.count > characterLimit ? "\n[Output truncated.]" : ""),
                          summary: failure.summary)
         } catch let error as AppMCPError {
-            failedCodingCalls.append(call)
+            switch error {
+            case .timeout, .denied: closedMCPCalls.append(call)
+            default: break
+            }
             taintLocalContext()
             taintWebContent()
             let text = "Failed: \(error)"

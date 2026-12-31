@@ -99,7 +99,7 @@ import TUFFTestSupport
         let turn = tokenizer.encodeTextContinuation(userContent: "a\(mark)b")
         #expect(Self.count(turn, control) == Self.count(tokenizer.encodeTextContinuation(userContent: "ab"), control))
         // Writing the cut character does not undo the cut.
-        #expect(ControlText.chat("a\(mark.prefix(1))\u{FDD0}\(mark.dropFirst())", dialect: tokenizer.dialect)
+        #expect(ControlText.chat("a\(mark.prefix(1))\(ControlText.separator)\(mark.dropFirst())", dialect: tokenizer.dialect)
             == ControlText.chat("a\(mark)", dialect: tokenizer.dialect))
     }
 

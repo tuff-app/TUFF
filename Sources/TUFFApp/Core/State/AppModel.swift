@@ -813,7 +813,9 @@ public final class AppModel {
         #endif
         resolvedMCP.setApprovalHandler { [weak self] request in
             guard let self else { return .deny }
-            return await self.requestMCPApproval(request)
+            let decision = await self.requestMCPApproval(request)
+            // MCP can be turned off while the sheet is open.
+            return await self.mcpEnabled ? decision : .deny
         }
     }
 
@@ -3811,8 +3813,8 @@ public final class AppModel {
                 }
             },
                                        mcpTools: capabilities.mcp ? mcpServers.snapshot.enabledTools : [],
-                                       callMCP: { tool, arguments, hasWebContent in
-                guard capabilities.mcp else {
+                                       callMCP: { [weak self] tool, arguments, hasWebContent in
+                guard capabilities.mcp, await self?.mcpEnabled == true else {
                     throw AppMCPError.disabled("MCP tools are turned off for this chat.")
                 }
                 return try await mcpServers.call(
@@ -5018,8 +5020,10 @@ public final class AppModel {
         mcpSnapshot = mcpServers.snapshot
     }
 
-    public func answerMCPApproval(_ decision: AppMCPApprovalDecision) {
-        guard let continuation = mcpApprovalContinuation else { return }
+    /// Answers the request with this ID and no other: the next one waiting
+    /// takes its place at once, and a second click must not land on it.
+    public func answerMCPApproval(_ decision: AppMCPApprovalDecision, for id: UUID) {
+        guard mcpApprovalRequest?.id == id, let continuation = mcpApprovalContinuation else { return }
         mcpApprovalContinuation = nil
         mcpApprovalRequest = nil
         mcpApprovalConversationID = nil
@@ -5059,7 +5063,7 @@ public final class AppModel {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.mcpApprovalRequest == request {
-                    self.answerMCPApproval(.deny)
+                    self.answerMCPApproval(.deny, for: request.id)
                 } else if let idx = self.mcpApprovalQueue.firstIndex(where: { $0.request == request }) {
                     let removed = self.mcpApprovalQueue.remove(at: idx)
                     removed.continuation.resume(returning: .deny)

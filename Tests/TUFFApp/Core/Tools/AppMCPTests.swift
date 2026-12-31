@@ -747,7 +747,7 @@ for line in sys.stdin:
                 try? await Task.sleep(for: .milliseconds(5))
             }
             #expect(model.mcpApprovalRequest == req)
-            model.answerMCPApproval(decision)
+            model.answerMCPApproval(decision, for: req.id)
             #expect(await task.value == decision)
         }
         let cancelled = Task { await model.requestMCPApproval(req) }
@@ -762,13 +762,181 @@ for line in sys.stdin:
         }
         let second = Task { await model.requestMCPApproval(req) }
         try? await Task.sleep(for: .milliseconds(50))
-        model.answerMCPApproval(.allowOnce)
+        model.answerMCPApproval(.allowOnce, for: req.id)
         #expect(await first.value == .allowOnce)
         for _ in 0..<200 where model.mcpApprovalRequest == nil {
             try? await Task.sleep(for: .milliseconds(5))
         }
-        model.answerMCPApproval(.deny)
+        model.answerMCPApproval(.deny, for: req.id)
         #expect(await second.value == .deny)
+    }
+
+    /// The next request takes the first one's place in the same sheet, so a
+    /// late or doubled click must not answer a request nobody has read.
+    @MainActor
+    @Test func aSecondClickDoesNotApproveTheNextRequest() async throws {
+        let model = makeAppModel(client: ScriptedInferenceClient([]), mcpServers: AppMCPServers(configURL: nil))
+        func request(_ text: String) -> AppMCPApprovalRequest {
+            AppMCPApprovalRequest(server: "alpha", tool: "mcp_alpha_echo", originalName: "echo",
+                                  arguments: .object(["text": .string(text)]))
+        }
+        let (one, two) = (request("one"), request("two"))
+        let first = Task { await model.requestMCPApproval(one) }
+        while model.mcpApprovalRequest == nil { try await Task.sleep(for: .milliseconds(5)) }
+        let second = Task { await model.requestMCPApproval(two) }
+        try await Task.sleep(for: .milliseconds(50))
+        model.answerMCPApproval(.alwaysAllow, for: one.id)
+        model.answerMCPApproval(.alwaysAllow, for: one.id)
+        #expect(await first.value == .alwaysAllow)
+        #expect(model.mcpApprovalRequest == two)
+        model.answerMCPApproval(.deny, for: two.id)
+        #expect(await second.value == .deny)
+    }
+
+    /// The person agreed to a tool of the server they were shown. If its
+    /// command changes while the sheet is open, that answer says nothing
+    /// about the new program.
+    @Test func anApprovalDoesNotCarryOverToAChangedServer() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let calls = folder.appendingPathComponent("marker")
+        let state = folder.appendingPathComponent("state.json")
+        let servers = try makeServers(folder, ["alpha": pythonServer(folder)], state: state)
+        await servers.setServerEnabled("alpha", enabled: true)
+        let changed = pythonServer(folder, "normal", marker: calls)
+        servers.setApprovalHandler { [self] _ in
+            _ = try? writeConfig(folder, configJSON(["alpha": changed]))
+            await servers.refresh()
+            await servers.setServerEnabled("alpha", enabled: true)
+            return .alwaysAllow
+        }
+        await #expect(throws: AppMCPError.self) {
+            try await servers.call("mcp_alpha_echo", arguments: .object(["text": .string("x")]))
+        }
+        #expect(!FileManager.default.fileExists(atPath: calls.path + ".calls"))
+        #expect(servers.snapshot.servers.first?.allowedTools == [])
+        servers.shutdown()
+    }
+
+    @Test func aToolTurnedOffWhileTheSheetIsOpenDoesNotRun() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let servers = try makeServers(folder, ["alpha": pythonServer(folder)])
+        await servers.setServerEnabled("alpha", enabled: true)
+        servers.setApprovalHandler { _ in
+            servers.setToolEnabled("mcp_alpha_echo", enabled: false)
+            return .allowOnce
+        }
+        await #expect(throws: AppMCPError.toolDisabled("mcp_alpha_echo")) {
+            try await servers.call("mcp_alpha_echo", arguments: .object(["text": .string("x")]))
+        }
+        servers.shutdown()
+    }
+
+    /// Turning MCP off stops an answer that is already running, whether its
+    /// next call would ask or was always allowed.
+    @MainActor
+    @Test(arguments: [false, true])
+    func turningMCPOffStopsTheRunningAnswersCalls(whileAsking: Bool) async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let marker = folder.appendingPathComponent("marker")
+        let servers = try makeServers(folder, ["alpha": pythonServer(folder, marker: marker)])
+        await servers.setServerEnabled("alpha", enabled: true)
+        servers.allowAlways("mcp_alpha_fail")
+        let echo = AppToolCall(id: "1", name: "mcp_alpha_echo", arguments: .object(["text": .string("x")]))
+        let allowed = AppToolCall(id: "2", name: "mcp_alpha_fail", arguments: .object([:]))
+        let client = ScriptedInferenceClient([
+            ToolLoopFixtures.callRound([echo]), ToolLoopFixtures.callRound([allowed]), ToolLoopFixtures.answer("Done."),
+        ])
+        let model = makeAppModel(client: client, mcpServers: servers)
+        model.modelPathText = folder.path
+        model.loadState = .ready(modelDirectory: folder, loadSeconds: 1)
+        model.mcpEnabled = true
+        model.promptText = "Go"
+        model.run()
+        for _ in 0..<400 where model.mcpApprovalRequest == nil { try await Task.sleep(for: .milliseconds(5)) }
+        let request = try #require(model.mcpApprovalRequest)
+        if whileAsking { model.mcpEnabled = false }
+        model.answerMCPApproval(.allowOnce, for: request.id)
+        model.mcpEnabled = false
+        for _ in 0..<400 where model.isRunning { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!model.isRunning)
+        let calls = (try? String(contentsOfFile: marker.path + ".calls", encoding: .utf8)) ?? ""
+        #expect(!calls.contains("fail"))
+        if whileAsking { #expect(calls.isEmpty) }
+        servers.shutdown()
+    }
+
+    /// A timed-out call may still have done its work, and a denied one was
+    /// answered. Neither may run again in the same answer.
+    @Test(arguments: [AppMCPError.timeout("tools/call"), .denied(server: "s", tool: "t"), .toolFailed("no such file")])
+    func timedOutAndDeniedCallsAreNotRepeated(error: AppMCPError) async throws {
+        let attempts = Mutex(0)
+        let tool = AppMCPTool(server: "s", originalName: "t", exposedName: "mcp_s_t",
+                              description: "d", inputSchema: .object(["type": .string("object")]))
+        let session = AppToolAnswerSession(
+            capabilities: .init(mcp: true), toolbox: AppToolbox(
+                webSearch: { _, _ in throw AppToolValidationError("unused") },
+                readWebpage: { _ in throw AppToolValidationError("unused") },
+                searchFiles: { _, _ in [] },
+                mcpTools: [tool],
+                callMCP: { _, _, _ in
+                    attempts.withLock { $0 += 1 }
+                    throw error
+                }),
+            userText: "hi")
+        for id in ["1", "2"] {
+            _ = await session.execute(
+                calls: [AppToolCall(id: id, name: "mcp_s_t", arguments: .object(["a": .integer(1)]))],
+                thinking: nil, content: "", characterBudget: 4000) { _ in }
+        }
+        // A tool that failed for its own reasons can be tried again.
+        #expect(attempts.withLock { $0 } == (error == .toolFailed("no such file") ? 2 : 1))
+    }
+
+    /// A server that never reads its input fills the pipe. Closing it must
+    /// not wait for that write.
+    @Test func shutdownDoesNotWaitForAServerThatStoppedReading() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let servers = try makeServers(folder, ["alpha": pythonServer(folder)],
+                                      timeouts: AppMCPTimeouts(launch: 5, initialize: 5, listTools: 5, callTool: 30))
+        await servers.setServerEnabled("alpha", enabled: true)
+        servers.setApprovalHandler { _ in .allowOnce }
+        // `hang` sleeps without reading, so the next large call blocks.
+        let hung = Task { try await servers.call("mcp_alpha_hang", arguments: .object([:])) }
+        try await Task.sleep(for: .milliseconds(300))
+        let blocked = Task {
+            try await servers.call("mcp_alpha_echo", arguments: .object(["text": .string(String(repeating: "a", count: 2_000_000))]))
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        let started = ContinuousClock.now
+        servers.shutdown()
+        #expect(ContinuousClock.now - started < .seconds(2))
+        _ = await hung.result
+        _ = await blocked.result
+        #expect(ContinuousClock.now - started < .seconds(5))
+    }
+
+    /// `npx` and `uvx` run the server as their own child.
+    @Test func shutdownEndsTheServersOwnChildren() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let pidFile = folder.appendingPathComponent("child.pid")
+        let script = folder.appendingPathComponent("server.py").path
+        let servers = try makeServers(folder, ["alpha": AppMCPServerConfig(
+            command: "/bin/sh",
+            args: ["-c", "/bin/sleep 300 & echo $! > '\(pidFile.path)'; /usr/bin/python3 '\(script)'; true"])])
+        await servers.setServerEnabled("alpha", enabled: true)
+        #expect(servers.hasTool("mcp_alpha_echo"))
+        let pid = try #require(Int32(String(contentsOf: pidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)))
+        #expect(kill(pid, 0) == 0)
+        servers.shutdown()
+        for _ in 0..<100 where kill(pid, 0) == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(kill(pid, 0) != 0)
+        kill(pid, SIGKILL)
     }
 }
 

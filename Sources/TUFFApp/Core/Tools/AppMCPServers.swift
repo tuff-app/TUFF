@@ -611,8 +611,8 @@ public final class AppMCPServers: @unchecked Sendable {
             throw AppMCPError.unknownTool(exposedName)
         }
         let key = Self.toolKey(server: tool.server, tool: tool.originalName)
-        let alreadyAllowed = stateLock.withLock {
-            persisted.allowedTools.contains(key)
+        let (alreadyAllowed, asked) = stateLock.withLock {
+            (persisted.allowedTools.contains(key), persisted.servers[tool.server])
         }
         // A page in this answer can contain text that drives an always-allowed
         // tool, and MCP servers run outside the sandbox. Ask again in that
@@ -630,17 +630,21 @@ public final class AppMCPServers: @unchecked Sendable {
                 decision = .deny
             }
             if Task.isCancelled { throw CancellationError() }
-            switch decision {
-            case .deny:
+            guard decision != .deny else {
                 throw AppMCPError.denied(server: tool.server, tool: tool.originalName)
-            case .alwaysAllow:
-                stateLock.withLock {
+            }
+            // The sheet can stay open for a long time. The answer covers the
+            // server and tool it showed, not what has replaced them since.
+            try stateLock.withLock {
+                guard let asked, asked.enabled, persisted.servers[tool.server] == asked else {
+                    throw AppMCPError.disabled(tool.server)
+                }
+                guard !persisted.disabledTools.contains(key) else { throw AppMCPError.toolDisabled(exposedName) }
+                if decision == .alwaysAllow {
                     persisted.allowedTools.insert(key)
                     persistLocked()
                     snapshotCache = buildSnapshotLocked()
                 }
-            case .allowOnce:
-                break
             }
         }
         try Task.checkCancellation()

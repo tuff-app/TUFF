@@ -148,8 +148,8 @@ struct RootView: View {
         }
         .sheet(isPresented: Binding(
             get: { model.mcpApprovalRequest != nil },
-            set: { presented in if !presented, model.mcpApprovalRequest != nil {
-                model.answerMCPApproval(.deny)
+            set: { presented in if !presented, let request = model.mcpApprovalRequest {
+                model.answerMCPApproval(.deny, for: request.id)
             } })) {
             if let request = model.mcpApprovalRequest {
                 TUFFNoticeCard(
@@ -158,9 +158,9 @@ struct RootView: View {
                     message: "\(request.server) wants to run \(request.originalName) with arguments:\n\(request.displayArgumentsText)",
                     actions: [
                         // Deny is the default, as it was in the alert.
-                        .primary("Deny") { model.answerMCPApproval(.deny) },
-                        .secondary("Allow once") { model.answerMCPApproval(.allowOnce) },
-                        .secondary("Always allow this tool") { model.answerMCPApproval(.alwaysAllow) },
+                        .primary("Deny") { model.answerMCPApproval(.deny, for: request.id) },
+                        .secondary("Allow once") { model.answerMCPApproval(.allowOnce, for: request.id) },
+                        .secondary("Always allow this tool") { model.answerMCPApproval(.alwaysAllow, for: request.id) },
                     ],
                     scrollableMessage: true)
                 .presentationBackground(TUFFDesign.cardColor)
