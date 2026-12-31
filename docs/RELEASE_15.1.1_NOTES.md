@@ -9,6 +9,7 @@ Security and bug fixes for the tools added in 14.0.0. I'd update if you use MCP 
 - A web page that can't be read now counts as web content too, so an MCP tool you always allow asks again after it.
 - A file path with an unusual character after a slash could follow a link out of the chosen folder. It can't now.
 - Continue is no longer offered for a cut-off answer that used tools. It dropped what the tools had returned, so an MCP tool you always allow could run without asking after the model had read a web page. Send a new message instead.
+- If you press Send while the model loads and then open another chat or change the message, TUFF no longer sends whatever is in the message box when the model is ready. It sends what you pressed Send on, or nothing.
 - If Continue can't start, the unfinished answer stays where it is. It used to be removed, and its text went out with your next message, even in another chat.
 - The approval card spells out hidden characters and ones that reorder text, so what you read is what runs.
 - If you moved TUFF's data folder to another disk, chat file tools and commands can no longer change it there.
@@ -26,6 +27,7 @@ Security and bug fixes for the tools added in 14.0.0. I'd update if you use MCP 
 
 - If your chats are on a drive that was away when TUFF opened, they join the list when it's back. TUFF doesn't write over them.
 - If saving a chat fails once, for example on a full disk, TUFF tries again on the next change and tells you. It used to stop saving until you restarted it.
+- Continue keeps what was already written if you quit before it's done, leaves earlier file changes waiting for review alone, and counts the unfinished answer when Auto picks a context size. It turns thinking off for the rest of the answer, and isn't offered for a model that always thinks.
 - Stop works from a sub-agent's chat.
 - A late update from a sub-agent can't change a newer answer.
 - When you approve a deletion, a version another program saves over the file at that moment is kept.

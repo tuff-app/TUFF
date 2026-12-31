@@ -608,7 +608,7 @@ public final class AppConversationStore {
         conversations[index].turns.append(AppPersistedChatTurn(
             id: turn.id,
             prompt: turn.prompt,
-            response: "",
+            response: turn.response,
             thinking: nil,
             attachments: durableAttachments,
             documents: turn.documents,

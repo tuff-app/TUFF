@@ -225,6 +225,45 @@ import TUFFEngine
         #expect(client.requests.count == 4)
     }
 
+    /// The part already written counts toward the context, is saved with the
+    /// new turn before the first token, and follows its own thinking.
+    @MainActor
+    @Test func aContinuedAnswerIsSavedAndCountedFromTheStart() async throws {
+        let start = String(repeating: "A long start. ", count: 200)
+        let client = ScriptedInferenceClient([
+            [ToolLoopFixtures.token(start),
+             .finished(ToolLoopFixtures.diagnostics(stop: .maxTokens))],
+            [ToolLoopFixtures.token("End."), .finished(ToolLoopFixtures.diagnostics())]])
+        let model = readyModel(client: client,
+                               transport: FixtureHTTPTransport { _ in .html(DuckDuckGoFixtures.ordinary) })
+        model.reasoning = .on
+        model.promptText = "First"
+        model.run()
+        try await waitUntilIdle(model)
+        let before = model.contextUsage.estimatedTokens
+        model.pendingAssistantPrefix = start
+        #expect(model.contextUsage.estimatedTokens > before + 500)
+        model.pendingAssistantPrefix = nil
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tuff-continue-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try "old".write(to: folder.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        var review = AppWorkspaceReview()
+        _ = try review.proposeDelete(root: "/private" + folder.path, path: "a.txt")
+        model.workspaceReviews[try #require(model.conversationStore.selectedConversationID)] = review
+
+        model.continueLastAnswer()
+        // Quitting here must not lose what was already saved.
+        #expect(model.isRunning)
+        #expect(model.conversationStore.selectedConversation?.turns.map(\.response) == [start])
+        try await waitUntilIdle(model)
+        #expect(client.requests.map(\.reasoning) == [.on, .off])
+        #expect(model.reasoning == .on)
+        #expect(model.conversation.map(\.response) == [start + "End."])
+        #expect(model.workspaceEdits.map(\.id) == review.edits.map(\.id) && !review.edits.isEmpty)
+    }
+
     /// A Continue that can't start must leave the answer where it is, and its
     /// text must not reach whatever is sent next.
     @MainActor

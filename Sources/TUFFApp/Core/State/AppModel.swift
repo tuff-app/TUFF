@@ -113,9 +113,17 @@ public final class AppModel {
     @ObservationIgnored private var filesSandboxTask: Task<Void, Never>?
     #endif
     public let deviceCapabilities: TUFFDeviceCapabilities
-    private var runsAfterCurrentLoad = false {
-        didSet { if !runsAfterCurrentLoad { continuationAfterLoad = nil } }
+    /// What waits for the model to load before it is sent.
+    private struct QueuedSubmission: Equatable {
+        var conversationID: UUID?
+        var prompt: String
+        var documents: [AppDocumentAttachment]
+        var images: [AppImageAttachment]
+        /// The answer to carry on; nil for a message.
+        var continuedTurnID: UUID?
     }
+    private var queuedSubmission: QueuedSubmission?
+    private var runsAfterCurrentLoad: Bool { queuedSubmission != nil }
     private var autoWorkloadKey = "text-cold-short-t0"
     /// Runs the bounded one-time Auto calibration the first time each model
     /// loads on this Mac. Enabled whenever settings persistence is active;
@@ -2529,7 +2537,7 @@ public final class AppModel {
     public func cancelLoad() {
         guard canCancelLoad, let lifecycle = client as? AppModelLifecycleClient else { return }
         if case .loading(.calibratingAuto) = loadState { client.cancel() }
-        runsAfterCurrentLoad = false
+        queuedSubmission = nil
         loadState = .cancelling
         loadGeneration &+= 1
         loadTask?.cancel()
@@ -2550,7 +2558,7 @@ public final class AppModel {
 
     public func unloadModel() {
         guard canUnloadModel, let lifecycle = client as? AppModelLifecycleClient else { return }
-        runsAfterCurrentLoad = false
+        queuedSubmission = nil
         loadState = .unloading
         unloadGeneration &+= 1
         let generation = unloadGeneration
@@ -3427,17 +3435,17 @@ public final class AppModel {
             _ = seconds
         case .failed(let loadError):
             pendingExplicitLoadRuntimeKey = nil
-            runsAfterCurrentLoad = false
+            queuedSubmission = nil
             error = loadError
         }
-        if case .ready = state, runsAfterCurrentLoad {
-            let continuation = continuationAfterLoad
-            runsAfterCurrentLoad = false
-            guard let continuation else { return run() }
-            // Only the answer Continue was pressed on, in the chat it is in,
-            // and not once something else was typed.
-            if conversationStore.selectedConversationID == continuation.conversationID,
-               conversation.last?.id == continuation.turnID, canStartContinuation {
+        if case .ready = state, let queued = queuedSubmission {
+            queuedSubmission = nil
+            // The user can open another chat or keep typing during a load.
+            // Only what they pressed Send or Continue on is sent.
+            guard queued == composedSubmission(continuing: queued.continuedTurnID) else { return }
+            if queued.continuedTurnID == nil {
+                run()
+            } else if queued.continuedTurnID == conversation.last?.id, canStartContinuation {
                 continueAnswer()
             }
         }
@@ -3581,7 +3589,7 @@ public final class AppModel {
                     runtimeOptions.prefillEnabled = plan.expertCacheSlots >= 16
                     runtimeOptions.denseResidencyPolicy = plan.denseResidencyPolicy
                     runtimeOptions.retainedConversationBytes = plan.retainedConversationBytes
-                    runsAfterCurrentLoad = true
+                    queuedSubmission = composedSubmission()
                     beginLoad()
                     return
                 }
@@ -3610,7 +3618,7 @@ public final class AppModel {
                     runtimeOptions.prefillEnabled = true
                     runtimeOptions.denseResidencyPolicy = plan.denseResidencyPolicy
                     runtimeOptions.retainedConversationBytes = plan.retainedConversationBytes
-                    runsAfterCurrentLoad = true
+                    queuedSubmission = composedSubmission()
                     beginLoad()
                     return
                 }
@@ -3620,7 +3628,7 @@ public final class AppModel {
                 return
             }
             if automaticMemory, let loadedRuntimeKey, loadedRuntimeKey != currentRuntimeKey {
-                runsAfterCurrentLoad = true
+                queuedSubmission = composedSubmission()
                 beginLoad()
                 return
             }
@@ -3697,7 +3705,9 @@ public final class AppModel {
         conversationStore.beginTurn(
             AppChatTurn(
                 prompt: outputPromptText,
-                response: "",
+                // A continued answer's start was saved before; quitting now
+                // must not lose it.
+                response: request.assistantPrefix,
                 documents: outputDocumentAttachments,
                 images: retained,
                 modelID: selectedProviderKey,
@@ -3918,12 +3928,17 @@ public final class AppModel {
         }
     }
 
+    private func composedSubmission(continuing turnID: UUID? = nil) -> QueuedSubmission {
+        QueuedSubmission(conversationID: conversationStore.selectedConversationID, prompt: promptText,
+                         documents: documentAttachments, images: imageAttachments, continuedTurnID: turnID)
+    }
+
     public func submit() {
         guard canSubmit else { return }
         if canRun {
             run()
         } else {
-            runsAfterCurrentLoad = true
+            queuedSubmission = composedSubmission()
             loadModel()
         }
     }
@@ -4004,6 +4019,7 @@ public final class AppModel {
             submit()
             return
         }
+        let sent = composedSubmission()
         Task { @MainActor [weak self] in
             for _ in 0..<600 {
                 guard let self else { return }
@@ -4011,6 +4027,10 @@ public final class AppModel {
                 try? await Task.sleep(for: .milliseconds(20))
             }
             guard let self, !self.isAddingImages else { return }
+            // Only the images may have changed since.
+            var now = self.composedSubmission()
+            now.images = sent.images
+            guard now == sent else { return }
             self.submit()
         }
     }
@@ -4041,9 +4061,11 @@ public final class AppModel {
     /// Harmony writes its answer inside a channel the prompt has not opened at
     /// the point generation begins, so text appended after the generation
     /// prompt would not land in the reply. Gemma and ChatML both end their
-    /// prompt exactly where the assistant's text starts.
+    /// prompt exactly where the assistant's text starts. A model that always
+    /// thinks first can't go straight on with its answer either.
     private var supportsAssistantContinuation: Bool {
         usesLocalRuntime && selectedDescriptor.family != .gptOss
+            && selectedDescriptor.reasoningControl != .alwaysOn
     }
 
     private var lastRunWasCutOff: Bool {
@@ -4074,6 +4096,11 @@ public final class AppModel {
         let review = workspaceReviews[chat.id]
         #endif
         guard editMessage(last) else { return }
+        #if os(macOS)
+        // This answer used no tools, so what waits for review is from
+        // earlier ones and stays.
+        workspaceReviews[chat.id] = review
+        #endif
         pendingAssistantPrefix = last.response
         submit()
         guard pendingAssistantPrefix != nil else { return }
@@ -4081,21 +4108,16 @@ public final class AppModel {
         promptText = ""
         clearDocuments()
         conversationStore.putBack(saved, in: chat.id)
-        #if os(macOS)
-        workspaceReviews[chat.id] = review
-        #endif
         diagnostics = previous.diagnostics
         if error == nil { error = previous.error }
-        if runsAfterCurrentLoad { continuationAfterLoad = (chat.id, last.id) }
+        // The run may have started a load first. The answer stays in its chat
+        // until that is done.
+        if runsAfterCurrentLoad { queuedSubmission = composedSubmission(continuing: last.id) }
     }
 
     /// Text the run being started should treat as the beginning of the answer.
     /// Set only while `continueAnswer` starts that run.
-    private var pendingAssistantPrefix: String?
-
-    /// The answer to carry on once the model has loaded. It stays in its chat
-    /// until then.
-    private var continuationAfterLoad: (conversationID: UUID, turnID: UUID)?
+    var pendingAssistantPrefix: String?
 
     // MARK: - System prompt
 
@@ -4161,6 +4183,7 @@ public final class AppModel {
             }
             draft += AppContextUsage.overheadTokensPerMessage
         }
+        if let pendingAssistantPrefix { draft += AppContextUsage.tokens(inText: pendingAssistantPrefix) }
         return AppContextUsage(
             historyTokens: history,
             draftTokens: draft,
@@ -4268,7 +4291,9 @@ public final class AppModel {
             imageAttachments: imageAttachments,
             maxNewTokens: maxNewTokensOverride ?? effective.maxContextTokens,
             maxContextTokens: effective.maxContextTokens,
-            reasoning: selectedDescriptor.family == .gptOss
+            // A continued answer already had its thinking. Left on, Qwen would
+            // open a new thought and put the rest of the answer in it.
+            reasoning: selectedDescriptor.family == .gptOss || pendingAssistantPrefix != nil
                 ? .off
                 : (selectedDescriptor.reasoningControl == .alwaysOn ? .on : reasoning),
             reasoningEffort: selectedDescriptor.family == .gptOss
@@ -4953,7 +4978,7 @@ public final class AppModel {
     }
 
     #if os(macOS)
-    private var workspaceReviews: [UUID: AppWorkspaceReview] = [:]
+    var workspaceReviews: [UUID: AppWorkspaceReview] = [:]
 
     public var workspaceEdits: [AppWorkspaceEdit] {
         guard let id = conversationStore.selectedConversationID else { return [] }

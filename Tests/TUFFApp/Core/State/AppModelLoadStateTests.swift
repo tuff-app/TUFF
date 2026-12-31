@@ -52,6 +52,48 @@ import Testing
         #expect(!model.isLoadingForSubmission)
     }
 
+    /// What is sent when the model is ready is what Send was pressed on.
+    @MainActor
+    @Test(arguments: ["new chat", "edit", "attach", "back again"])
+    func aWaitingMessageIsNotReplacedByAnotherDraft(change: String) async throws {
+        let directory = try makeCompleteModelInstall("load-then-other-draft")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let client = MockLifecycleInferenceClient()
+        client.suspendLoads = true
+        let model = makeAppModel(modelDirectory: directory, client: client)
+        model.conversationStore.recordCompletedTurn(
+            AppChatTurn(prompt: "Earlier", response: "Yes"), attachments: [], modelID: model.selectedProviderKey)
+        let first = try #require(model.conversationStore.selectedConversationID)
+        model.promptText = "Send this"
+        model.submit()
+        await client.waitForLoadStart()
+
+        switch change {
+        case "edit": model.promptText = "Send this, but"
+        case "attach": model.conversationStore.documentAttachments = [AppDocumentAttachment(displayName: "a.txt", text: "a")]
+        default:
+            model.clearOutput()
+            model.promptText = "Not sent yet"
+            if change == "back again" { model.conversationStore.selectConversation(id: first) }
+        }
+        let draft = model.promptText
+        client.releaseLoads()
+        for _ in 0..<400 where !model.loadState.isReady || model.isRunning {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(!model.isLoadingForSubmission)
+        if change == "back again" {
+            #expect(client.generationCallCount() == 1)
+            #expect(client.lastGenerationRequest()?.prompt == "Send this")
+        } else {
+            #expect(client.generationCallCount() == 0)
+            #expect(model.promptText == draft)
+            #expect(model.canSubmit)
+        }
+    }
+
     @MainActor
     @Test func failedLoadKeepsDraftAndNeverRunsQueuedSubmission() async throws {
         let directory = try makeCompleteModelInstall("failed-load-submit")
