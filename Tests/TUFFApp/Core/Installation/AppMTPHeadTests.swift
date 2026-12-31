@@ -147,7 +147,10 @@ import TUFFRepackCore
         #expect(model.mtpInstallTargetModelID == nil)
 
         model.installMTPHead(for: install)
-        await Self.waitUntil { model.mtpHeadStatus(for: install) == .installed && model.mtpInstallState == .idle }
+        // The state turns idle just before the target is cleared.
+        await Self.waitUntil {
+            model.mtpHeadStatus(for: install) == .installed && model.mtpInstallTargetModelID == nil
+        }
         #expect(installer.installedModelDirectories == [install.directoryURL])
         #expect(model.mtpInstallTargetModelID == nil)
         // The row stays, now offering Remove.

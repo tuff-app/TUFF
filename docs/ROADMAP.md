@@ -7,9 +7,10 @@ change what I work on next.
 
 ## Known limits
 
-- **Search hasn't been checked on every model.** GPT-OSS 120B, MiniMax M2.7,
-  DeepSeek V4.1 Flash, Bonsai 2 27B and Bonsai 2.5 27B support tools, but there
-  is no recorded search run on them. Flint 40B has only had one question.
+- **Search hasn't been checked on every model.** DeepSeek V4.1 Flash and Bonsai
+  2.5 27B support tools, but there is no recorded search run on them. The same
+  goes for GPT-OSS 120B, MiniMax M2.7 and Bonsai 2 27B, and Flint 40B has only
+  had one question. Those four are Legacy, so I don't plan to check them.
 
 ## Next
 
