@@ -148,17 +148,20 @@ struct OutputPaneView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(TUFFMacTheme.accentTextColor)
+            .accessibilityLabel("Back to \(parent.title)")
             Text("·")
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(TUFFDesign.tertiaryTextColor)
+                .accessibilityHidden(true)
             Text("Sub-agent")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(TUFFDesign.secondaryTextColor)
             if let status = child.subagentStatus {
-                Text(status.rawValue.capitalized)
+                Text(status.label)
                     .appFont(.caption2.weight(.semibold))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Color.primary.opacity(0.06), in: Capsule())
-                    .foregroundStyle(status == .failed ? .red : .secondary)
+                    .foregroundStyle(status == .failed ? AnyShapeStyle(TUFFMacTheme.accentTextColor)
+                                     : AnyShapeStyle(TUFFDesign.secondaryTextColor))
             }
             Spacer(minLength: 0)
         }
@@ -261,12 +264,12 @@ struct OutputPaneView: View {
             } else if let placeholderHint {
                 Text(placeholderHint)
                     .appFont(.callout)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(TUFFDesign.tertiaryTextColor)
             }
             if let detail = model.presentation.detail {
                 Text(detail)
                     .appFont(.caption)
-                    .foregroundStyle(model.presentation.severity == .error ? TUFFMacTheme.accentTextColor : .secondary)
+                    .foregroundStyle(model.presentation.severity == .error ? TUFFMacTheme.accentTextColor : TUFFDesign.secondaryTextColor)
                     .multilineTextAlignment(.center)
                     .transition(.opacity)
             }
@@ -363,7 +366,7 @@ struct SubmittedImageThumbnail: View {
                     .clipped()
             } else {
                 Image(systemName: "photo")
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(TUFFDesign.tertiaryTextColor)
                     .frame(width: maximumSize.width, height: maximumSize.height)
             }
         }

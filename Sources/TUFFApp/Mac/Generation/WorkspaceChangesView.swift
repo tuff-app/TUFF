@@ -20,7 +20,7 @@ struct WorkspaceChangesView: View {
                     edit: edit, isBusy: isBusy, isOnly: edits.count == 1,
                     canApply: model.canApplyWorkspaceEdit(edit),
                     resolve: { apply in resolve([edit], apply: apply) })
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .tuffTransition(.opacity.combined(with: .move(edge: .top)))
             }
             if let applyError {
                 Label(applyError, systemImage: "exclamationmark.triangle.fill")
@@ -39,6 +39,7 @@ struct WorkspaceChangesView: View {
         HStack(spacing: 8) {
             Text("Review changes")
                 .appFont(.headline)
+                .accessibilityAddTraits(.isHeader)
             Text("\(edits.count) file\(edits.count == 1 ? "" : "s")")
                 .appFont(.caption)
                 .foregroundStyle(TUFFDesign.secondaryTextColor)
@@ -62,10 +63,16 @@ struct WorkspaceChangesView: View {
             do {
                 try model.resolveWorkspaceEdit(edit, apply: apply)
             } catch {
-                applyError = "\(AppFileNameText.safe((edit.path as NSString).lastPathComponent)): \(error)"
-                break
+                let message = "\(AppFileNameText.safe((edit.path as NSString).lastPathComponent)): \(error)"
+                applyError = message
+                TUFFAnnouncer.say(message)
+                return
             }
         }
+        // The card has gone by now, taking VoiceOver's cursor with it.
+        let subject = edits.count == 1
+            ? AppFileNameText.safe((edits[0].path as NSString).lastPathComponent) : "\(edits.count) files"
+        TUFFAnnouncer.say(apply ? "Applied changes to \(subject)" : "Discarded changes to \(subject)")
     }
 }
 
@@ -83,6 +90,12 @@ private struct WorkspaceEditSection: View {
 
     private var fileName: String { AppFileNameText.safe((edit.path as NSString).lastPathComponent) }
     private var safePath: String { AppFileNameText.safe(edit.path) }
+    private var accessibilityTitle: String {
+        var parts = [safePath]
+        if edit.isDeletion { parts.append("deletes this file") }
+        if let lines { parts.append(WorkspaceDiffCounts(lines: lines).spoken) }
+        return parts.joined(separator: ", ")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -105,8 +118,8 @@ private struct WorkspaceEditSection: View {
                                 .appFont(.caption2.weight(.semibold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.red.opacity(0.16), in: Capsule())
-                                .foregroundStyle(.red)
+                                .background(TUFFMacTheme.accentColor.opacity(0.16), in: Capsule())
+                                .foregroundStyle(TUFFMacTheme.accentTextColor)
                         }
                         if let lines {
                             WorkspaceDiffCounts(lines: lines)
@@ -117,18 +130,20 @@ private struct WorkspaceEditSection: View {
                 }
                 .buttonStyle(.plain)
                 .help(safePath)
-                .accessibilityLabel(safePath)
+                .accessibilityLabel(accessibilityTitle)
                 .accessibilityValue(isExpanded ? "Diff shown" : "Diff hidden")
 
                 Button("Discard") { resolve(false) }
                     .buttonStyle(.tuffSecondary)
                     .disabled(isBusy)
+                    .accessibilityLabel("Discard \(fileName)")
                 // One accent button per card: Apply All leads when there are
                 // several files, this Apply when there is one.
                 Button(edit.isDeletion ? "Delete" : "Apply") { resolve(true) }
                     .buttonStyle(WorkspaceApplyButtonStyle(prominent: isOnly))
                     .disabled(isBusy || !canApply || (!edit.isDeletion && (lines ?? []).isEmpty))
                     .help(canApply ? "" : Self.cannotApplyHelp)
+                    .accessibilityLabel("\(edit.isDeletion ? "Delete" : "Apply") \(fileName)")
             }
             .controlSize(.small)
 
@@ -145,16 +160,18 @@ private struct WorkspaceEditSection: View {
 private struct WorkspaceDiffCounts: View {
     let lines: [AppWorkspaceEdit.Line]
 
+    private var added: Int { lines.count { $0.kind == .added } }
+    private var removed: Int { lines.count { $0.kind == .removed } }
+    var spoken: String { "\(added) line\(added == 1 ? "" : "s") added, \(removed) removed" }
+
     var body: some View {
-        let added = lines.count { $0.kind == .added }
-        let removed = lines.count { $0.kind == .removed }
         HStack(spacing: 6) {
             if added > 0 { Text("+\(added)").foregroundStyle(TUFFMacTheme.accentTextColor) }
             if removed > 0 { Text("−\(removed)").foregroundStyle(TUFFDesign.secondaryTextColor) }
         }
         .appFont(.caption.weight(.medium).monospacedDigit())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(added) lines added, \(removed) removed")
+        .accessibilityLabel(spoken)
     }
 }
 
@@ -201,6 +218,17 @@ private struct WorkspaceDiffWell: View {
         return lines
     }
 
+    /// The marker and the wash say which lines change; VoiceOver hears it.
+    private static func spoken(_ line: AppWorkspaceEdit.Line) -> String {
+        let text = line.text.trimmingCharacters(in: .whitespaces).isEmpty ? "blank line" : line.text
+        return switch line.kind {
+        case .unchanged: text
+        case .added: "Added: \(text)"
+        case .removed: "Removed: \(text)"
+        case .omitted: "\(text) not shown"
+        }
+    }
+
     private func lineView(_ line: AppWorkspaceEdit.Line) -> some View {
         let dark = colorScheme == .dark
         let (marker, wash): (String, Color) = switch line.kind {
@@ -226,6 +254,11 @@ private struct WorkspaceDiffWell: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 2)
         .frame(maxWidth: .infinity, alignment: .leading)
+        // One element: selectable text is an element of its own, so a label
+        // on it alone had every line read twice.
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isStaticText)
+        .accessibilityLabel(Self.spoken(line))
         // A plain rectangle: highlights meet edge to edge, and the well's
         // clip rounds only the ones at its corners.
         .background { Rectangle().fill(wash) }

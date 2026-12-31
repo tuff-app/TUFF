@@ -170,6 +170,7 @@ struct ActivityBlockView: View {
     let isRunning: Bool
     @State private var isExpanded: Bool
     @Environment(\.openConversationAction) private var openConversation
+    @Environment(\.conversationStore) private var conversationStore
 
     init(steps: [TranscriptStep], sources: [AppSource] = [], isRunning: Bool,
          initiallyExpanded: Bool = false) {
@@ -239,19 +240,20 @@ struct ActivityBlockView: View {
                     .contentTransition(.opacity)
                 if !sources.isEmpty {
                     Text("· \(sources.count) source\(sources.count == 1 ? "" : "s")")
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(TUFFDesign.tertiaryTextColor)
                         .contentTransition(.numericText())
                 }
                 Image(systemName: "chevron.right")
                     .imageScale(.small)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(TUFFDesign.tertiaryTextColor)
             }
             .appFont(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(TUFFDesign.secondaryTextColor)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .contentShape(Rectangle())
+            .tuffRevealsFocus()
             // One call gives way to the next, and to the summary, without
             // the line jumping.
             .animation(TUFFMotion.standard, value: headline)
@@ -273,7 +275,7 @@ struct ActivityBlockView: View {
                 case .thinking(_, let text):
                     Text(text)
                         .appFont(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(TUFFDesign.secondaryTextColor)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 case .tool(let entry):
@@ -291,11 +293,15 @@ struct ActivityBlockView: View {
         .animation(TUFFMotion.standard, value: steps.map(\.id))
     }
 
+    private func title(of id: UUID) -> String? {
+        conversationStore?.conversations.first { $0.id == id }?.title
+    }
+
     private func entryRow(_ entry: ToolActivityEntry) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: entry.symbol)
                 .foregroundStyle(entry.state == .failed ? AnyShapeStyle(TUFFMacTheme.accentTextColor)
-                                 : AnyShapeStyle(.secondary))
+                                 : AnyShapeStyle(TUFFDesign.secondaryTextColor))
                 .frame(width: 14)
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.detail.isEmpty ? entry.title : "\(entry.title): \(entry.detail)")
@@ -303,7 +309,7 @@ struct ActivityBlockView: View {
                     .lineLimit(2)
                 if !entry.summary.isEmpty && entry.summary != "Completed" {
                     Text(entry.summary)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(TUFFDesign.secondaryTextColor)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let childID = entry.subagentConversationID, let openConversation,
@@ -323,8 +329,11 @@ struct ActivityBlockView: View {
                             Button {
                                 openConversation(refID)
                             } label: {
-                                Label("Open chat", systemImage: "bubble.left")
+                                Label(title(of: refID) ?? "Open chat", systemImage: "bubble.left")
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
                             }
+                            .accessibilityLabel("Open chat \(title(of: refID) ?? "")")
                             .buttonStyle(.plain)
                             .foregroundStyle(TUFFMacTheme.accentTextColor)
                         }
@@ -350,7 +359,7 @@ private struct ToolResultDisclosure: View {
     var body: some View {
         DisclosureGroup("Result", isExpanded: $expanded) {
             Text(text)
-                .font(.system(.caption, design: .monospaced))
+                .appFont(.caption.monospaced())
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -369,7 +378,7 @@ struct SourceRow: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("[\(source.id)]")
                     .appFont(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(TUFFDesign.secondaryTextColor)
                 Button {
                     if let url = source.openURL {
                         if url.isFileURL {
@@ -387,19 +396,19 @@ struct SourceRow: View {
                 .disabled(source.openURL == nil)
                 .help(source.openURL.map { $0.isFileURL ? $0.path : $0.absoluteString } ?? "")
                 Text(location)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(TUFFDesign.tertiaryTextColor)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 0)
                 if !source.excerpt.isEmpty {
                     Button(showsExcerpt ? "Hide excerpt" : "Excerpt") { showsExcerpt.toggle() }
                         .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(TUFFDesign.secondaryTextColor)
                 }
             }
             if showsExcerpt {
                 Text(source.excerpt)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(TUFFDesign.secondaryTextColor)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 26)

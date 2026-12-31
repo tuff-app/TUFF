@@ -36,6 +36,21 @@ import TUFFMacPresentation
         #expect(view.string.contains("This is a streamed paragraph"))
     }
 
+    /// A text view offers accessibility only its links, which left VoiceOver
+    /// without the Copy button drawn over each code block.
+    @Test func codeBlocksOfferTheirCopyButtonToAccessibility() throws {
+        let view = MessageTextView.make()
+        view.textStorage?.setAttributedString(
+            ResponseMarkdownRenderer().render("Run:\n\n```sh\nls\n```\n\nThen:\n\n```sh\npwd\n```").attributedString)
+        let height = try #require(view.fittingHeight(width: 400))
+        view.frame = NSRect(x: 0, y: 0, width: 400, height: height)
+        view.layoutCodeCopyButtons()
+        let buttons = (view.accessibilityChildren() ?? []).filter {
+            $0 is CodeCopyButton || ($0 as? NSCell)?.controlView is CodeCopyButton
+        }
+        #expect(buttons.count == 2)
+    }
+
     @Test func swiftUILayoutGetsTheCompletedHeightWithoutDeferredState() {
         let renderer = ResponseMarkdownRenderer()
         let short = NSHostingView(rootView: AttributedTextView(

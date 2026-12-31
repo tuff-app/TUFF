@@ -28,7 +28,7 @@ struct PromptExamplesView: View {
         .padding(.top, 4)
         // Floats over the transcript like the message box under it.
         .tuffChrome(RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
-        .transition(.opacity.combined(with: .move(edge: .bottom)))
+        .tuffTransition(.opacity.combined(with: .move(edge: .bottom)))
         .accessibilityElement(children: .contain)
     }
 
@@ -97,7 +97,7 @@ private struct ExampleCard: View {
             .tuffGlass(RoundedRectangle(cornerRadius: radius, style: .continuous),
                        highlighted: isHovered)
             .contentShape(.rect)
-            .scaleEffect(isHovered ? 1.02 : 1)
+            .tuffLift(isHovered ? 1.02 : 1)
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
@@ -120,7 +120,7 @@ private struct MoreExamplesLabel: View {
         .frame(minHeight: 28)
         .tuffGlass(Capsule(), highlighted: isHovered)
         .contentShape(Capsule())
-        .scaleEffect(isHovered ? 1.03 : 1)
+        .tuffLift(isHovered ? 1.03 : 1)
         .onHover { isHovered = $0 }
         .animation(TUFFMotion.hover, value: isHovered)
     }

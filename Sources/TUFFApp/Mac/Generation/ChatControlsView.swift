@@ -122,7 +122,7 @@ private struct ReasoningMorph<Value: Hashable>: View {
                 Image(systemName: "brain")
                     .appFont(.body)
                     .foregroundStyle(isOn ? AnyShapeStyle(TUFFMacTheme.accentTextColor)
-                                     : isHovered ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                                     : isHovered ? AnyShapeStyle(.primary) : AnyShapeStyle(TUFFDesign.secondaryTextColor))
                     .rotationEffect(.degrees(isOpen ? -8 : 0))
                     .frame(width: 32, height: 32)
                     .contentShape(Circle())
@@ -151,7 +151,7 @@ private struct ReasoningMorph<Value: Hashable>: View {
                     .fixedSize()
                     // Opens out of the brain and folds back into it the
                     // same way.
-                    .transition(.opacity
+                    .tuffTransition(.opacity
                         .combined(with: .scale(scale: 0.5, anchor: .leading))
                         .combined(with: .offset(x: -16)))
             }
@@ -161,7 +161,7 @@ private struct ReasoningMorph<Value: Hashable>: View {
         .tuffGlass(Capsule(),
                    tint: isOn && !isOpen ? TUFFMacTheme.accentColor.opacity(0.3) : nil,
                    highlighted: isHovered && !isOpen)
-        .scaleEffect(isHovered && !isOpen ? 1.06 : 1)
+        .tuffLift(isHovered && !isOpen ? 1.06 : 1)
         .onHover { isHovered = $0 }
         .fixedSize()
         .animation(TUFFMotion.emphasized, value: isOpen)
@@ -175,20 +175,22 @@ struct ComposerIcon: View {
     let isOn: Bool
     var badge: Color?
     @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Image(systemName: systemImage)
             .appFont(.body)
             .foregroundStyle(isOn ? AnyShapeStyle(TUFFMacTheme.accentTextColor)
-                             : isHovered ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                             : isHovered ? AnyShapeStyle(.primary) : AnyShapeStyle(TUFFDesign.secondaryTextColor))
             .frame(width: 32, height: 32)
             // Glass, tinted with the accent while its option is on.
             .tuffGlass(Circle(), tint: isOn ? TUFFMacTheme.accentColor.opacity(0.3) : nil,
                        highlighted: isHovered)
-            .scaleEffect(isHovered ? 1.06 : 1)
+            .tuffLift(isHovered ? 1.06 : 1)
             // Switching on or off springs the tint in or out with a small
             // bounce of the symbol.
             .symbolEffect(.bounce, value: isOn)
+            .symbolEffectsRemoved(reduceMotion)
             .animation(TUFFMotion.standard, value: isOn)
             .animation(TUFFMotion.hover, value: isHovered)
             .onHover { isHovered = $0 }

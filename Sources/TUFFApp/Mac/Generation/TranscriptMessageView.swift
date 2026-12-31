@@ -123,12 +123,12 @@ struct TranscriptMessageView: View {
                 // folded box.
                 Text("Stopped before answering.")
                     .appFont(.callout)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(TUFFDesign.secondaryTextColor)
             }
             if let note = citationNote {
                 Label(note, systemImage: "exclamationmark.circle")
                     .appFont(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(TUFFDesign.secondaryTextColor)
                     .transition(.opacity)
             }
         }
@@ -340,9 +340,10 @@ struct MessageActionButton: View {
                 .frame(width: 28, height: 28)
                 .contentShape(Rectangle())
                 .tuffHoverGlass()
+                .tuffRevealsFocus()
         }
         .buttonStyle(.plain)
-        .foregroundStyle(tint ?? .secondary)
+        .foregroundStyle(tint ?? TUFFDesign.secondaryTextColor)
         .help(help)
         .accessibilityLabel(help)
     }

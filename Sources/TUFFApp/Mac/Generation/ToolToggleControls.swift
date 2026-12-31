@@ -54,7 +54,7 @@ struct ToolToggleControls: View {
                 HStack(spacing: 5) {
                     Image(systemName: "slider.horizontal.3")
                         .appFont(.callout.weight(.medium))
-                        .foregroundStyle(activeSecondaryToolCount > 0 ? TUFFMacTheme.accentTextColor : .secondary)
+                        .foregroundStyle(activeSecondaryToolCount > 0 ? TUFFMacTheme.accentTextColor : TUFFDesign.secondaryTextColor)
                     if activeSecondaryToolCount > 0 {
                         Text("\(activeSecondaryToolCount)")
                             .appFont(.caption2.monospacedDigit().weight(.semibold))
@@ -84,6 +84,7 @@ struct ToolToggleControls: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Tools")
                         .appFont(.headline)
+                        .accessibilityAddTraits(.isHeader)
                     Toggle(isOn: $model.webSearchEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             Label("Web search", systemImage: "globe")
@@ -92,7 +93,7 @@ struct ToolToggleControls: View {
                                  ? "Paused while offline"
                                  : model.searchProvider.privacyNote)
                                 .appFont(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(TUFFDesign.secondaryTextColor)
                         }
                     }
                     .toggleStyle(TUFFRowToggleStyle())
@@ -104,7 +105,7 @@ struct ToolToggleControls: View {
                                     .appFont(.callout.weight(.medium))
                                 Text("\(model.mcpSnapshot.enabledToolCount) enabled tool\(model.mcpSnapshot.enabledToolCount == 1 ? "" : "s") · asks before running")
                                     .appFont(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(TUFFDesign.secondaryTextColor)
                             }
                         }
                         .toggleStyle(TUFFRowToggleStyle())
@@ -116,7 +117,7 @@ struct ToolToggleControls: View {
                                 .appFont(.callout.weight(.medium))
                             Text("Spawn nested child chats for focused subtasks")
                                 .appFont(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(TUFFDesign.secondaryTextColor)
                         }
                     }
                     .toggleStyle(TUFFRowToggleStyle())
@@ -127,7 +128,7 @@ struct ToolToggleControls: View {
                                 .appFont(.callout.weight(.medium))
                             Text("List, search, and read your saved chats")
                                 .appFont(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(TUFFDesign.secondaryTextColor)
                         }
                     }
                     .toggleStyle(TUFFRowToggleStyle())
@@ -164,7 +165,7 @@ struct ToolToggleControls: View {
                 .frame(maxWidth: 108)
             Image(systemName: "chevron.down")
                 .appFont(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(TUFFDesign.secondaryTextColor)
                 .accessibilityHidden(true)
         }
         .padding(.horizontal, 10)
@@ -249,7 +250,7 @@ struct FolderAccessPanel: View {
             if wholeMac {
                 Text("Search uses Spotlight. File access follows this Mac’s permissions.")
                     .appFont(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(TUFFDesign.secondaryTextColor)
                     .fixedSize(horizontal: false, vertical: true)
             } else if model.selectedCodingFolder != nil {
                 Toggle("Run commands", isOn: $model.codingCommandEnabled)
@@ -257,7 +258,7 @@ struct FolderAccessPanel: View {
                 if model.codingCommandEnabled && model.fileSearchEnabled {
                     Text("Sandboxed to this folder (30s limit). Writes follow your edit mode.")
                         .appFont(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(TUFFDesign.secondaryTextColor)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Toggle("Allow command network access", isOn: $model.codingNetworkEnabled)
@@ -289,13 +290,11 @@ struct FolderAccessPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .confirmationDialog("Allow Whole Mac file access?", isPresented: $confirmingWholeMac, titleVisibility: .visible) {
-            Button("Allow Read Access") {
-                model.codingFolderID = AppModel.wholeMacWorkspaceID
-                model.fileSearchEnabled = true
-            }
-        } message: {
-            Text("TUFF can search with Spotlight and read files the app has permission to open, including outside your selected folders. You can choose an editing mode separately.")
+        .tuffConfirm("Allow Whole Mac file access?", isPresented: $confirmingWholeMac,
+                     message: "TUFF can search with Spotlight and read files the app has permission to open, including outside your selected folders. You can choose an editing mode separately.",
+                     symbol: "desktopcomputer", confirm: "Allow Read Access") {
+            model.codingFolderID = AppModel.wholeMacWorkspaceID
+            model.fileSearchEnabled = true
         }
         .disabled(model.isRunning)
         .help(model.isRunning ? "Folder and coding permissions can be changed after the current answer finishes." : "")
@@ -309,13 +308,14 @@ struct FolderAccessPanel: View {
     private func folderRow(_ folder: AppSearchFolder) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: "folder")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(TUFFDesign.secondaryTextColor)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(folder.displayName)
                     .lineLimit(1)
                 Text(status(folder))
                     .appFont(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(TUFFDesign.secondaryTextColor)
                     .lineLimit(2)
             }
             .help((folder.path as NSString).abbreviatingWithTildeInPath)

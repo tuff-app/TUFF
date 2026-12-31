@@ -9,7 +9,10 @@ import UniformTypeIdentifiers
 struct PromptComposerView: View {
     @Bindable var model: AppModel
     let openModels: () -> Void
-    @FocusState private var promptFocused: Bool
+    /// Counted up each time something asks for the cursor to go to the message
+    /// box. A `FocusState` was used here with no view bound to it, and SwiftUI
+    /// drops a value like that, so Command-L did nothing.
+    @State private var focusRequests = 0
     @State private var isImageDropTargeted = false
     @State private var measuredEditorHeight = PromptComposerMetrics.baseMinimumEditorHeight
     @Environment(\.appFontScale) private var fontScale
@@ -33,7 +36,13 @@ struct PromptComposerView: View {
             editor
                 // Navigate > Message Box (Command-L).
                 .onReceive(NotificationCenter.default.publisher(for: .tuffFocusComposer)) { _ in
-                    promptFocused = true
+                    focusRequests += 1
+                }
+                // Typing goes to the message when chat opens. The window's
+                // own choice was the sidebar's search field.
+                .task { focusRequests += 1 }
+                .onChange(of: attachmentNotice?.text) { _, _ in
+                    if let notice = attachmentNotice, notice.isError { TUFFAnnouncer.say(notice.text) }
                 }
             footer
             if let contextNotice { contextNoticeText(contextNotice).transition(.opacity) }
@@ -75,10 +84,7 @@ struct PromptComposerView: View {
     private var editor: some View {
         PromptTextEditor(
             text: $model.promptText,
-            // Bridge SwiftUI focus state to the binding the AppKit editor uses.
-            isFocused: Binding(
-                get: { promptFocused },
-                set: { promptFocused = $0 }),
+            focusRequests: focusRequests,
             contentHeight: $measuredEditorHeight,
             fontScale: fontScale,
             newlineShortcut: model.newlineShortcut,
@@ -105,7 +111,6 @@ struct PromptComposerView: View {
                     "That clipboard content is not an image TUFF can read.")
             },
             onDropTargeted: { isImageDropTargeted = $0 })
-            .accessibilityLabel("Prompt")
             .frame(height: editorHeight)
             .overlay(alignment: .topLeading) {
                 if model.promptText.isEmpty {
@@ -113,9 +118,10 @@ struct PromptComposerView: View {
                     // padding, no vertical inset.
                     Text("Message \(model.selectedModelName)")
                         .appFont(PromptComposerMetrics.font)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(TUFFDesign.tertiaryTextColor)
                         .padding(.leading, 5)
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
             .overlay {
@@ -168,7 +174,7 @@ struct PromptComposerView: View {
               ? "exclamationmark.triangle.fill" : "info.circle")
             .appFont(.caption)
             .foregroundStyle(notice.isError ? AnyShapeStyle(TUFFMacTheme.accentTextColor)
-                             : AnyShapeStyle(.secondary))
+                             : AnyShapeStyle(TUFFDesign.secondaryTextColor))
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -262,7 +268,7 @@ struct PromptComposerView: View {
                 Text("\(MetricFormat.tokens(usage.estimatedTokens)) / "
                      + MetricFormat.tokens(usage.maxTokens))
                     .appFont(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(TUFFDesign.secondaryTextColor)
             }
             .help("About \(usage.estimatedTokens) of \(usage.maxTokens) context "
                   + "tokens. An estimate: the exact count comes from the model's "
@@ -307,7 +313,7 @@ struct PromptComposerView: View {
         Text(notice.text)
             .appFont(.caption)
             .foregroundStyle(notice.isError ? AnyShapeStyle(TUFFMacTheme.accentTextColor)
-                             : AnyShapeStyle(.secondary))
+                             : AnyShapeStyle(TUFFDesign.secondaryTextColor))
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -318,7 +324,7 @@ struct PromptComposerView: View {
                 model.promptText = ""
                 model.clearImages()
                 model.clearDocuments()
-                promptFocused = true
+                focusRequests += 1
             } label: {
                 Label("Clear input", systemImage: "xmark.circle.fill")
                     .labelStyle(.iconOnly)
@@ -363,7 +369,7 @@ enum PromptComposerMetrics {
 
 private struct PromptTextEditor: NSViewRepresentable {
     @Binding var text: String
-    let isFocused: Binding<Bool>
+    let focusRequests: Int
     /// The height the typed text needs. The view is given a clamped version of
     /// it, so the box grows with the message and stops.
     @Binding var contentHeight: CGFloat
@@ -402,7 +408,7 @@ private struct PromptTextEditor: NSViewRepresentable {
         textView.textContainerInset = .zero
         textView.textContainer?.lineFragmentPadding = 5
         textView.textContainer?.widthTracksTextView = true
-        textView.setAccessibilityLabel("Prompt")
+        textView.setAccessibilityLabel("Message")
         // A promise-only drag — Photos, Mail, most browsers — never reaches
         // `draggingEntered` unless its types are registered here.
         textView.registerForDraggedTypes(
@@ -442,16 +448,15 @@ private struct PromptTextEditor: NSViewRepresentable {
             textView.string = text
         }
         textView.reportContentHeight()
-        if isFocused.wrappedValue,
-           textView.window?.firstResponder !== textView {
-            DispatchQueue.main.async {
-                textView.window?.makeFirstResponder(textView)
-            }
+        if context.coordinator.focusRequests != focusRequests {
+            context.coordinator.focusRequests = focusRequests
+            DispatchQueue.main.async { textView.window?.makeFirstResponder(textView) }
         }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: PromptTextEditor
+        var focusRequests = 0
         weak var textView: NSTextView?
 
         init(_ parent: PromptTextEditor) {
@@ -464,15 +469,17 @@ private struct PromptTextEditor: NSViewRepresentable {
             (textView as? AttachmentDropTextView)?.reportContentHeight()
         }
 
-        func textDidBeginEditing(_ notification: Notification) {
-            parent.isFocused.wrappedValue = true
-        }
-
-        func textDidEndEditing(_ notification: Notification) {
-            parent.isFocused.wrappedValue = false
-        }
-
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            // Tab moves on to the next control. Typing a tab character here
+            // left no way out of the box by keyboard; Option-Tab still does.
+            if commandSelector == #selector(NSResponder.insertTab(_:)) {
+                textView.window?.selectNextKeyView(textView)
+                return true
+            }
+            if commandSelector == #selector(NSResponder.insertBacktab(_:)) {
+                textView.window?.selectPreviousKeyView(textView)
+                return true
+            }
             guard commandSelector == #selector(NSResponder.insertNewline(_:)) else {
                 return false
             }

@@ -75,7 +75,7 @@ struct DocumentAttachmentTile: View {
                     .truncationMode(.middle)
                 Text("\(document.kindLabel) · \(document.estimatedTokensLabel) tokens")
                     .appFont(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(TUFFDesign.secondaryTextColor)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

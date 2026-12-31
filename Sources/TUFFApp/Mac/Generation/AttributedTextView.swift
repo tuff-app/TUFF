@@ -55,6 +55,13 @@ final class MessageTextView: NSTextView {
     /// a small target.
     private var codeCopyButtons: [CodeCopyButton] = []
 
+    /// A text view offers accessibility only its links, so the buttons drawn
+    /// over it have to be added.
+    override func accessibilityChildren() -> [Any]? {
+        (super.accessibilityChildren() ?? [])
+            + codeCopyButtons.compactMap { NSAccessibility.unignoredDescendant(of: $0) }
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
         if let block = codeBlock(at: convert(event.locationInWindow, from: nil)) {
@@ -199,6 +206,7 @@ final class CodeCopyButton: NSButton {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(code, forType: .string)
         refresh(copied: true)
+        TUFFAnnouncer.say("Copied")
         resetWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.refresh(copied: false) }
         resetWork = work
