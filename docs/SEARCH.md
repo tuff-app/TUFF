@@ -55,7 +55,9 @@ Per answer: 4 rounds of tools, 3 calls per round, 8 web requests, 6 file
 searches and 120 seconds of tool time. Stop cancels everything.
 
 Search has been checked with real tool rounds on every model except GPT-OSS
-120B and MiniMax M2.7. Those support tools but haven't been tried yet.
+120B, MiniMax M2.7, DeepSeek V4.1 Flash, Bonsai 2 27B and Bonsai 2.5 27B. Those
+support tools but have no recorded search run. Flint 40B has only been tried
+with one search question.
 
 ### Workspace coding tools
 

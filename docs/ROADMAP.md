@@ -7,27 +7,35 @@ change what I work on next.
 
 ## Known limits
 
-- **Search is untested on GPT-OSS 120B and MiniMax M2.7.**
+- **Search hasn't been checked on every model.** GPT-OSS 120B, MiniMax M2.7,
+  DeepSeek V4.1 Flash, Bonsai 2 27B and Bonsai 2.5 27B support tools, but there
+  is no recorded search run on them. Flint 40B has only had one question.
 
 ## Next
 
-- **Benchmarks from lots of Macs.** Everything so far was measured on one
-  16 GB M2. Results from 8 GB Macs, Pro and Max chips and M3 to M5 will tell
-  me whether the memory floors and Auto settings are right.
-- **Tested setups for more agents and editors**, beyond OMP.
+- **Benchmarks from more Macs.** I test every release on one 16 GB M2. The
+  [leaderboard](https://tuff-app.github.io/benchmarks/) also has results from
+  M2, M2 Pro, M4 and M5 Macs with 8 to 32 GB. There is nothing yet from an M1,
+  an M3, a Max or Ultra chip, or a Mac with more than 32 GB, and only one from
+  an 8 GB Mac.
+- **Tested setups for more agents and editors.** There are
+  [guides](CODING_AGENTS.md) for opencode, Crush, Pi, aider, Qwen Code and
+  [OMP](OMP.md). Claude Code and Codex don't work yet: they send options that
+  TUFF's Messages and Responses endpoints refuse.
 
 ## Maybe later
 
 - **New models.** New MoE releases are a natural fit. Each one is a big job,
   but it splits into pieces.
-- **Safer page fetching**, using ideas from the sandboxed research tool in
-  [Discussion #4](https://github.com/tuff-app/TUFF/discussions/4).
 
 ## Where help counts most
 
 1. **Run the benchmark** on your Mac and share it. Five minutes, no code.
-2. **Pick up a [good first issue](https://github.com/tuff-app/TUFF/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22).**
-3. **Try search** on GPT-OSS 120B or MiniMax if your Mac can run them.
+2. **Report what breaks**, or fix something from the
+   [open issues](https://github.com/tuff-app/TUFF/issues). A clear bug report is
+   worth as much as a fix.
+3. **Try search** on one of the models listed under Known limits, if your Mac
+   can run it, and say how it went.
 4. **Polish the app.** Accessibility and small UI fixes are easy to review.
 5. **Help with a model or faster prompts** if you like engine work.
    Open an issue first so we can plan it.
