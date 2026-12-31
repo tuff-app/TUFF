@@ -53,7 +53,8 @@ public enum MCPServerEndpoint {
             guard let name = params["name"] as? String else {
                 return errorOutcome(id: id, code: -32602, message: "Missing tool name")
             }
-            let args = params["arguments"] as? [String: Any] ?? [:]
+            // Some clients send null for an optional argument they leave out.
+            let args = (params["arguments"] as? [String: Any] ?? [:]).filter { !($0.value is NSNull) }
             return await callTool(id: id, name: name, arguments: args, provider: provider)
         default:
             return errorOutcome(id: id, code: -32601, message: "Method not found: \(method)")
@@ -118,8 +119,15 @@ public enum MCPServerEndpoint {
                   !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return toolTextOutcome(id: id, text: "prompt must be a non-empty string.", isError: true)
             }
-            let requestedModel = (arguments["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let modelName = (requestedModel?.isEmpty == false) ? requestedModel! : "default"
+            // A setting of the wrong type is an error, not a silent default.
+            // The API's own checks report the numbers.
+            for name in ["model", "system_prompt"] where !((arguments[name] ?? "") is String) {
+                return toolTextOutcome(id: id, text: "\(name) must be a string.", isError: true)
+            }
+            for name in ["max_tokens", "temperature"] where !((arguments[name] ?? 0) is NSNumber) {
+                return toolTextOutcome(id: id, text: "\(name) must be a number.", isError: true)
+            }
+            let requestedModel = (arguments["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             var messages: [[String: Any]] = []
             if let system = arguments["system_prompt"] as? String,
                !system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -127,18 +135,12 @@ public enum MCPServerEndpoint {
             }
             messages.append(["role": "user", "content": prompt])
             var payload: [String: Any] = [
-                "model": modelName,
+                "model": requestedModel.isEmpty ? "default" : requestedModel,
                 "messages": messages,
                 "stream": false,
             ]
-            if let maxTokens = arguments["max_tokens"] as? Int {
-                payload["max_tokens"] = maxTokens
-            }
-            if let temp = arguments["temperature"] as? Double {
-                payload["temperature"] = temp
-            } else if let temp = arguments["temperature"] as? Int {
-                payload["temperature"] = Double(temp)
-            }
+            payload["max_tokens"] = arguments["max_tokens"]
+            payload["temperature"] = arguments["temperature"]
             do {
                 let raw = try JSONSerialization.data(withJSONObject: payload)
                 let decoded = try InferenceAPI.chat.request(raw)
@@ -152,13 +154,21 @@ public enum MCPServerEndpoint {
                     attachmentLease: nil,
                     appleModel: target.id == "apple.on-device",
                     remoteModel: RemoteModelID(target.id) != nil)
-                let reply = try await provider.run(target, onQueued: {}, prepare: { backend in
+                let completion = try await provider.run(target, onQueued: {}, prepare: { backend in
                     try await backend.prepare(request)
                 }, operation: { (backend: any ServerInferenceBackend, prepared: ServerPreparedRequest) in
-                    let completion = try await backend.generate(prepared, onEvent: { _ in })
-                    return completion.content
+                    try await backend.generate(prepared, onEvent: { _ in })
                 })
-                return toolTextOutcome(id: id, text: reply, isError: false)
+                if completion.finishReason == "length",
+                   completion.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return toolTextOutcome(
+                        id: id,
+                        text: "The model reached its token limit before it wrote an answer. Try a higher max_tokens.",
+                        isError: true)
+                }
+                return toolTextOutcome(id: id, text: completion.content, isError: false)
+            } catch let error as ServerRequestError {
+                return toolTextOutcome(id: id, text: "Error: \(error.envelope.error.message)", isError: true)
             } catch {
                 return toolTextOutcome(id: id, text: "Error: \(error)", isError: true)
             }

@@ -43,6 +43,7 @@ struct ServerHostCheckTests {
         switch path {
         case "/v1/messages": messagesBody
         case "/v1/responses": responsesBody
+        case "/mcp": #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_models"}}"#
         default: chatBody
         }
     }
@@ -132,6 +133,7 @@ struct ServerHostCheckTests {
         ("POST", "/v1/chat/completions", [String]()),
         ("POST", "/v1/messages", []),
         ("POST", "/v1/responses", []),
+        ("POST", "/mcp", []),
         ("GET", "/v1/models", []),
         ("GET", "/health", []),
         ("GET", ServerControl.statusPath, []),

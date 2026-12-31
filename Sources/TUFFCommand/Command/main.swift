@@ -59,7 +59,8 @@ do {
         print("tuff \(TUFFVersion.current)")
         exit(0)
     case .mcp(let endpoint, let apiKey):
-        exit(runMCPStdioBridge(endpoint: endpoint, apiKey: apiKey))
+        MCPStdioBridge(endpoint: endpoint, apiKey: apiKey).run()
+        exit(0)
     case .run(let child, let arguments):
         exit(try run(child, arguments: arguments))
     case .load(let launcher, let arguments, let selection, let modelURL):
