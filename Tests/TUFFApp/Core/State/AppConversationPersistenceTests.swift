@@ -168,8 +168,13 @@ private final class SessionCleanupClient: AppSessionInferenceClient, Sendable {
         store.recordCompletedTurn(AppChatTurn(prompt: "two", response: "2"), attachments: [], modelID: "m")
         #expect(store.persistenceError != nil)
         try FileManager.default.removeItem(at: repository.archiveURL)
-        store.recordCompletedTurn(AppChatTurn(prompt: "three", response: "3"), attachments: [], modelID: "m")
-        #expect(store.persistenceError == nil)
+        // The save works again, but this message's image is gone.
+        store.recordCompletedTurn(
+            AppChatTurn(prompt: "three", response: "3"),
+            attachments: [AppImageAttachment(id: UUID(), fileURL: root.appendingPathComponent("gone.png"),
+                                             displayName: "gone.png", encodedBytes: 1, sha256: "")],
+            modelID: "m")
+        #expect(store.persistenceError?.contains("images") == true)
         #expect(try repository.load().conversations.first?.turns.map(\.response) == ["1", "2", "3"])
     }
 

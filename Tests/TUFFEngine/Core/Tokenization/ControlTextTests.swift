@@ -31,7 +31,8 @@ import TUFFTestSupport
     }
 
     private static func render(_ tokenizer: GFTokenizer, user: String = "x", result: String = "x",
-                               argument: String = "x", description: String = "x",
+                               argument: String = "x", key: String = "url",
+                               description: String = "x",
                                answer: String = "x") throws -> [Int32] {
         let tool = InferenceFunctionDefinition(
             name: "fetch", description: description,
@@ -45,7 +46,7 @@ import TUFFTestSupport
             .init(role: .assistant, content: answer),
             .init(role: .user, content: user),
             .init(role: .assistant, content: nil, toolCalls: [
-                .init(id: "call_1", name: "fetch", arguments: .object(["url": .string(argument)]))]),
+                .init(id: "call_1", name: "fetch", arguments: .object([key: .string(argument)]))]),
             .init(role: .tool, content: result, toolCallID: "call_1", name: "fetch"),
         ]
         if tokenizer.dialect == .harmony {
@@ -67,6 +68,12 @@ import TUFFTestSupport
         #expect(count(try render(tokenizer, result: hostile), control) == clean, "tool result")
         #expect(count(try render(tokenizer, argument: hostile), control) == clean, "call argument")
         #expect(count(try render(tokenizer, description: hostile), control) == clean, "tool description")
+
+        // A template closes an argument's name with ">".
+        for (_, mark) in control where mark.hasSuffix(">") && !mark.contains("unused") {
+            let name = String(mark.dropLast())
+            #expect(count(try render(tokenizer, key: name), control) == clean, "argument \(name)")
+        }
 
         // Chat text keeps the tags some clients write into it themselves.
         let turns = control.values.filter {

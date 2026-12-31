@@ -601,13 +601,13 @@ actor RealInferenceSession {
         // begins, so a partial answer appended here is continued rather than
         // restarted. Harmony is excluded upstream: it opens a channel after
         // that point, and text placed here would not land in the reply.
+        let answerStart = tokenizer.answerStart(request.assistantPrefix)
         if request.usesToolTemplate {
             return try tokenizer.encodeToolChat(
                 messages: messages, tools: request.tools,
                 reasoning: request.reasoning, preserveThinking: preservesChatMLThinking,
                 reasoningEffort: request.reasoningEffort)
-                + (request.assistantPrefix.isEmpty
-                    ? [] : tokenizer.encode(request.assistantPrefix, addBOS: false))
+                + (answerStart.isEmpty ? [] : tokenizer.encode(answerStart, addBOS: false))
         }
         let rendered = try tokenizer.applyChatTemplate(
             messages,
@@ -615,7 +615,7 @@ actor RealInferenceSession {
             reasoning: request.reasoning,
             preserveThinking: preservesChatMLThinking,
             reasoningEffort: request.reasoningEffort)
-        return tokenizer.encode(rendered + request.assistantPrefix, addBOS: false)
+        return tokenizer.encode(rendered + answerStart, addBOS: false)
     }
 
     /// How much of `promptIDs` the next request will render the same way: up

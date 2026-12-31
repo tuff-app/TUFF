@@ -519,6 +519,12 @@ enum MacAppSettingsFileStore {
            stamp.version > MacAppSettings.currentVersion {
             throw NewerSettingsOnDisk(version: stamp.version)
         }
+        // A file loading could not read or set aside is not replaced either.
+        if fileManager.fileExists(atPath: fileURL.path),
+           (try? JSONDecoder().decode(MacAppSettings.self, from: Data(contentsOf: fileURL))) == nil,
+           !setAside(fileURL, as: MacAppSettings.unreadableBackupName, fileManager: fileManager) {
+            throw InvalidSettings()
+        }
         try fileManager.createDirectory(
             at: fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true)

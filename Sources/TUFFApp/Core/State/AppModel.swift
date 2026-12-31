@@ -811,9 +811,7 @@ public final class AppModel {
         #endif
         resolvedMCP.setApprovalHandler { [weak self] request in
             guard let self else { return .deny }
-            let decision = await self.requestMCPApproval(request)
-            // MCP can be turned off while the sheet is open.
-            return await self.mcpEnabled ? decision : .deny
+            return await self.requestMCPApproval(request)
         }
     }
 
@@ -4671,6 +4669,7 @@ public final class AppModel {
         set {
             guard settingsStore.mcpEnabled != newValue else { return }
             settingsStore.mcpEnabled = newValue
+            if !newValue { denyMCPApprovals { _ in true } }
             persistSettings()
         }
     }
@@ -5013,11 +5012,13 @@ public final class AppModel {
     }
 
     public func setMCPServerEnabled(_ name: String, enabled: Bool) async {
+        if !enabled { denyMCPApprovals { $0.server == name } }
         await mcpServers.setServerEnabled(name, enabled: enabled)
         mcpSnapshot = mcpServers.snapshot
     }
 
     public func setMCPToolEnabled(_ exposedName: String, enabled: Bool) {
+        if !enabled { denyMCPApprovals { $0.tool == exposedName } }
         mcpServers.setToolEnabled(exposedName, enabled: enabled)
         mcpSnapshot = mcpServers.snapshot
     }
@@ -5036,6 +5037,14 @@ public final class AppModel {
         mcpApprovalConversationID = nil
         continuation.resume(returning: decision)
         presentNextMCPApprovalIfNeeded()
+    }
+
+    /// Turning something off answers what it was waiting to ask.
+    private func denyMCPApprovals(where matches: (AppMCPApprovalRequest) -> Bool) {
+        let denied = mcpApprovalQueue.filter { matches($0.request) }
+        mcpApprovalQueue.removeAll { matches($0.request) }
+        for approval in denied { approval.continuation.resume(returning: .deny) }
+        if let request = mcpApprovalRequest, matches(request) { answerMCPApproval(.deny, for: request.id) }
     }
 
     private func presentNextMCPApprovalIfNeeded() {

@@ -176,7 +176,7 @@ public final class AppConversationStore {
     private let repository: AppConversationRepository?
     private var archive = AppConversationArchive()
     private var persistenceIsReadOnly = false
-    private var lastSaveFailed = false
+    private var lastSaveError: String?
     /// The turn each sub-agent was started with. The chat can be edited or
     /// continued once its task is stopped, and the stopped runner's last
     /// updates must not land on what came after.
@@ -763,12 +763,12 @@ public final class AppConversationStore {
             conversations: conversations)
         do {
             try repository.save(archive)
-            if lastSaveFailed { persistenceError = nil }
-            lastSaveFailed = false
+            if lastSaveError == persistenceError { persistenceError = nil }
+            lastSaveError = nil
         } catch {
             // The disk may be full or a drive away. The next change tries again.
             persistenceError = "TUFF couldn't save your chats: \(error.localizedDescription) It will try again when a chat changes."
-            lastSaveFailed = true
+            lastSaveError = persistenceError
         }
     }
 

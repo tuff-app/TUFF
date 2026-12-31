@@ -64,16 +64,29 @@ enum ControlText {
         case .array(let items): return .array(items.map { cut($0, dialect: dialect) })
         case .object(let fields):
             return .object(Dictionary(fields.map {
-                (cut($0.key, dialect: dialect, tags: true), cut($0.value, dialect: dialect))
+                (cutName($0.key, dialect: dialect), cut($0.value, dialect: dialect))
             }, uniquingKeysWith: { first, _ in first }))
         default: return value
         }
     }
 
+    /// Qwen's templates write `<parameter=name>`, so a name can lack the ">"
+    /// that would complete a marker.
+    private static func cutName(_ name: String, dialect: ChatDialect) -> String {
+        var value = cut(name + ">", dialect: dialect, tags: true)
+        value.unicodeScalars.removeLast()
+        return value
+    }
+
     // MARK: Prompt parts
 
+    /// What the user or the model wrote.
     static func chat(_ text: String, dialect: ChatDialect) -> String {
-        cut(text, dialect: dialect, tags: false)
+        switch dialect {
+        case .inkling: InklingPrompt.safe(text)
+        case .deepseek: DeepSeekPrompt.safe(text)
+        default: cut(text, dialect: dialect, tags: false)
+        }
     }
 
     /// A system prompt is the app's or the client's own and stays as written.

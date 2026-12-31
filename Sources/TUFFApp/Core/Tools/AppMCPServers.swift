@@ -636,7 +636,8 @@ public final class AppMCPServers: @unchecked Sendable {
             // The sheet can stay open for a long time. The answer covers the
             // server and tool it showed, not what has replaced them since.
             try stateLock.withLock {
-                guard let asked, asked.enabled, persisted.servers[tool.server] == asked else {
+                guard let asked, asked.enabled, persisted.servers[tool.server] == asked,
+                      readConfigLocked().servers[tool.server].map(Self.signature(for:)) == asked.signature else {
                     throw AppMCPError.disabled(tool.server)
                 }
                 guard !persisted.disabledTools.contains(key) else { throw AppMCPError.toolDisabled(exposedName) }
@@ -692,7 +693,7 @@ public final class AppMCPServers: @unchecked Sendable {
                 throw error
             }
             try Task.checkCancellation()
-            guard let reopened = stateLock.withLock({ connections[tool.server] }) else {
+            guard let reopened = stateLock.withLock({ connections[tool.server] }), reopened.signature == sig else {
                 throw AppMCPError.serverStopped(tool.server)
             }
             active = reopened

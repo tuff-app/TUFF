@@ -1106,6 +1106,10 @@ public struct GFTokenizer: @unchecked Sendable {
         }
     }
 
+    /// The start of an answer the model is to continue, to put after a
+    /// rendered prompt. Turn markers it spells stay text.
+    public func answerStart(_ text: String) -> String { ControlText.chat(text, dialect: dialect) }
+
     public func encodeTextContinuation(
         userContent: String,
         modelVariant: ModelVariant? = nil,

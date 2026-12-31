@@ -72,6 +72,36 @@ import Synchronization
         #expect(events.last.map { if case .finished = $0 { true } else { false } } == true)
     }
 
+    @Test func aChildCannotRepeatACallThatTimedOutForItsParent() async throws {
+        let attempts = Mutex(0)
+        let tool = AppMCPTool(server: "s", originalName: "t", exposedName: "mcp_s_t",
+                              description: "d", inputSchema: .object(["type": .string("object")]))
+        let capabilities = AppChatCapabilities(mcp: true, subagent: true)
+        var toolbox = ToolLoopFixtures.toolbox()
+        toolbox.mcpTools = [tool]
+        toolbox.callMCP = { _, _, _ in
+            attempts.withLock { $0 += 1 }
+            throw AppMCPError.timeout("tools/call")
+        }
+        func send(_ id: String) -> AppToolCall {
+            AppToolCall(id: id, name: "mcp_s_t", arguments: .object(["a": .integer(1)]))
+        }
+        let client = ScriptedInferenceClient([
+            ToolLoopFixtures.callRound([send("a")]),
+            ToolLoopFixtures.callRound([delegateCall]),
+            ToolLoopFixtures.callRound([send("b")]),
+            ToolLoopFixtures.answer("Child."),
+            ToolLoopFixtures.answer("Done."),
+        ])
+        var request = ToolLoopFixtures.request
+        request.tools = AppToolCatalog.definitions(for: capabilities, mcpTools: [tool])
+        let runner = AppSubagent.attach(to: AppAnswerRunner(client: client, toolbox: toolbox),
+                                        request: request, capabilities: capabilities)
+        _ = await eventsOf(runner, capabilities: capabilities, request: request)
+        #expect(client.requests.count == 5)
+        #expect(attempts.withLock { $0 } == 1)
+    }
+
     @Test func childCannotDelegateAgainOrUseClosedTools() async throws {
         let capabilities = AppChatCapabilities(web: true, subagent: true)
         #expect(AppToolCatalog.definitions(for: capabilities).map(\.name).contains("delegate_task"))

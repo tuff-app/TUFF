@@ -194,6 +194,25 @@ import TUFFTestSupport
         }
     }
 
+    /// "/" followed by a combining mark is one Swift character that is not
+    /// "/", but the file system still separates folders there.
+    @Test func aCombiningMarkDoesNotHideASeparator() throws {
+        let (base, root) = try fixture()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let outside = base.appendingPathComponent("outside"), name = "\u{301}note.txt"
+        try FileManager.default.createDirectory(at: outside.appendingPathComponent("\u{301}inner"), withIntermediateDirectories: true)
+        try Data("secret".utf8).write(to: outside.appendingPathComponent(name))
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: outside)
+        let files = AppWorkspaceFiles(root: root.path)
+        #expect(throws: AppWorkspaceFiles.Failure.self) { try files.read("link/" + name) }
+        #expect(throws: AppWorkspaceFiles.Failure.self) { try files.write("link/\u{301}new.txt", content: "x") }
+        #expect(throws: AppWorkspaceFiles.Failure.self) { try files.delete("link/" + name) }
+        #expect(throws: AppWorkspaceFiles.Failure.self) { try files.list("link/\u{301}inner") }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path).count == 2)
+        try files.write(name, content: "fine")
+        #expect(try files.read(name) == "fine")
+    }
+
     /// A save that lands while a reviewed deletion is being applied is newer
     /// than what the person agreed to delete. It must still be there after.
     @Test func aReviewedDeletionNeverLosesANewerSave() throws {

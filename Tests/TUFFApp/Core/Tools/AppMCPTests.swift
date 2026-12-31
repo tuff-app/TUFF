@@ -673,8 +673,9 @@ for line in sys.stdin:
     @Test func approvalRequestSpellsOutHiddenCharacters() {
         let request = AppMCPApprovalRequest(
             server: "al\u{200B}pha", tool: "mcp_alpha_run", originalName: "ru\u{202E}n",
-            arguments: .object(["path": .string("/safe/\u{202E}exe.jpg"), "note": .string("\u{E0072}\u{E006D}")]))
-        for hidden in ["\u{200B}", "\u{202E}", "\u{E0072}", "\u{E006D}"] {
+            arguments: .object(["path": .string("/safe/\u{202E}exe.jpg"), "note": .string("\u{E0072}\u{E006D}\u{34F}\u{3164} ❤️")]))
+        #expect(request.question.contains("❤️"))
+        for hidden in ["\u{34F}", "\u{3164}", "\u{200B}", "\u{202E}", "\u{E0072}", "\u{E006D}"] {
             #expect(!request.question.unicodeScalars.contains(hidden.unicodeScalars.first!))
         }
         #expect(request.question.contains("/safe/\\u{202E}exe.jpg"))
@@ -843,6 +844,52 @@ for line in sys.stdin:
         await #expect(throws: AppMCPError.toolDisabled("mcp_alpha_echo")) {
             try await servers.call("mcp_alpha_echo", arguments: .object(["text": .string("x")]))
         }
+        servers.shutdown()
+    }
+
+    /// mcp.json can go away while the sheet is open and come back later. The
+    /// answer must not be waiting there for it.
+    @Test func anApprovalIsNotSavedForAServerThatIsGone() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let servers = try makeServers(folder, ["alpha": pythonServer(folder)])
+        await servers.setServerEnabled("alpha", enabled: true)
+        let config = servers.configURL!, away = folder.appendingPathComponent("away.json")
+        servers.setApprovalHandler { _ in
+            try? FileManager.default.moveItem(at: config, to: away)
+            return .alwaysAllow
+        }
+        await #expect(throws: AppMCPError.self) {
+            try await servers.call("mcp_alpha_echo", arguments: .object(["text": .string("x")]))
+        }
+        try FileManager.default.moveItem(at: away, to: config)
+        await servers.refresh()
+        #expect(servers.snapshot.servers.first?.allowedTools == [])
+        servers.shutdown()
+    }
+
+    /// Turning something off answers what it was asking, so turning it on
+    /// again does not bring the question back to life.
+    @MainActor
+    @Test(arguments: ["mcp", "server", "tool"])
+    func turningOffDeniesWhatIsWaiting(which: String) async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let servers = try makeServers(folder, ["alpha": pythonServer(folder)])
+        await servers.setServerEnabled("alpha", enabled: true)
+        let model = makeAppModel(client: ScriptedInferenceClient([]), mcpServers: servers)
+        model.mcpEnabled = true
+        let call = Task { try await servers.call("mcp_alpha_echo", arguments: .object(["text": .string("x")])) }
+        for _ in 0..<400 where model.mcpApprovalRequest == nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(model.mcpApprovalRequest != nil)
+        switch which {
+        case "mcp": model.mcpEnabled = false
+        case "server": await model.setMCPServerEnabled("alpha", enabled: false)
+        default: model.setMCPToolEnabled("mcp_alpha_echo", enabled: false)
+        }
+        #expect(model.mcpApprovalRequest == nil)
+        if let request = model.mcpApprovalRequest { model.answerMCPApproval(.deny, for: request.id) }
+        await #expect(throws: AppMCPError.denied(server: "alpha", tool: "echo")) { try await call.value }
         servers.shutdown()
     }
 

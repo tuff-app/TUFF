@@ -40,7 +40,9 @@ public enum AppFileNameText {
         var result = ""
         for scalar in text.unicodeScalars {
             switch scalar.properties.generalCategory {
-            case .control, .format, .lineSeparator, .paragraphSeparator:
+            // The variation selectors that pick an emoji's style stay.
+            case .control, .format, .lineSeparator, .paragraphSeparator,
+                 _ where scalar.properties.isDefaultIgnorableCodePoint && !("\u{FE0E}"..."\u{FE0F}").contains(scalar):
                 result += "\\u{" + String(scalar.value, radix: 16, uppercase: true) + "}"
             default:
                 result.unicodeScalars.append(scalar)

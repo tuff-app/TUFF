@@ -11,8 +11,11 @@ public final class MCPStdioBridge: @unchecked Sendable {
     private let output: FileHandle
     private let session: URLSession
     private let unfinished = DispatchGroup()
-    /// Guards `running` and keeps each reply on its own line.
+    /// Guards `running`.
     private let lock = NSLock()
+    /// Keeps each reply on its own line. Separate, because a client that is
+    /// slow to read must still be able to cancel.
+    private let outputLock = NSLock()
     private var running: [AnyHashable: URLSessionDataTask] = [:]
 
     public init(endpoint: URL, apiKey: String?, output: FileHandle = .standardOutput,
@@ -70,10 +73,8 @@ public final class MCPStdioBridge: @unchecked Sendable {
         let task = session.dataTask(with: request) { [self] data, response, error in
             defer { unfinished.leave() }
             let reply = isNotification ? nil : reply(to: id, data: data, response: response, error: error)
-            lock.withLock {
-                if let key { running[key] = nil }
-                if let reply { output.write(reply + Data([0x0A])) }
-            }
+            if let key { lock.withLock { running[key] = nil } }
+            if let reply { outputLock.withLock { output.write(reply + Data([0x0A])) } }
         }
         if let key { lock.withLock { running[key] = task } }
         task.resume()

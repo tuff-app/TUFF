@@ -212,6 +212,28 @@ import TUFFModelCatalog
         #expect(try Data(contentsOf: backup) == later)
     }
 
+    /// When the unreadable file cannot be set aside, later changes must not
+    /// be saved over it either.
+    @Test func settingsThatCouldNotBeSetAsideAreNotOverwritten() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
+        let fileURL = MacAppSettingsFileStore.fileURL(forModelDirectory: model)
+        let mine = Data(#"{"version": 7, "modelProfiles": {"qwen": {"systemPrompt": "Mine"}}}"#.utf8)
+        try mine.write(to: fileURL)
+        let backup = root.appendingPathComponent(MacAppSettings.unreadableBackupName)
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: false)
+
+        let settings = MacAppSettingsFileStore.loadOrCreate(forModelDirectory: model)
+        #expect(throws: (any Error).self) {
+            try MacAppSettingsFileStore.save(settings, forModelDirectory: model)
+        }
+        #expect(try Data(contentsOf: fileURL) == mine)
+        try FileManager.default.removeItem(at: backup)
+        try MacAppSettingsFileStore.save(settings, forModelDirectory: model)
+        #expect(try Data(contentsOf: backup) == mine)
+    }
+
     @Test func reasoningDefaultsRoundTripPerModel() throws {
         let qwenKey = AppModelInstallDescriptor.qwen36.settingsProfileKey
         let gptKey = AppModelInstallDescriptor.descriptor(

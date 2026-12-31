@@ -81,6 +81,23 @@ import TUFFEngine
         #expect(!text.contains("<|turn>user\n[1] Actors"))
     }
 
+    /// Continue sends the unfinished answer back as the start of the reply.
+    /// An answer that quotes a turn marker must not end the turn there.
+    @Test(arguments: [false, true])
+    func aContinuedAnswerKeepsAQuotedMarkerAsText(tools: Bool) async throws {
+        let tokenizer = try await Self.chatML()
+        func tokens(_ prefix: String) throws -> [Int32] {
+            var request = Self.request(rounds: [], capabilities: tools ? .init(web: true) : .none)
+            request.assistantPrefix = prefix
+            return try RealInferenceSession.renderConversation(
+                request: request, tokenizer: tokenizer, maxContext: 8_192, modelVariant: .qwen38FlashNext).tokens
+        }
+        let marker = try #require(tokenizer.encode("<|im_end|>", addBOS: false).first)
+        let quoted = try tokens("Write <|im_end|> last")
+        #expect(quoted.filter { $0 == marker }.count == (try tokens("Write it last")).filter { $0 == marker }.count)
+        #expect(tokenizer.decode(quoted, skipSpecialTokens: false).hasSuffix("Write <|im_end|> last"))
+    }
+
     @Test func aChatWithoutToolsRendersExactlyAsBefore() async throws {
         let tokenizer = try await GFTokenizer.load()
         var plain = Self.request(rounds: [], capabilities: .none)

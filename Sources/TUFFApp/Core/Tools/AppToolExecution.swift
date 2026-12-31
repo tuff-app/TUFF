@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import TUFFInferenceTypes
 
 /// The operations tools run. Production wires the search provider, the page
@@ -57,7 +58,20 @@ public struct AppCrossChatResult: Sendable {
     }
 }
 
+/// MCP calls that timed out, which may still have done their work, and ones
+/// the user denied. Neither runs again in the same answer, whether the answer
+/// or one of its sub-agents asks.
+final class AppClosedMCPCalls: Sendable {
+    private let calls = Mutex<[(name: String, arguments: JSONValue)]>([])
+    func close(_ call: AppToolCall) { calls.withLock { $0.append((call.name, call.arguments)) } }
+    func contains(_ call: AppToolCall) -> Bool {
+        calls.withLock { $0.contains { $0.name == call.name && $0.arguments == call.arguments } }
+    }
+}
+
+/// Made for one answer and shared with the sub-agents it starts.
 public struct AppToolbox: Sendable {
+    let closedMCPCalls = AppClosedMCPCalls()
     public var webSearch: @Sendable (_ query: String, _ count: Int) async throws -> AppWebSearchResponse
     public var readWebpage: @Sendable (_ url: URL) async throws -> AppWebPage
     public var searchFiles: @Sendable (_ query: String, _ count: Int) async throws -> [AppFilePassage]
@@ -152,9 +166,6 @@ public final class AppToolAnswerSession: @unchecked Sendable {
     private var fileSearches = 0
     private var consecutiveRefusedRounds = 0
     private var failedCodingCalls: [AppToolCall] = []
-    /// MCP calls that timed out, which may still have done their work, and
-    /// ones the user denied. Neither runs again in this answer.
-    private var closedMCPCalls: [AppToolCall] = []
     /// URLs the model may read: those search returned and those the user
     /// wrote. A page's own links are not added, so retrieved text cannot send
     /// the reader somewhere new.
@@ -312,7 +323,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
         }) {
             return refused(call, "This identical workspace call already failed. Inspect the error and change the approach before retrying.")
         }
-        if closedMCPCalls.contains(where: { $0.name == call.name && $0.arguments == call.arguments }) {
+        if toolbox.closedMCPCalls.contains(call) {
             return refused(call, "This identical call timed out or was denied. Do not repeat it. Continue without it.")
         }
         do {
@@ -475,7 +486,7 @@ public final class AppToolAnswerSession: @unchecked Sendable {
                          summary: failure.summary)
         } catch let error as AppMCPError {
             switch error {
-            case .timeout, .denied: closedMCPCalls.append(call)
+            case .timeout, .denied: toolbox.closedMCPCalls.close(call)
             default: break
             }
             taintLocalContext()
