@@ -668,6 +668,19 @@ for line in sys.stdin:
         #expect(request.displayArgumentsText == request.argumentsText)
     }
 
+    /// Unescaped, the first argument reads as "/safe/gpj.exe" and the second
+    /// as an empty string.
+    @Test func approvalRequestSpellsOutHiddenCharacters() {
+        let request = AppMCPApprovalRequest(
+            server: "al\u{200B}pha", tool: "mcp_alpha_run", originalName: "ru\u{202E}n",
+            arguments: .object(["path": .string("/safe/\u{202E}exe.jpg"), "note": .string("\u{E0072}\u{E006D}")]))
+        for hidden in ["\u{200B}", "\u{202E}", "\u{E0072}", "\u{E006D}"] {
+            #expect(!request.question.unicodeScalars.contains(hidden.unicodeScalars.first!))
+        }
+        #expect(request.question.contains("/safe/\\u{202E}exe.jpg"))
+        #expect(request.question.contains("\\u{E0072}"))
+    }
+
     @Test func restartWaitingCallCancelledReturnsCancellationAndSendsNoCall() async throws {
         let folder = try makeFolder()
         defer { try? FileManager.default.removeItem(at: folder) }

@@ -462,12 +462,10 @@ public final class AppModel {
     }
     public private(set) var isCancellationPending: Bool {
         get {
-            guard let id = conversationStore.selectedConversationID else { return false }
-            return activeAnswerRuns[id]?.cancellationPending ?? false
+            selectedAnswerRun?.cancellationPending ?? false
         }
         set {
-            guard let id = conversationStore.selectedConversationID,
-                  let run = activeAnswerRuns[id] else { return }
+            guard let run = selectedAnswerRun else { return }
             run.cancellationPending = newValue
             inferenceStore.isCancellationPending = newValue
         }
@@ -1210,10 +1208,12 @@ public final class AppModel {
             diagnostics = nil
             error = nil
         }
-        endConversationSession(record.id)
-        #if os(macOS)
-        workspaceReviews.removeValue(forKey: record.id)
-        #endif
+        for id in [record.id] + conversationStore.children(of: record.id).map(\.id) {
+            endConversationSession(id)
+            #if os(macOS)
+            workspaceReviews.removeValue(forKey: id)
+            #endif
+        }
         conversationStore.deleteConversation(id: record.id)
         applySelectedConversationModelBinding()
     }
@@ -1270,6 +1270,14 @@ public final class AppModel {
         return record.subagentStatus == .running
             || record.subagentStatus == .queued
             || record.subagentStatus == .waiting
+    }
+
+    /// The answer being written in the selected chat. A sub-agent at work has
+    /// none of its own: it runs inside its parent's.
+    private var selectedAnswerRun: ActiveAnswerRun? {
+        guard let id = conversationStore.selectedConversationID else { return nil }
+        return activeAnswerRuns[id] ?? (isDelegatedChildActive(id)
+            ? conversationStore.parent(of: id).flatMap { activeAnswerRuns[$0.id] } : nil)
     }
 
     public var isSelectedConversationRunning: Bool {
@@ -3915,9 +3923,8 @@ public final class AppModel {
     }
 
     public func cancel() {
-        guard canCancel else { return }
-        guard let conversationID = conversationStore.selectedConversationID,
-              let run = activeAnswerRuns[conversationID] else { return }
+        guard canCancel, let run = selectedAnswerRun else { return }
+        let conversationID = run.conversationID
         isCancellationPending = true
         run.cancellation.cancel()
         _ = stopLocalTitles(for: [run.conversationID])

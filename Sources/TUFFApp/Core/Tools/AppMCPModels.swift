@@ -159,7 +159,13 @@ public struct AppMCPApprovalRequest: Equatable, Sendable, Identifiable {
 
     /// The whole call is shown. A person approving a tool has to see every
     /// argument; the sheet scrolls, so nothing needs to be cut here.
-    public var displayArgumentsText: String { argumentsText }
+    /// Characters that are invisible or reverse the text around them are
+    /// spelled out, so the call cannot look like a different one.
+    public var displayArgumentsText: String { AppFileNameText.safe(argumentsText) }
+
+    public var question: String {
+        "\(AppFileNameText.safe(server)) wants to run \(AppFileNameText.safe(originalName)) with arguments:\n\(displayArgumentsText)"
+    }
 
     public init(id: UUID = UUID(), server: String, tool: String,
                 originalName: String, arguments: JSONValue,

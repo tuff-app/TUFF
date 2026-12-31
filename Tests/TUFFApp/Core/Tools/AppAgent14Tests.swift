@@ -159,6 +159,73 @@ struct AppAgent14Tests {
         #expect(store.conversations.first(where: { $0.id == childID })?.subagentStatus == .cancelled)
     }
 
+    @Test("A late update from a stopped sub-agent leaves an edited chat alone")
+    @MainActor
+    func lateSubagentUpdateKeepsTheNewTurn() throws {
+        let store = AppConversationStore()
+        store.recordCompletedTurn(AppChatTurn(prompt: "Parent", response: "Done"), attachments: [], modelID: "m")
+        let parentID = try #require(store.selectedConversationID)
+        let childID = store.createSubagentConversation(
+            parentID: parentID, task: "Child task", modelID: "m", capabilities: .none)
+        store.setSubagentStatus(.cancelled, for: childID)
+
+        // The stopped task's message is edited and sent again before the old
+        // runner has finished unwinding.
+        store.selectConversation(id: childID)
+        let first = try #require(store.conversations.first { $0.id == childID }?.turns.first)
+        _ = store.truncate(from: first.id)
+        store.beginTurn(AppChatTurn(prompt: "Edited", response: ""), attachments: [], modelID: "m")
+        store.setSubagentStatus(.running, for: childID)
+        store.updateSubagentTurn(childID: childID, status: .cancelled, response: "old", thinking: "",
+                                 toolRounds: [], sources: [])
+        var child = try #require(store.conversations.first { $0.id == childID })
+        #expect(child.turns.map(\.prompt) == ["Edited"])
+        #expect(child.turns.map(\.response) == [""])
+        #expect(child.subagentStatus == .running)
+        store.completeTurn(response: "new", thinking: nil)
+        child = try #require(store.conversations.first { $0.id == childID })
+        #expect(child.turns.map(\.response) == ["new"])
+    }
+
+    @Test("Stop in a running sub-agent's chat stops the answer it works for")
+    @MainActor
+    func stopFromTheSubagentsOwnChat() async throws {
+        let client = HangingChildClient()
+        let model = makeAppModel(client: client)
+        let folder = FileManager.default.temporaryDirectory
+        model.modelPathText = folder.path
+        model.loadState = .ready(modelDirectory: folder, loadSeconds: 1)
+        model.subagentEnabled = true
+        model.promptText = "Delegate it"
+        model.run()
+        let parentID = try #require(model.conversationStore.selectedConversationID)
+        for _ in 0..<400 where !client.childIsRunning { try await Task.sleep(for: .milliseconds(5)) }
+        let child = try #require(model.conversationStore.children(of: parentID).first)
+        model.conversationStore.selectConversation(id: child.id)
+        #expect(model.canCancel)
+        model.cancel()
+        for _ in 0..<400 where model.isRunning { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!model.isRunning)
+        #expect(model.conversationStore.children(of: parentID).first?.subagentStatus == .cancelled)
+        client.finish()
+    }
+
+    @Test("Deleting a parent ends its sub-agents' sessions too")
+    @MainActor
+    func deletingAParentEndsChildSessions() async throws {
+        let store = AppConversationStore(), client = FakePooledInferenceClient()
+        store.recordCompletedTurn(AppChatTurn(prompt: "Parent", response: "Done"), attachments: [], modelID: "m")
+        let parent = try #require(store.selectedConversation)
+        let childID = store.createSubagentConversation(
+            parentID: parent.id, task: "Child", modelID: "m", capabilities: .none)
+        store.setSubagentStatus(.finished, for: childID)
+        let sessions = Set([store.sessionID(for: parent.id), store.sessionID(for: childID)])
+        let model = makeAppModel(client: client, conversationStore: store)
+        model.deleteConversation(parent)
+        for _ in 0..<200 where client.ended.count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(Set(client.ended) == sessions)
+    }
+
     @Test("Web content flag flows through sub-agents and cross-chat reads")
     func webContentPropagation() async throws {
         let sawWebFlag = RecorderFlag()
@@ -189,6 +256,27 @@ struct AppAgent14Tests {
             thinking: nil, content: "", characterBudget: 4000) { _ in }
         #expect(sawWebFlag.value == true)
     }
+}
+
+/// Delegates once, then holds the sub-agent's generation until stopped.
+private final class HangingChildClient: AppInferenceClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    private var held: AsyncThrowingStream<AppInferenceEvent, Error>.Continuation?
+    var childIsRunning: Bool { lock.withLock { held != nil } }
+    func generate(_ request: AppGenerationRequest) -> AsyncThrowingStream<AppInferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let first = lock.withLock { count += 1; return count == 1 }
+            guard first else { lock.withLock { held = continuation }; return }
+            for event in ToolLoopFixtures.callRound([AppToolCall(
+                id: "d", name: AppToolCatalog.delegateTaskName, arguments: .object(["task": .string("Look")]))]) {
+                continuation.yield(event)
+            }
+            continuation.finish()
+        }
+    }
+    func cancel() { finish() }
+    func finish() { lock.withLock { held }?.finish() }
 }
 
 private final class RecorderFlag: @unchecked Sendable {

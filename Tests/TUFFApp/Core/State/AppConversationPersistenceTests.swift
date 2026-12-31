@@ -152,6 +152,27 @@ private final class SessionCleanupClient: AppSessionInferenceClient, Sendable {
         #expect(try Data(contentsOf: repository.archiveURL) == original)
     }
 
+    /// One failed save, on a full disk or a drive that was away, must not
+    /// stop every later one.
+    @MainActor
+    @Test func savingResumesAfterAFailedSave() throws {
+        let (root, repository) = makeRepository()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AppConversationStore(repository: repository)
+        store.recordCompletedTurn(AppChatTurn(prompt: "one", response: "1"), attachments: [], modelID: "m")
+        #expect(store.persistenceError == nil)
+        // A folder in the archive's place makes the write fail.
+        try FileManager.default.removeItem(at: repository.archiveURL)
+        try FileManager.default.createDirectory(at: repository.archiveURL.appendingPathComponent("x"),
+                                                withIntermediateDirectories: true)
+        store.recordCompletedTurn(AppChatTurn(prompt: "two", response: "2"), attachments: [], modelID: "m")
+        #expect(store.persistenceError != nil)
+        try FileManager.default.removeItem(at: repository.archiveURL)
+        store.recordCompletedTurn(AppChatTurn(prompt: "three", response: "3"), attachments: [], modelID: "m")
+        #expect(store.persistenceError == nil)
+        #expect(try repository.load().conversations.first?.turns.map(\.response) == ["1", "2", "3"])
+    }
+
     @MainActor
     @Test func completedTurnsRestoreWithNameAndModelBinding() {
         let (root, repository) = makeRepository()

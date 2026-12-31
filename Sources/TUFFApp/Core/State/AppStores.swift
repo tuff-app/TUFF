@@ -170,11 +170,17 @@ public final class AppConversationStore {
     public var runIdentity = 0
     public private(set) var conversations: [AppConversationRecord] = []
     public private(set) var selectedConversationID: UUID?
+    /// Why chats are not being saved or shown, in words for the user.
     public private(set) var persistenceError: String?
 
     private let repository: AppConversationRepository?
     private var archive = AppConversationArchive()
     private var persistenceIsReadOnly = false
+    private var lastSaveFailed = false
+    /// The turn each sub-agent was started with. The chat can be edited or
+    /// continued once its task is stopped, and the stopped runner's last
+    /// updates must not land on what came after.
+    private var delegatedTurnIDs: [UUID: UUID] = [:]
 
     public init(repository: AppConversationRepository? = nil) {
         self.repository = repository
@@ -194,9 +200,12 @@ public final class AppConversationStore {
             restoreSelectedTurns()
         } catch {
             // Do not overwrite an archive this build cannot understand or
-            // decode. The in-memory chat remains usable and the error is shown
-            // in Settings/Chat once that screen lands.
-            persistenceError = String(describing: error)
+            // decode. The in-memory chat remains usable.
+            if case .newerSchema? = error as? AppConversationPersistenceError {
+                persistenceError = "Your chats were saved by a newer version of TUFF. Update TUFF to see them. Until then, new chats aren't saved. The saved chats haven't been changed."
+            } else {
+                persistenceError = "TUFF couldn't read your saved chats, so they aren't shown and new chats aren't saved. The file hasn't been changed: \(repository.archiveURL.path)"
+            }
             persistenceIsReadOnly = true
         }
     }
@@ -262,6 +271,7 @@ public final class AppConversationStore {
             inheritedLocalContext: inheritedLocalContext ? true : nil,
             inheritedWebContent: inheritedWebContent ? true : nil)
         conversations.insert(record, at: 0)
+        delegatedTurnIDs[id] = turn.id
         persistArchive()
         return id
     }
@@ -275,15 +285,15 @@ public final class AppConversationStore {
         sources: [AppSource],
         now: Date = Date()
     ) {
-        guard let index = conversations.firstIndex(where: { $0.id == childID }) else { return }
-        conversations[index].subagentStatus = status
+        guard let index = conversations.firstIndex(where: { $0.id == childID }),
+              let turn = conversations[index].turns.firstIndex(where: { $0.id == delegatedTurnIDs[childID] }) else { return }
+        // A message sent in this chat since then has a status of its own.
+        if pendingTurns[childID] == nil { conversations[index].subagentStatus = status }
         conversations[index].updatedAt = now
-        if !conversations[index].turns.isEmpty {
-            conversations[index].turns[0].response = response
-            conversations[index].turns[0].thinking = thinking.isEmpty ? nil : thinking
-            conversations[index].turns[0].toolRounds = toolRounds
-            conversations[index].turns[0].sources = sources
-        }
+        conversations[index].turns[turn].response = response
+        conversations[index].turns[turn].thinking = thinking.isEmpty ? nil : thinking
+        conversations[index].turns[turn].toolRounds = toolRounds
+        conversations[index].turns[turn].sources = sources
         if selectedConversationID == childID {
             restoreSelectedTurns()
         }
@@ -472,10 +482,11 @@ public final class AppConversationStore {
             outputByConversation.removeValue(forKey: removed)
             draftByConversation.removeValue(forKey: removed)
             pendingTurns.removeValue(forKey: removed)
+            delegatedTurnIDs.removeValue(forKey: removed)
             do {
                 try repository?.deleteAttachments(conversationID: removed)
             } catch {
-                persistenceError = String(describing: error)
+                persistenceError = "The deleted chat's images couldn't be removed: \(error.localizedDescription)"
             }
             removeSavedState(conversationID: removed)
         }
@@ -569,7 +580,7 @@ public final class AppConversationStore {
             // The text is still useful and remains model context. Image
             // persistence fails visibly instead of pretending the images were
             // saved when their managed copies do not exist.
-            persistenceError = String(describing: error)
+            persistenceError = "The images in this message couldn't be saved with the chat: \(error.localizedDescription)"
             durableAttachments = []
         }
 
@@ -752,11 +763,16 @@ public final class AppConversationStore {
             conversations: conversations)
         do {
             try repository.save(archive)
+            if lastSaveFailed { persistenceError = nil }
+            lastSaveFailed = false
         } catch {
-            persistenceError = String(describing: error)
-            persistenceIsReadOnly = true
+            // The disk may be full or a drive away. The next change tries again.
+            persistenceError = "TUFF couldn't save your chats: \(error.localizedDescription) It will try again when a chat changes."
+            lastSaveFailed = true
         }
     }
+
+    public func dismissPersistenceError() { persistenceError = nil }
 
     private func moveConversationToFront(at index: Int) {
         guard index > 0 else { return }

@@ -155,7 +155,7 @@ struct RootView: View {
                 TUFFNoticeCard(
                     symbol: "hammer.circle",
                     title: "Allow MCP tool?",
-                    message: "\(request.server) wants to run \(request.originalName) with arguments:\n\(request.displayArgumentsText)",
+                    message: request.question,
                     actions: [
                         // Deny is the default, as it was in the alert.
                         .primary("Deny") { model.answerMCPApproval(.deny, for: request.id) },
@@ -232,6 +232,18 @@ struct RootView: View {
             } else {
                 TUFFNoticeCenter.shared.dismiss(key: "error")
             }
+        }
+        .onChange(of: model.conversationStore.persistenceError, initial: true) { _, message in
+            guard let message else {
+                TUFFNoticeCenter.shared.dismiss(key: "chat-storage")
+                return
+            }
+            TUFFNoticeCenter.shared.show(.init(
+                key: "chat-storage",
+                symbol: "externaldrive.badge.exclamationmark",
+                title: "Problem with saved chats",
+                message: message,
+                onClose: { model.conversationStore.dismissPersistenceError() }))
         }
         // Now and then, once the app has been opened a few times, ask for a
         // star; only while the chat sits idle.
