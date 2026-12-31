@@ -187,6 +187,44 @@ import TUFFEngine
         #expect(model.conversation.first?.toolRounds.first?.results.first?.status == .cancelled)
     }
 
+    /// Continue sends only the partial text again, so a cut-off answer that
+    /// read a web page would come back as if it hadn't.
+    @MainActor
+    @Test func continueIsNotOfferedForAnAnswerThatUsedTools() async throws {
+        let transport = FixtureHTTPTransport { _ in .html(DuckDuckGoFixtures.ordinary) }
+        let cutOff: [AppInferenceEvent] = [
+            ToolLoopFixtures.token("Actors isolate"),
+            .finished(ToolLoopFixtures.diagnostics(stop: .maxTokens))]
+        let client = ScriptedInferenceClient([
+            cutOff,
+            ToolLoopFixtures.answer(" mutable state."),
+            ToolLoopFixtures.callRound([ToolLoopFixtures.search("swift actors")]),
+            cutOff,
+        ])
+        let model = readyModel(client: client, transport: transport)
+        model.webSearchEnabled = true
+        model.promptText = "What are Swift actors?"
+        model.run()
+        try await waitUntilIdle(model)
+        #expect(model.canContinueLastAnswer)
+        model.continueLastAnswer()
+        try await waitUntilIdle(model)
+        #expect(client.requests.last?.assistantPrefix == "Actors isolate")
+        #expect(model.conversation.count == 1)
+
+        model.promptText = "Look it up"
+        model.run()
+        try await waitUntilIdle(model)
+        let turn = try #require(model.conversation.last)
+        #expect(turn.response == "Actors isolate")
+        #expect(turn.toolRounds.count == 1)
+        #expect(!model.canContinueLastAnswer)
+        model.continueLastAnswer()
+        try await waitUntilIdle(model)
+        #expect(model.conversation.last == turn)
+        #expect(client.requests.count == 4)
+    }
+
     @MainActor
     @Test func offlinePausePreservesIntent() throws {
         let model = readyModel(client: ScriptedInferenceClient([]),

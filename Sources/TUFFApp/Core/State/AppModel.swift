@@ -3826,7 +3826,8 @@ public final class AppModel {
                 return try await mcpServers.call(
                     tool.exposedName, arguments: arguments,
                     webContentPresent: hasWebContent,
-                    conversationID: conversationID)
+                    conversationID: conversationID,
+                    isAllowed: { [weak self] in await self?.mcpEnabled == true })
             },
                                        reviewCoding: { [weak self] call in
                 guard reviewEdits else { return nil }
@@ -4023,6 +4024,10 @@ public final class AppModel {
         // its prompt as spans rather than a string and has nowhere to put a
         // trailing prefix. Offering Continue there would silently start over.
         guard conversation.allSatisfy(\.images.isEmpty) else { return false }
+        // Continuing replaces the turn and sends only its partial text, so
+        // what its tools returned would be gone, and with it the reason an
+        // always-allowed MCP tool asks again after web content.
+        guard last.toolRounds.isEmpty, last.sources.isEmpty else { return false }
         return lastRunWasCutOff
     }
 

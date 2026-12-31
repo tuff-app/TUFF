@@ -573,6 +573,45 @@ for line in sys.stdin:
         servers.shutdown()
     }
 
+    /// Starting a stopped server again takes a while, and the user can change
+    /// their mind before it's ready.
+    @Test func aChangeWhileTheServerRestartsStopsTheCall() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let servers = try makeServers(folder, ["alpha": pythonServer(folder, "slow-list")],
+                                      timeouts: AppMCPTimeouts(launch: 5, initialize: 5, listTools: 10, callTool: 5))
+        defer { servers.shutdown() }
+        await servers.setServerEnabled("alpha", enabled: true)
+        servers.setApprovalHandler { _ in .alwaysAllow }
+        servers.allowAlways("mcp_alpha_echo")
+
+        let allowed = Mutex(true)
+        func callDuringRestart(_ change: () async -> Void) async throws -> String {
+            _ = try? await servers.call("mcp_alpha_crash", arguments: .object([:]))
+            let call = Task {
+                try await servers.call("mcp_alpha_echo", arguments: .object(["text": .string("ran")]),
+                                       isAllowed: { allowed.withLock { $0 } })
+            }
+            try await Task.sleep(for: .milliseconds(700))
+            await change()
+            return try await call.value
+        }
+
+        #expect(try await callDuringRestart {}.contains("ran"))
+        await #expect(throws: AppMCPError.toolDisabled("mcp_alpha_echo")) {
+            try await callDuringRestart { servers.setToolEnabled("mcp_alpha_echo", enabled: false) }
+        }
+        servers.setToolEnabled("mcp_alpha_echo", enabled: true)
+        servers.allowAlways("mcp_alpha_echo")
+        await #expect(throws: AppMCPError.denied(server: "alpha", tool: "echo")) {
+            try await callDuringRestart { servers.revokeAllPermissions() }
+        }
+        servers.allowAlways("mcp_alpha_echo")
+        await #expect(throws: AppMCPError.disabled("alpha")) {
+            try await callDuringRestart { allowed.withLock { $0 = false } }
+        }
+    }
+
     @Test func collidingToolNamesAreUniqueDeterministicAndPermissionsStaySeparate() async throws {
         let folder = try makeFolder()
         defer { try? FileManager.default.removeItem(at: folder) }

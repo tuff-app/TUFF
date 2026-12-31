@@ -617,7 +617,8 @@ public final class AppMCPServers: @unchecked Sendable {
 
     public func call(_ exposedName: String, arguments: JSONValue,
                      webContentPresent: Bool = false,
-                     conversationID: UUID? = nil) async throws -> String {
+                     conversationID: UUID? = nil,
+                     isAllowed: @Sendable () async -> Bool = { true }) async throws -> String {
         try Task.checkCancellation()
         guard let tool = tool(forExposedName: exposedName) else {
             let entry = snapshot.servers.flatMap(\.tools).first { $0.tool.exposedName == exposedName }
@@ -631,7 +632,8 @@ public final class AppMCPServers: @unchecked Sendable {
         // A page in this answer can contain text that drives an always-allowed
         // tool, and MCP servers run outside the sandbox. Ask again in that
         // case; the stored approval only covers answers without web content.
-        if !alreadyAllowed || webContentPresent {
+        let answered = !alreadyAllowed || webContentPresent
+        if answered {
             let request = AppMCPApprovalRequest(
                 server: tool.server, tool: exposedName,
                 originalName: tool.originalName, arguments: arguments,
@@ -712,7 +714,19 @@ public final class AppMCPServers: @unchecked Sendable {
             }
             active = reopened
         }
+        // Starting the server again can take a while. Whatever the user turned
+        // off or revoked meanwhile counts.
+        guard await isAllowed() else { throw AppMCPError.disabled(tool.server) }
         try Task.checkCancellation()
+        try stateLock.withLock {
+            guard persisted.servers[tool.server] == ServerState(signature: sig, enabled: true) else {
+                throw AppMCPError.disabled(tool.server)
+            }
+            guard !persisted.disabledTools.contains(key) else { throw AppMCPError.toolDisabled(exposedName) }
+            guard answered || persisted.allowedTools.contains(key) else {
+                throw AppMCPError.denied(server: tool.server, tool: tool.originalName)
+            }
+        }
         do {
             return try await active.callTool(name: tool.originalName, arguments: arguments)
         } catch {
