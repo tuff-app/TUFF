@@ -37,7 +37,7 @@ struct ModelStatusBadge: View {
         // button use, rather than a caution colour for an ordinary load.
         case .active: TUFFMacTheme.accentTextColor
         case .warning: TUFFMacTheme.accentTextColor
-        case .success: .green
+        case .success: TUFFDesign.successColor
         case .error: TUFFMacTheme.accentTextColor
         }
     }
@@ -51,7 +51,7 @@ struct RemoteModelTag: View {
     var body: some View {
         Label(text, systemImage: "network")
             .appFont(.caption2.weight(.medium))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(TUFFDesign.secondaryTextColor)
             .lineLimit(1)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)

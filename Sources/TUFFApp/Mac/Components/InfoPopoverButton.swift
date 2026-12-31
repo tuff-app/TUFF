@@ -1,4 +1,5 @@
 import SwiftUI
+import TUFFMacPresentation
 
 /// An `info.circle` that both hovers and clicks: the tooltip alone was
 /// invisible, so the explanation it carried never reached the people who read
@@ -15,7 +16,7 @@ struct InfoPopoverButton: View {
         } label: {
             Image(systemName: "info.circle")
                 .appFont(.caption2)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(TUFFDesign.tertiaryTextColor)
                 .frame(width: 24, height: 24)
                 .contentShape(Rectangle())
                 .tuffHoverGlass()

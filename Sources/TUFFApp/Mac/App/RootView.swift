@@ -16,6 +16,9 @@ extension EnvironmentValues {
 
     /// Jumps straight to another saved chat (e.g. a sub-agent or cross-chat reference).
     @Entry var openConversationAction: ((UUID) -> Void)? = nil
+
+    /// The saved chats, for naming a link to one.
+    @Entry var conversationStore: AppConversationStore? = nil
 }
 
 private struct SidebarToggleTransactionKey: TransactionKey {
@@ -157,8 +160,9 @@ struct RootView: View {
                     title: "Allow MCP tool?",
                     message: request.question,
                     actions: [
-                        // Deny is the default, as it was in the alert.
-                        .primary("Deny") { model.answerMCPApproval(.deny, for: request.id) },
+                        // Deny is the default, as it was in the alert, and
+                        // what Escape does.
+                        .primary("Deny", isCancel: true) { model.answerMCPApproval(.deny, for: request.id) },
                         .secondary("Allow once") { model.answerMCPApproval(.allowOnce, for: request.id) },
                         .secondary("Always allow this tool") { model.answerMCPApproval(.alwaysAllow, for: request.id) },
                     ],
@@ -245,6 +249,18 @@ struct RootView: View {
                 message: message,
                 onClose: { model.conversationStore.dismissPersistenceError() }))
         }
+        // VoiceOver has no other way to know that an answer or a load it is
+        // waiting for has ended. Failures speak through their notice.
+        .onChange(of: model.isRunning) { _, running in
+            guard !running, model.error == nil else { return }
+            let edits = model.workspaceEdits.count
+            TUFFAnnouncer.say(edits == 0 ? "Answer finished"
+                : "Answer finished. \(edits) file change\(edits == 1 ? "" : "s") to review.")
+        }
+        .onChange(of: model.loadState) { _, state in
+            if state.isReady { TUFFAnnouncer.say("\(model.selectedModelName) loaded") }
+            if state.isFailed { TUFFAnnouncer.say("The model could not be loaded") }
+        }
         // Now and then, once the app has been opened a few times, ask for a
         // star; only while the chat sits idle.
         .task {
@@ -304,9 +320,17 @@ struct RootView: View {
                 .frame(width: sidebarIsHidden ? 0 : sidebarColumnWidth, alignment: .trailing)
                 .clipped()
                 .allowsHitTesting(!sidebarIsHidden)
+                // Tab and VoiceOver finish the sidebar before the page beside
+                // it, rather than zigzagging between them by height.
+                .focusSection()
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Sidebar")
+                .accessibilitySortPriority(1)
                 .accessibilityHidden(sidebarIsHidden)
             workspace
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .focusSection()
+                .accessibilityElement(children: .contain)
                 .environment(\.windowSidebarIsHidden, sidebarIsHidden)
         }
         .ignoresSafeArea(.container, edges: .top)
@@ -352,6 +376,7 @@ struct RootView: View {
                 navigation.select(.chat)
                 model.openConversation(id: id)
             }
+            .environment(\.conversationStore, model.conversationStore)
     }
 
     /// T3 Code-style sidebar: unified search + new-chat toolbar row, Done anchored
@@ -382,7 +407,7 @@ struct RootView: View {
                         } else if !hasAnyMatch {
                             Text("No matching chats")
                                 .appFont(.caption)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(TUFFDesign.tertiaryTextColor)
                                 .frame(maxWidth: .infinity, alignment: .center)
                                 .padding(.vertical, 20)
                             Spacer(minLength: 0)
@@ -446,17 +471,20 @@ struct RootView: View {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .appFont(.caption)
-                    .foregroundStyle(.tertiary)
-                TextField("Search chats", text: $chatSearchText)
+                    .foregroundStyle(TUFFDesign.tertiaryTextColor)
+                    .accessibilityHidden(true)
+                TextField("Search chats", text: $chatSearchText,
+                          prompt: Text("Search chats").foregroundStyle(TUFFDesign.tertiaryTextColor))
                     .textFieldStyle(.plain)
                     .appFont(.callout)
+                    .accessibilityLabel("Search chats")
                 if !chatSearchText.isEmpty {
                     Button {
                         chatSearchText = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .appFont(.caption)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(TUFFDesign.tertiaryTextColor)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Clear search")
@@ -559,16 +587,16 @@ struct RootView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "chevron.right")
                         .appFont(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(TUFFDesign.tertiaryTextColor)
                         .rotationEffect(.degrees(isExpanded ? 90 : 0))
                         .frame(width: 10)
                     Text(sectionTitle(state))
                         .appFont(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(TUFFDesign.secondaryTextColor)
                     Spacer(minLength: 4)
                     Text("\(conversations.count)")
                         .appFont(.caption2.monospacedDigit().weight(.medium))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(TUFFDesign.tertiaryTextColor)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
                         .background(Color.primary.opacity(0.05), in: Capsule())
@@ -577,8 +605,10 @@ struct RootView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 3)
                 .contentShape(Rectangle())
+                .tuffRevealsFocus()
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("\(sectionTitle(state)), \(conversations.count) chat\(conversations.count == 1 ? "" : "s")")
             .accessibilityAddTraits(.isHeader)
             .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
 
@@ -586,7 +616,7 @@ struct RootView: View {
                 if conversations.isEmpty {
                     Text(state == .working ? "No active chats" : "None")
                         .appFont(.caption2)
-                        .foregroundStyle(.quaternary)
+                        .foregroundStyle(TUFFDesign.tertiaryTextColor)
                         .padding(.horizontal, SidebarMetrics.rowInset + 10)
                         .padding(.vertical, 4)
                 } else {
@@ -646,6 +676,11 @@ struct RootView: View {
                 onDelete: model.canDeleteConversation(conversation) ? {
                     deletionTarget = conversation
                 } : nil,
+                settleTitle: conversation.sidebarState == .done ? "Settle" : "Unsettle",
+                onSettle: {
+                    model.setSidebarState(conversation.sidebarState == .done ? .settled : .done,
+                                          for: conversation)
+                },
                 contextMenuContent: {
                     if conversation.sidebarState == .done {
                         Button("Settle") {
@@ -688,7 +723,7 @@ struct RootView: View {
                 }
                 .padding(.top, 1)
                 .padding(.bottom, 5)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .tuffTransition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .background {
@@ -708,11 +743,11 @@ struct RootView: View {
         VStack(spacing: 6) {
             Image(systemName: "bubble.left.and.bubble.right")
                 .appFont(.title3)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(TUFFDesign.tertiaryTextColor)
                 .accessibilityHidden(true)
             Text("No chats yet")
                 .appFont(.callout.weight(.medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(TUFFDesign.secondaryTextColor)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 18)
@@ -769,14 +804,7 @@ struct RootView: View {
 
     private func subagentChildRow(_ child: AppConversationRecord) -> some View {
         let status = child.subagentStatus ?? .finished
-        let statusLabel: String = switch status {
-        case .queued: "Queued"
-        case .running: "Running"
-        case .waiting: "Waiting"
-        case .finished: "Finished"
-        case .failed: "Failed"
-        case .cancelled: "Stopped"
-        }
+        let statusLabel = status.label
         return SidebarSubagentRow(
             title: child.title,
             status: status,
@@ -801,12 +829,14 @@ struct RootView: View {
         }
         .accessibilityLabel("Sub-agent \(child.title), \(statusLabel)")
         .accessibilityAddTraits(isOpen(child) ? .isSelected : [])
-        .accessibilityAction(named: "Rename chat") {
-            renameText = child.title
-            renameTarget = child
-        }
-        .accessibilityAction(named: "Delete chat") {
-            if model.canDeleteConversation(child) { deletionTarget = child }
+        .accessibilityActions {
+            Button("Rename chat") {
+                renameText = child.title
+                renameTarget = child
+            }
+            if model.canDeleteConversation(child) {
+                Button("Delete chat") { deletionTarget = child }
+            }
         }
     }
 
@@ -826,6 +856,7 @@ struct RootView: View {
     private var brandHeader: some View {
         HStack(spacing: 10) {
             TUFFMarkView()
+                .accessibilityHidden(true)
                 .padding(3)
                 .frame(width: 32, height: 32)
                 .background(
@@ -837,6 +868,7 @@ struct RootView: View {
                 .appFont(.title2.weight(.bold))
                 .lineLimit(1)
                 .fixedSize()
+                .accessibilityHidden(true)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, SidebarMetrics.edgeInset + SidebarMetrics.rowInset - 3)
@@ -852,7 +884,7 @@ struct RootView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("CURRENT MODEL")
                         .appFont(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(TUFFDesign.tertiaryTextColor)
                     Text(model.selectedModelName)
                         .appFont(.caption.weight(.medium))
                         .lineLimit(2)
@@ -860,36 +892,39 @@ struct RootView: View {
                         Circle()
                             .fill(model.isModelAvailable
                                   ? AnyShapeStyle(TUFFMacTheme.accentTextColor)
-                                  : AnyShapeStyle(.tertiary))
+                                  : AnyShapeStyle(TUFFDesign.tertiaryTextColor))
                             .frame(width: 6, height: 6)
-                        Text(model.isAppleSelected ? model.selectedAppleAvailability.label
-                             : model.selectedRemoteLabel ?? model.presentation.label)
+                        Text(selectedModelStatus)
                             .appFont(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(TUFFDesign.secondaryTextColor)
                     }
                 }
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right")
                     .appFont(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(TUFFDesign.tertiaryTextColor)
                     .accessibilityHidden(true)
             }
-            .contentShape(Rectangle())
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .tuffGlass(RoundedRectangle(cornerRadius: 14, style: .continuous),
+                       highlighted: footerHovered)
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .tuffGlass(RoundedRectangle(cornerRadius: 14, style: .continuous),
-                   highlighted: footerHovered)
+        .accessibilityLabel("Current model")
+        .accessibilityValue("\(model.selectedModelName), \(selectedModelStatus)")
+        .accessibilityHint("Opens Models")
         .onHover { footerHovered = $0 }
         .animation(TUFFMotion.hover, value: footerHovered)
         .padding(.horizontal, SidebarMetrics.edgeInset)
         .padding(.bottom, SidebarMetrics.edgeInset)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Current model")
-        .accessibilityValue("\(model.selectedModelName), \(model.presentation.label)")
-        .accessibilityHint("Opens Models")
+    }
+
+    private var selectedModelStatus: String {
+        model.isAppleSelected ? model.selectedAppleAvailability.label
+            : model.selectedRemoteLabel ?? model.presentation.label
     }
 
 }
@@ -912,6 +947,8 @@ private struct SidebarChatRow<MenuContent: View>: View {
     var toggleSubagents: (() -> Void)? = nil
     var onRename: (() -> Void)? = nil
     var onDelete: (() -> Void)? = nil
+    var settleTitle = ""
+    var onSettle: () -> Void = {}
     @ViewBuilder let contextMenuContent: () -> MenuContent
     let action: () -> Void
     @State private var isHovered = false
@@ -930,9 +967,7 @@ private struct SidebarChatRow<MenuContent: View>: View {
     }
 
     private var primaryRowButton: some View {
-        let a11yLabel = "\(title), \(subtitle)"
-        let a11yValue = isSelected ? "Selected" : ""
-        return Button(action: action) {
+        Button(action: action) {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
@@ -952,17 +987,19 @@ private struct SidebarChatRow<MenuContent: View>: View {
             .padding(.horizontal, SidebarMetrics.rowInset)
             .padding(.vertical, 6)
             .contentShape(Rectangle())
+            .tuffRevealsFocus()
         }
         .buttonStyle(.plain)
         .foregroundStyle(.primary)
         .disabled(!isRowEnabled)
         .contextMenu(menuItems: contextMenuContent)
-        .accessibilityLabel(a11yLabel)
-        .accessibilityValue(a11yValue)
-        .accessibilityHint("Opens this saved chat")
+        .accessibilityLabel("\(title), \(subtitle), \(timestamp)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityAction(named: "Rename chat") { onRename?() }
-        .accessibilityAction(named: "Delete chat") { onDelete?() }
+        .accessibilityActions {
+            Button(settleTitle, action: onSettle)
+            if let onRename { Button("Rename chat", action: onRename) }
+            if let onDelete { Button("Delete chat", action: onDelete) }
+        }
     }
 
     private func subagentToggleButton(_ toggle: @escaping () -> Void) -> some View {
@@ -980,9 +1017,10 @@ private struct SidebarChatRow<MenuContent: View>: View {
                         .frame(width: 5, height: 5)
                 }
             }
-            .foregroundStyle(subagentsActive ? AnyShapeStyle(TUFFMacTheme.accentTextColor) : AnyShapeStyle(.tertiary))
+            .foregroundStyle(subagentsActive ? AnyShapeStyle(TUFFMacTheme.accentTextColor) : AnyShapeStyle(TUFFDesign.tertiaryTextColor))
             .padding(.vertical, 2)
             .contentShape(Rectangle())
+            .tuffRevealsFocus()
         }
         .buttonStyle(.plain)
         .padding(.leading, SidebarMetrics.rowInset)
@@ -1007,7 +1045,7 @@ private struct SidebarChatRow<MenuContent: View>: View {
         HStack(spacing: 4) {
             if isWaiting {
                 Circle()
-                    .fill(Color.orange)
+                    .fill(TUFFMacTheme.accentTextColor)
                     .frame(width: 6, height: 6)
             } else if isWorking {
                 ProgressView()
@@ -1016,7 +1054,7 @@ private struct SidebarChatRow<MenuContent: View>: View {
             }
             Text(timestamp)
                 .appFont(.caption2.monospacedDigit())
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(TUFFDesign.tertiaryTextColor)
                 .lineLimit(1)
         }
     }
@@ -1040,15 +1078,15 @@ private struct SidebarSubagentRow: View {
                     case .running:
                         ProgressView().controlSize(.mini).scaleEffect(0.65)
                     case .queued:
-                        Image(systemName: "clock").foregroundStyle(.tertiary)
+                        Image(systemName: "clock").foregroundStyle(TUFFDesign.tertiaryTextColor)
                     case .waiting:
-                        Circle().fill(Color.orange).frame(width: 5, height: 5)
+                        Circle().fill(TUFFMacTheme.accentTextColor).frame(width: 5, height: 5)
                     case .finished:
-                        Image(systemName: "checkmark.circle").foregroundStyle(.secondary)
+                        Image(systemName: "checkmark.circle").foregroundStyle(TUFFDesign.secondaryTextColor)
                     case .failed:
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(TUFFMacTheme.accentTextColor)
                     case .cancelled:
-                        Image(systemName: "stop.circle").foregroundStyle(.tertiary)
+                        Image(systemName: "stop.circle").foregroundStyle(TUFFDesign.tertiaryTextColor)
                     }
                 }
                 .appFont(.caption2)
@@ -1061,7 +1099,7 @@ private struct SidebarSubagentRow: View {
                 if status != .finished {
                     Text(statusLabel)
                         .appFont(.caption2)
-                        .foregroundStyle(status == .failed ? AnyShapeStyle(.red) : AnyShapeStyle(.tertiary))
+                        .foregroundStyle(status == .failed ? AnyShapeStyle(TUFFMacTheme.accentTextColor) : AnyShapeStyle(TUFFDesign.tertiaryTextColor))
                         .lineLimit(1)
                 }
             }
@@ -1074,9 +1112,10 @@ private struct SidebarSubagentRow: View {
                           : (isHovered ? Color.primary.opacity(0.045) : .clear))
             )
             .contentShape(Rectangle())
+            .tuffRevealsFocus()
         }
         .buttonStyle(.plain)
-        .foregroundStyle(isSelected ? .primary : .secondary)
+        .foregroundStyle(isSelected ? AnyShapeStyle(.primary) : AnyShapeStyle(TUFFDesign.secondaryTextColor))
         .onHover { isHovered = $0 }
         .animation(TUFFMotion.hover, value: isHovered)
         .help("\(title) (\(statusLabel))")
@@ -1546,11 +1585,12 @@ struct WorkspaceTitle: View {
         VStack(alignment: .leading, spacing: 5) {
             Text(title)
                 .appFont(.largeTitle.bold())
+                .accessibilityAddTraits(.isHeader)
                 .accessibilityHeading(.h1)
             if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)
                     .appFont(.callout)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(TUFFDesign.secondaryTextColor)
             }
         }
         .accessibilityElement(children: .contain)
@@ -1630,11 +1670,11 @@ struct SidebarHeaderButtons: View {
                             .appFont(.body.weight(.medium))
                     }
                 }
-                .foregroundStyle((settingsActive || settingsHovered) ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                .foregroundStyle((settingsActive || settingsHovered) ? AnyShapeStyle(.primary) : AnyShapeStyle(TUFFDesign.secondaryTextColor))
                 .frame(width: size, height: size)
                 .floatingChatHeader(Circle())
                 .contentShape(Circle())
-                .scaleEffect(settingsHovered ? 1.05 : 1)
+                .tuffLift(settingsHovered ? 1.05 : 1)
             }
             .buttonStyle(.plain)
             .onHover { settingsHovered = $0 }
@@ -1646,18 +1686,18 @@ struct SidebarHeaderButtons: View {
             Button(action: toggleSidebar) {
                 Image(systemName: "sidebar.left")
                     .appFont(.body.weight(.medium))
-                    .foregroundStyle(sidebarHovered ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                    .foregroundStyle(sidebarHovered ? AnyShapeStyle(.primary) : AnyShapeStyle(TUFFDesign.secondaryTextColor))
                     .frame(width: size, height: size)
                     .floatingChatHeader(Circle())
                     .contentShape(Circle())
-                    .scaleEffect(sidebarHovered ? 1.05 : 1)
+                    .tuffLift(sidebarHovered ? 1.05 : 1)
             }
             .buttonStyle(.plain)
             .onHover { sidebarHovered = $0 }
             .keyboardShortcut("s", modifiers: [.control, .command])
             .animation(TUFFMotion.hover, value: sidebarHovered)
             .help("Show or Hide Sidebar (⌃⌘S)")
-            .accessibilityLabel("Toggle sidebar")
+            .accessibilityLabel(collapsed ? "Show sidebar" : "Hide sidebar")
         }
         .padding(.top, collapsed && besideStrip
                   ? StatusHUDView.collapsedTop + (StatusHUDView.stripHeight - size) / 2

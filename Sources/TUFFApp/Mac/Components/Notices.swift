@@ -31,10 +31,12 @@ struct TUFFNoticeCard: View {
                     .foregroundStyle(TUFFMacTheme.accentTextColor)
                     .frame(width: 34, height: 34)
                     .background(TUFFMacTheme.accentColor.opacity(0.16), in: Circle())
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title)
                         .appFont(.headline)
                         .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
                     if let message {
                         let text = Text(message)
                             .appFont(.callout)
@@ -43,6 +45,10 @@ struct TUFFNoticeCard: View {
                         if scrollableMessage {
                             ScrollView { text.frame(maxWidth: .infinity, alignment: .leading) }
                                 .frame(maxHeight: 300)
+                                // Reachable by keyboard, so the arrow keys
+                                // can scroll to the end of the arguments.
+                                .focusable(interactions: .activate)
+                                .scrollIndicatorsFlash(onAppear: true)
                         } else {
                             text
                         }
@@ -78,6 +84,7 @@ struct TUFFNoticeCard: View {
                                 .buttonStyle(.tuffProminent)
                                 .keyboardShortcut(.defaultAction)
                                 .disabled(!action.isEnabled)
+                                .background { if action.isCancel { escapeKey(action) } }
                         } else {
                             Button(action.title, action: action.run)
                                 .buttonStyle(.tuffSecondary)
@@ -91,6 +98,17 @@ struct TUFFNoticeCard: View {
         .frame(width: 400)
         .onAppear { fieldFocused = text != nil }
     }
+
+    /// A button takes one shortcut, so when Return and Escape both mean the
+    /// main action, Escape needs a button of its own.
+    private func escapeKey(_ action: TUFFNoticeAction) -> some View {
+        Button("", action: action.run)
+            .keyboardShortcut(.cancelAction)
+            .buttonStyle(.plain)
+            .opacity(0)
+            .focusable(false)
+            .accessibilityHidden(true)
+    }
 }
 
 struct TUFFNoticeAction: Identifiable {
@@ -101,9 +119,9 @@ struct TUFFNoticeAction: Identifiable {
     var isEnabled = true
     let run: () -> Void
 
-    static func primary(_ title: String, enabled: Bool = true,
+    static func primary(_ title: String, enabled: Bool = true, isCancel: Bool = false,
                         _ run: @escaping () -> Void) -> TUFFNoticeAction {
-        TUFFNoticeAction(title: title, isPrimary: true, isEnabled: enabled, run: run)
+        TUFFNoticeAction(title: title, isPrimary: true, isCancel: isCancel, isEnabled: enabled, run: run)
     }
 
     static func secondary(_ title: String, _ run: @escaping () -> Void) -> TUFFNoticeAction {
@@ -147,6 +165,19 @@ extension View {
     }
 }
 
+// MARK: - Spoken by VoiceOver
+
+/// Tells VoiceOver about something that appeared away from its cursor.
+@MainActor
+enum TUFFAnnouncer {
+    static func say(_ text: String) {
+        var text = AttributedString(text)
+        // Otherwise dropped when VoiceOver is already speaking.
+        text.accessibilitySpeechAnnouncementPriority = .high
+        AccessibilityNotification.Announcement(text).post()
+    }
+}
+
 // MARK: - Notices, from the top
 
 /// One notice at a time, shown at the top of the window: errors, and the
@@ -177,6 +208,10 @@ final class TUFFNoticeCenter {
 
     func show(_ notice: Notice) {
         withAnimation(TUFFMotion.standard) { current = notice }
+        // A compact notice is a prompt that can wait to be found.
+        if !notice.compact {
+            TUFFAnnouncer.say([notice.title, notice.message].compactMap(\.self).joined(separator: ". "))
+        }
         if let delay = notice.autoDismissAfter {
             let id = notice.id
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -220,10 +255,10 @@ struct TUFFNoticeOverlay: View {
                         center.dismiss()
                     },
                     help: notice.help)
-                    .tuffChrome(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .tuffChrome(RoundedRectangle(cornerRadius: 22, style: .continuous), solid: true)
                     .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
                     .id(notice.id)
-                    .transition(.offset(y: -16).combined(with: .opacity))
+                    .tuffTransition(.offset(y: -16).combined(with: .opacity))
             }
             Spacer(minLength: 0)
         }

@@ -116,6 +116,11 @@ public enum AppSubagentStatus: String, Codable, Equatable, Hashable, Sendable {
     case finished
     case failed
     case cancelled
+
+    /// The one word for this state, wherever it is shown.
+    public var label: String {
+        self == .cancelled ? "Stopped" : rawValue.capitalized
+    }
 }
 
 public struct AppConversationRecord: Codable, Equatable, Sendable, Identifiable {

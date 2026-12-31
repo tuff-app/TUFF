@@ -84,7 +84,7 @@ struct ModelActionBanner: View {
         .tuffGlass(RoundedRectangle(cornerRadius: PromptComposerMetrics.cornerRadius,
                                         style: .continuous), interactive: false)
         .accessibilityElement(children: .contain)
-        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .tuffTransition(.move(edge: .bottom).combined(with: .opacity))
     }
 
     private func message(for action: AppModelAction) -> String {

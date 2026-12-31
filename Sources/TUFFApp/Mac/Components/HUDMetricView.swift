@@ -13,7 +13,7 @@ struct HUDMetricView: View {
             Text(label)
                 .appFont(.caption2)
                 .textCase(.uppercase)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(TUFFDesign.secondaryTextColor)
         }
         .frame(minWidth: 56)
     }

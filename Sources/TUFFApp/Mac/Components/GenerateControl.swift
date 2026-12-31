@@ -59,7 +59,7 @@ struct GenerateControl: View {
         // Accent glass when it can send; clear glass when there is nothing to send.
         .tuffGlass(Capsule(), tint: model.canSubmit ? TUFFMacTheme.accentColor : nil,
                    highlighted: sendHovered && model.canSubmit)
-        .scaleEffect(sendHovered && model.canSubmit ? 1.03 : 1)
+        .tuffLift(sendHovered && model.canSubmit ? 1.03 : 1)
         .animation(TUFFMotion.hover, value: sendHovered)
         .onHover { sendHovered = $0 }
         .background {
@@ -74,8 +74,8 @@ struct GenerateControl: View {
         .disabled(!model.canSubmit)
         .animation(TUFFMotion.hover, value: model.canSubmit)
         .accessibilityHint(model.canRun
-            ? "Sends the prompt to the selected local model"
-            : "Loads the selected local model, then sends the prompt")
+            ? "Sends the message"
+            : "Loads the selected model, then sends the message")
     }
 
     private var loadingPill: some View {
@@ -108,9 +108,10 @@ struct GenerateControl: View {
         }
         .padding(.horizontal, 16)
         .frame(minWidth: 170, minHeight: controlHeight)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(TUFFDesign.secondaryTextColor)
         .tuffGlass(Capsule(), interactive: false)
-        .accessibilityLabel("Another chat is generating")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Another chat is running")
     }
 
     private var runningPill: some View {
