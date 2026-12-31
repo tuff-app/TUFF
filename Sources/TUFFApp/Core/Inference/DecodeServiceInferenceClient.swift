@@ -26,6 +26,8 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         var directProcess: Process?
         var engineInstallation: InferenceEngineInstallation?
         var capabilities: DecodeEngineCapabilities?
+        /// Whether the loaded model has room to check drafted tokens.
+        var checksDrafts = true
     }
 
     private let connection = Mutex(Connection())
@@ -124,6 +126,9 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
             modelPath: modelDirectory.path, maxContextTokens: maxContextTokens,
             runtimeOptions: Self.decodeRuntimeOptions(options),
             forceLogitsHead: forceLogitsHead, reportsLoadProgress: true)
+        let checksDrafts = (try? ManifestReader.resolveArchitecture(directoryURL: modelDirectory))
+            .map { Self.checksDrafts($0, expertCacheSlots: options.expertCacheSlots) } ?? true
+        connection.withLock { $0.checksDrafts = checksDrafts }
         try send(.load(request), to: handles.input)
         let event = try await Self.awaitLoadResult(
             requestID: request.requestID, responses: handles.responses, onState: onState)
@@ -343,13 +348,37 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         try? send(.cancel, to: input)
     }
 
+    /// Faster replies check drafted tokens with the chunked prompt path. On a
+    /// Gemma mixture-of-experts model that path refuses an expert cache below
+    /// 16 slots, which Auto picks when memory is tight, and the reply failed.
+    static func checksDrafts(_ architecture: ArchConfig, expertCacheSlots: Int) -> Bool {
+        architecture.family != .gemma4 || architecture.feedForwardKind != .mixtureOfExperts
+            || expertCacheSlots >= RuntimeConfiguration.minimumExpertCacheSlotsForChunkedPrefill
+    }
+
+    /// The command with drafting off when the loaded model can't check drafts.
+    static func command(_ command: DecodeServiceCommand, checksDrafts: Bool) -> DecodeServiceCommand {
+        guard !checksDrafts else { return command }
+        switch command {
+        case .generate(var request):
+            request.automaticSpeculation = false
+            return .generate(request)
+        case .generateSession(let sessionID, var request):
+            request.automaticSpeculation = false
+            return .generateSession(sessionID: sessionID, request: request)
+        default:
+            return command
+        }
+    }
+
     /// Every frame goes through here, one writer at a time, so two frames never
     /// interleave. The write uses its own duplicate of the descriptor: teardown
     /// may close the shared handle the moment the connection lock is released,
     /// and a write to a closed (or reused) descriptor would corrupt another
     /// file or crash.
     func send(_ command: DecodeServiceCommand, to input: FileHandle) throws {
-        let frame = try DecodeFrameCodec.encode(command)
+        let checksDrafts = connection.withLock { $0.checksDrafts }
+        let frame = try DecodeFrameCodec.encode(Self.command(command, checksDrafts: checksDrafts))
         try inputWriteLock.withLock {
             let descriptor = try connection.withLock { state -> Int32 in
                 guard state.input === input else {
