@@ -21,7 +21,8 @@ An accessibility and polish pass on the 14.0.0 redesign. The layout is the same,
 - Small gray text, accent text and the green "Installed" label are darker in light mode or lighter in dark mode, so they're easier to read.
 - TUFF follows Reduce Motion, Increase Contrast and Reduce Transparency in more places.
 - Notices are solid, so chat text no longer shows through the message.
-- Whole Mac access asks in TUFF's own card, and the last red and orange marks use your accent.
+- Whole Mac access asks in TUFF's own card, and the last red and orange marks use your accent, as does the typing cursor.
+- Notes in the Tools popover are no longer cut off.
 - Links to other chats show the chat's title, and tool results follow the zoom level.
 - The Current model card shows the right status for online models, and all of it can be clicked.
 

@@ -37,6 +37,11 @@ public enum AppSearchProviderKind: String, Codable, CaseIterable, Sendable, Iden
             "Searches send the query to Tavily with your API key."
         }
     }
+
+    /// Its first sentence, for the composer, where the whole note was cut off.
+    public var shortPrivacyNote: String {
+        privacyNote.range(of: ". ").map { String(privacyNote[..<$0.lowerBound]) + "." } ?? privacyNote
+    }
 }
 
 public struct AppWebResult: Equatable, Sendable {

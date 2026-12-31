@@ -339,6 +339,7 @@ public struct TUFFSwitch: View {
     @Binding var isOn: Bool
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var isHovered = false
 
     public init(isOn: Binding<Bool>) { _isOn = isOn }
@@ -360,6 +361,11 @@ public struct TUFFSwitch: View {
             .fill(isOn ? AnyShapeStyle(TUFFMacTheme.accentColor)
                        : AnyShapeStyle(dark ? Color.white.opacity(0.16) : Color.black.opacity(0.12)))
             .frame(width: 38, height: 22)
+            .overlay {
+                if contrast == .increased {
+                    Capsule().stroke(TUFFDesign.controlEdge(dark: dark, contrast: contrast), lineWidth: 1)
+                }
+            }
             .overlay(alignment: isOn ? .trailing : .leading) {
                 Circle()
                     .fill(.white)

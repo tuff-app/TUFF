@@ -103,9 +103,10 @@ struct ToolToggleControls: View {
                                 .appFont(.callout.weight(.medium))
                             Text(model.isWebSearchPaused && model.webSearchEnabled
                                  ? "Paused while offline"
-                                 : model.searchProvider.privacyNote)
+                                 : model.searchProvider.shortPrivacyNote)
                                 .appFont(.caption2)
                                 .foregroundStyle(TUFFDesign.secondaryTextColor)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     .toggleStyle(TUFFRowToggleStyle())
@@ -118,6 +119,7 @@ struct ToolToggleControls: View {
                                 Text("\(model.mcpSnapshot.enabledToolCount) enabled tool\(model.mcpSnapshot.enabledToolCount == 1 ? "" : "s") · asks before running")
                                     .appFont(.caption2)
                                     .foregroundStyle(TUFFDesign.secondaryTextColor)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                         .toggleStyle(TUFFRowToggleStyle())
@@ -130,6 +132,7 @@ struct ToolToggleControls: View {
                             Text("Spawn nested child chats for focused subtasks")
                                 .appFont(.caption2)
                                 .foregroundStyle(TUFFDesign.secondaryTextColor)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     .toggleStyle(TUFFRowToggleStyle())
@@ -141,6 +144,7 @@ struct ToolToggleControls: View {
                             Text("List, search, and read your saved chats")
                                 .appFont(.caption2)
                                 .foregroundStyle(TUFFDesign.secondaryTextColor)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     .toggleStyle(TUFFRowToggleStyle())
