@@ -184,6 +184,8 @@ struct MacAppSettings: Codable, Equatable, Sendable {
     static let minimumMigratableVersion = 7
     /// Where a settings file too old to migrate is kept.
     static let preMigrationBackupName = "mac-app-settings.before-9.0.json"
+    /// Where a settings file this build cannot read is kept.
+    static let unreadableBackupName = "mac-app-settings.unreadable.json"
     /// Settings written before per-model profiles existed belonged to Gemma 4
     /// 26B-A4B, the default model at the time. The key stays on that model so
     /// those files keep loading into the profile they described.
@@ -426,12 +428,12 @@ enum MacAppSettingsFileStore {
             .appendingPathComponent(MacAppSettings.fileName, isDirectory: false)
     }
 
-    /// Moves a settings file too old to migrate to the backup name. An
+    /// Moves a settings file this build cannot use to the backup name. An
     /// earlier backup is replaced only if it is a file or a link, never a
     /// folder. Returns whether the file was moved.
-    private static func keepTooOldFile(_ fileURL: URL, fileManager: FileManager) -> Bool {
+    private static func setAside(_ fileURL: URL, as name: String, fileManager: FileManager) -> Bool {
         let backup = fileURL.deletingLastPathComponent()
-            .appendingPathComponent(MacAppSettings.preMigrationBackupName, isDirectory: false)
+            .appendingPathComponent(name, isDirectory: false)
         var info = stat()
         if lstat(backup.path, &info) == 0 {
             let type = info.st_mode & S_IFMT
@@ -452,7 +454,7 @@ enum MacAppSettingsFileStore {
                 // nine keys decode with a hard `decode` and a newer build is
                 // entitled to have moved any of them. Decoding first threw on
                 // exactly the files this branch exists to protect, and the throw
-                // reached the `catch` below, which deletes the file - so an older
+                // reached the `catch` below, so an older
                 // build silently replaced a newer one's settings with its own
                 // defaults. A version gate that cannot survive a schema change
                 // gates nothing.
@@ -470,7 +472,8 @@ enum MacAppSettingsFileStore {
                 // If the file cannot be kept, it is left in place and this
                 // launch runs on defaults, as for a newer version.
                 guard stamp.version >= MacAppSettings.minimumMigratableVersion else {
-                    guard keepTooOldFile(fileURL, fileManager: fileManager) else {
+                    guard setAside(fileURL, as: MacAppSettings.preMigrationBackupName,
+                                   fileManager: fileManager) else {
                         return MacAppSettings(modelProfiles: [
                             profileKey: .defaults(for: profileKey)
                         ])
@@ -489,7 +492,13 @@ enum MacAppSettingsFileStore {
                 }
                 return settings
             } catch {
-                try? fileManager.removeItem(at: fileURL)
+                // It still holds what the user wrote, such as system prompts.
+                if fileManager.fileExists(atPath: fileURL.path),
+                   !setAside(fileURL, as: MacAppSettings.unreadableBackupName, fileManager: fileManager) {
+                    return MacAppSettings(modelProfiles: [
+                        profileKey: .defaults(for: profileKey)
+                    ])
+                }
             }
         }
 

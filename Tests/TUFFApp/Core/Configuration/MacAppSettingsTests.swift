@@ -192,6 +192,26 @@ import TUFFModelCatalog
         #expect(settings == MacAppSettings())
     }
 
+    /// One value this build does not know, such as a choice a later release
+    /// added, must not cost the user their system prompts.
+    @Test func settingsThatCannotBeReadAreKeptBesideTheDefaults() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = root.appendingPathComponent("gemma4.gturbo", isDirectory: true)
+        let fileURL = MacAppSettingsFileStore.fileURL(forModelDirectory: model)
+        var settings = MacAppSettings()
+        settings.setProfile(AppModelSettingsProfile(systemPrompt: "Mine"), for: "qwen")
+        let text = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
+        let later = Data(text.replacingOccurrences(
+            of: #""appearanceMode":"system""#, with: #""appearanceMode":"sepia""#).utf8)
+        #expect(later != Data(text.utf8))
+        try later.write(to: fileURL)
+
+        #expect(MacAppSettingsFileStore.loadOrCreate(forModelDirectory: model) == MacAppSettings())
+        let backup = root.appendingPathComponent(MacAppSettings.unreadableBackupName)
+        #expect(try Data(contentsOf: backup) == later)
+    }
+
     @Test func reasoningDefaultsRoundTripPerModel() throws {
         let qwenKey = AppModelInstallDescriptor.qwen36.settingsProfileKey
         let gptKey = AppModelInstallDescriptor.descriptor(
