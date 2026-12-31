@@ -4522,6 +4522,9 @@ public final class AppModel {
                 conversationStore.setSubagentStatus(completedRun.terminalSubagentStatus, for: conversationID)
             } else if completedRun.terminalSubagentStatus == .finished {
                 conversationStore.setSidebarState(.done, for: conversationID)
+            }
+            // A sub-agent's chat gets here when the user wrote in it.
+            if completedRun.terminalSubagentStatus == .finished {
                 #if os(macOS)
                 let edits = workspaceReviews[conversationID]?.edits.count ?? 0
                 #else

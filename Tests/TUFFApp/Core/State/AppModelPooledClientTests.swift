@@ -212,6 +212,20 @@ import Testing
         await waitUntil { !model.isRunning }
         #expect(!model.isRunning && client.activeCount == 0)
         #expect(model.lastFinishedAnswer == finished, "a stopped answer did not finish")
+
+        // An answer to a message written in a sub-agent's chat counts too.
+        let childID = model.conversationStore.createSubagentConversation(
+            parentID: finished.conversationID, task: "Child task",
+            modelID: try #require(model.conversationStore.conversations.first).modelID, capabilities: .none)
+        model.conversationStore.setSubagentStatus(.finished, for: childID)
+        model.openConversation(id: childID)
+        model.autoTitleGenerationEnabled = false
+        model.promptText = "And one more thing"
+        model.run()
+        await waitUntil { client.started.count == 4 }
+        client.release(directory: first, text: "answer")
+        await waitUntil { !model.isRunning }
+        #expect(model.lastFinishedAnswer?.conversationID == childID)
     }
 
     @MainActor
