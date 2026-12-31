@@ -8,6 +8,7 @@ struct SearchSettingsView: View {
     @Bindable var model: AppModel
     @State private var keyDrafts: [AppSearchProviderKind: String] = [:]
     @State private var confirmingRemoval = false
+    @State private var confirmingWholeMac = false
     @State private var mcpBusy = false
     @State private var searchTestResult: String?
     @State private var testingSearch = false
@@ -73,7 +74,7 @@ struct SearchSettingsView: View {
                 if model.isSandboxSupported || model.runFilesInSandbox {
                     filesSandboxRows
                 }
-                FolderAccessPanel(model: model)
+                FolderAccessPanel(model: model, confirmingWholeMac: $confirmingWholeMac)
                 if !model.toolStore.folders.isEmpty {
                     Button("Remove All Folders and Delete Index…", role: .destructive) {
                         confirmingRemoval = true
@@ -137,6 +138,7 @@ struct SearchSettingsView: View {
             model.toolStore.refreshKeyPresence()
             Task { await model.refreshMCPServers() }
         }
+        .confirmsWholeMacAccess(model, isPresented: $confirmingWholeMac)
         .tuffConfirm("Remove every folder and delete the search index?",
                      isPresented: $confirmingRemoval,
                      message: "Your files are not touched. TUFF stops reading the folders "

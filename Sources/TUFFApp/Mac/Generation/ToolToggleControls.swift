@@ -7,6 +7,7 @@ import SwiftUI
 struct ToolToggleControls: View {
     @Bindable var model: AppModel
     @State private var showingFolders = false
+    @State private var confirmingWholeMac = false
     @State private var showingToolsPopover = false
     @State private var isWorkspaceHovered = false
     @State private var isToolsHovered = false
@@ -41,11 +42,22 @@ struct ToolToggleControls: View {
             .accessibilityLabel("Files")
             .accessibilityValue(filesHelp)
             .popover(isPresented: $showingFolders, arrowEdge: .bottom) {
-                FolderAccessPanel(model: model)
+                FolderAccessPanel(model: model, confirmingWholeMac: Binding(
+                    get: { confirmingWholeMac },
+                    set: { asking in
+                        // Asked over the window, like every other question,
+                        // so the popover steps aside until it is answered.
+                        if asking { showingFolders = false }
+                        confirmingWholeMac = asking
+                    }))
                     .labeledContentStyle(PopoverRowStyle())
                     .toggleStyle(TUFFRowToggleStyle())
                     .frame(width: 360)
                     .padding(16)
+            }
+            .confirmsWholeMacAccess(model, isPresented: $confirmingWholeMac)
+            .onChange(of: confirmingWholeMac) { _, asking in
+                if !asking { showingFolders = true }
             }
 
             Button {
@@ -207,8 +219,9 @@ struct ToolToggleControls: View {
 /// add, remove or stop using them. Shared by the composer and Settings.
 struct FolderAccessPanel: View {
     @Bindable var model: AppModel
+    /// Set to ask; the view holding this panel shows the question.
+    @Binding var confirmingWholeMac: Bool
     var showsToggle = true
-    @State private var confirmingWholeMac = false
 
     private var wholeMac: Bool { model.codingFolderID == AppModel.wholeMacWorkspaceID }
     private var workspaceSelection: Binding<String> {
@@ -290,12 +303,6 @@ struct FolderAccessPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .tuffConfirm("Allow Whole Mac file access?", isPresented: $confirmingWholeMac,
-                     message: "TUFF can search with Spotlight and read files the app has permission to open, including outside your selected folders. You can choose an editing mode separately.",
-                     symbol: "desktopcomputer", confirm: "Allow Read Access") {
-            model.codingFolderID = AppModel.wholeMacWorkspaceID
-            model.fileSearchEnabled = true
-        }
         .disabled(model.isRunning)
         .help(model.isRunning ? "Folder and coding permissions can be changed after the current answer finishes." : "")
         // A folder added or removed: the rows and the options under them
@@ -363,6 +370,18 @@ struct FolderAccessPanel: View {
         guard panel.runModal() == .OK else { return }
         model.toolStore.addFolders(panel.urls)
         if !model.toolStore.folders.isEmpty {
+            model.fileSearchEnabled = true
+        }
+    }
+}
+
+extension View {
+    /// The question asked before chats may read files anywhere on the Mac.
+    func confirmsWholeMacAccess(_ model: AppModel, isPresented: Binding<Bool>) -> some View {
+        tuffConfirm("Allow Whole Mac file access?", isPresented: isPresented,
+                    message: "TUFF can search with Spotlight and read files the app has permission to open, including outside your selected folders. You can choose an editing mode separately.",
+                    symbol: "desktopcomputer", confirm: "Allow Read Access") {
+            model.codingFolderID = AppModel.wholeMacWorkspaceID
             model.fileSearchEnabled = true
         }
     }
