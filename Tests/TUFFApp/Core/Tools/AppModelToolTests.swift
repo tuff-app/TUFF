@@ -264,6 +264,30 @@ import TUFFEngine
         #expect(model.workspaceEdits.map(\.id) == review.edits.map(\.id) && !review.edits.isEmpty)
     }
 
+    /// Once a continued answer calls a tool, its start belongs to that round
+    /// and isn't said again after the results.
+    @MainActor
+    @Test func aContinuedAnswerThatCallsAToolSaysItsStartOnce() async throws {
+        let client = ScriptedInferenceClient([
+            [ToolLoopFixtures.token("Let me check. "),
+             .finished(ToolLoopFixtures.diagnostics(stop: .maxTokens))],
+            ToolLoopFixtures.callRound([ToolLoopFixtures.search("swift actors")], text: "Searching."),
+            ToolLoopFixtures.answer("Found it.")])
+        let model = readyModel(client: client,
+                               transport: FixtureHTTPTransport { _ in .html(DuckDuckGoFixtures.ordinary) })
+        model.webSearchEnabled = true
+        model.promptText = "First"
+        model.run()
+        try await waitUntilIdle(model)
+        model.continueLastAnswer()
+        try await waitUntilIdle(model)
+        #expect(client.requests.map(\.assistantPrefix) == ["", "Let me check. ", ""])
+        #expect(client.requests.last?.currentRounds.map(\.content) == ["Let me check. Searching."])
+        let turn = try #require(model.conversation.last)
+        #expect(turn.toolRounds.map(\.content) == ["Let me check. Searching."])
+        #expect(turn.response == "Found it.")
+    }
+
     /// A Continue that can't start must leave the answer where it is, and its
     /// text must not reach whatever is sent next.
     @MainActor

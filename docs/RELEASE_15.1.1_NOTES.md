@@ -27,7 +27,7 @@ Security and bug fixes for the tools added in 14.0.0. I'd update if you use MCP 
 
 - If your chats are on a drive that was away when TUFF opened, they join the list when it's back. TUFF doesn't write over them.
 - If saving a chat fails once, for example on a full disk, TUFF tries again on the next change and tells you. It used to stop saving until you restarted it.
-- Continue keeps what was already written if you quit before it's done, leaves earlier file changes waiting for review alone, and counts the unfinished answer when Auto picks a context size. It turns thinking off for the rest of the answer, and isn't offered for a model that always thinks.
+- Continue keeps what was already written if you quit before it's done, leaves earlier file changes waiting for review alone, doesn't repeat the start of the answer after a tool call, and counts the unfinished answer when Auto picks a context size. It turns thinking off for the rest of the answer, and isn't offered for a model that always thinks.
 - Stop works from a sub-agent's chat.
 - A late update from a sub-agent can't change a newer answer.
 - When you approve a deletion, a version another program saves over the file at that moment is kept.

@@ -5215,6 +5215,7 @@ public final class AppModel {
             conversationStore.outputFinishedToolActivityCount = conversationStore.outputToolActivities.count
             conversationStore.outputSources = sources
             outputText = ""
+            conversationStore.outputAssistantPrefix = ""
             // The round holds its reasoning now; the answer after it is new.
             outputThinkingText = ""
             handlingAnswerRun?.currentGenerationThinking = ""

@@ -173,9 +173,13 @@ public struct AppAnswerRunner: Sendable {
                 let budget = characterBudget(request: current, diagnostics: diagnostics)
                 let started = ContinuousClock.now
                 let session = session
+                // The start of a continued answer is part of what came before
+                // the calls, not of the answer after them.
+                let content = current.assistantPrefix + visible
+                current.assistantPrefix = ""
                 let task = Task<AppToolRound, Never> {
                     await session.execute(
-                        calls: calls, thinking: thinking, content: visible,
+                        calls: calls, thinking: thinking, content: content,
                         characterBudget: budget,
                         onActivity: { activity in await sink(.toolActivity(activity)) })
                 }

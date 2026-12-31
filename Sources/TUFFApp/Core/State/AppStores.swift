@@ -463,6 +463,7 @@ public final class AppConversationStore {
         // carries it forward, and this chat may still hold earlier ones. The
         // directory goes when the chat does.
         restoreSelectedTurns()
+        outputAssistantPrefix = ""
         outputPromptText = ""
         outputImageAttachments = []
         outputDocumentAttachments = []
