@@ -172,6 +172,13 @@ enum HostServingTranslation {
             throw unsupported("an assistant message with tool calls must be followed by a tool result for each call")
         }
 
+        if let prefix, !prefix.isEmpty,
+           !final.images.isEmpty || turns.contains(where: { $0.images?.isEmpty == false }) {
+            // The renderer for chats with images has nowhere to put it, so
+            // the model would start its reply over.
+            throw unsupported("a chat with images cannot end with an assistant message to continue")
+        }
+
         let config = request.generationConfig
         return DecodeGenerationRequest(
             prompt: final.prompt,

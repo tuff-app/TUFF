@@ -1021,6 +1021,33 @@ private func post(_ port: Int, _ body: [String: Any], path: String = "/v1/chat/c
         #expect(throws: ServerRequestError.self) { try payload(a, b) }
     }
 
+    /// The renderer for chats with images can't continue a reply, and would
+    /// start over without saying so.
+    @Test func aChatWithImagesCannotEndWithAPartialReply() throws {
+        func payload(images: Bool, ending: String?) throws -> DecodeGenerationRequest {
+            let id = UUID()
+            var messages: [InferenceChatMessage] = [
+                .init(role: .user, content: "one"), .init(role: .assistant, content: "a"),
+                .init(role: .user, content: "two")]
+            if let ending { messages.append(.init(role: .assistant, content: ending)) }
+            var multimodal = messages.map { MultimodalMessage(role: $0.role, content: [.text($0.content ?? "")]) }
+            multimodal[0] = MultimodalMessage(role: .user, content: [.image(id: id), .text("one")])
+            let request = ValidatedChatRequest(
+                messages: messages, multimodalMessages: images ? multimodal : nil,
+                tools: [], stream: false, includeUsage: false,
+                generationConfig: GenerationConfig(maxNewTokens: 8, temperature: 0),
+                maximumCompletionTokens: 8)
+            return try HostServingTranslation.decodeRequest(
+                request, generationID: UUID(), maxContextTokens: 8_192,
+                runtimeOptions: DecodeRuntimeOptions(),
+                images: [id: DecodeImageAttachment(id: id, path: "/x", displayName: "x", encodedBytes: 1, sha256: "x")])
+        }
+        #expect(try payload(images: false, ending: "Well,").assistantPrefix == "Well,")
+        #expect(try payload(images: true, ending: nil).history.first?.images?.count == 1)
+        #expect(try payload(images: true, ending: "").assistantPrefix == nil)
+        #expect(throws: ServerRequestError.self) { try payload(images: true, ending: "Well,") }
+    }
+
     @Test func imagesAreReadableByTheHostUntilTheEndAndThenRemoved() async throws {
         let h = try Harness(vision: true); defer { Task { await h.finish() } }
         let server = TUFFHTTPServer(provider: h.provider)

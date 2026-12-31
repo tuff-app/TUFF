@@ -83,7 +83,8 @@ User messages in a row are joined into one, with a blank line between them, as
 long as only one of them has images. A user message straight after tool results
 starts a new turn. An assistant message with tool calls and no results is
 refused with `unsupported_value`. A final assistant message is continued rather
-than answered. `stop` strings are applied by the server and end the reply.
+than answered, except in a chat with images, where it's refused too. `stop`
+strings are applied by the server and end the reply.
 
 ## Endpoints
 
