@@ -132,6 +132,95 @@ import TUFFTestSupport
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".git/config").path))
     }
 
+    /// Runs `body` with TUFF's data folder in a fixture, where `TUFF` itself
+    /// may be a link to another place, as it is when it was moved to a drive.
+    private func withDataFolder(linked: Bool, _ body: @Sendable (URL, URL) async throws -> Void) async throws {
+        let (base, root) = try fixture()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let support = root.deletingLastPathComponent().appendingPathComponent("Application Support")
+        let data = linked ? root.appendingPathComponent("moved/TUFF") : support.appendingPathComponent("TUFF")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        if linked {
+            try FileManager.default.createSymbolicLink(at: support.appendingPathComponent("TUFF"), withDestinationURL: data)
+        }
+        try Data("{}".utf8).write(to: data.appendingPathComponent("mcp.json"))
+        let previous = ProcessInfo.processInfo.environment["TUFF_APPLICATION_SUPPORT_ROOT"]
+        setenv("TUFF_APPLICATION_SUPPORT_ROOT", support.path, 1)
+        defer {
+            if let previous { setenv("TUFF_APPLICATION_SUPPORT_ROOT", previous, 1) }
+            else { unsetenv("TUFF_APPLICATION_SUPPORT_ROOT") }
+        }
+        try await body(root, data)
+    }
+
+    @Test func aMovedDataFolderCannotBeWritten() async throws {
+        try await withDataFolder(linked: true) { root, data in
+            let files = AppWorkspaceFiles(root: root.path)
+            #expect(throws: AppWorkspaceFiles.Failure.self) { try files.write("moved/TUFF/mcp.json", content: "x") }
+            #expect(throws: AppWorkspaceFiles.Failure.self) { try files.write("moved/TUFF/new.json", content: "x") }
+            #expect(throws: AppWorkspaceFiles.Failure.self) { try files.delete("moved/TUFF/mcp.json") }
+            let config = try String(contentsOf: data.appendingPathComponent("mcp.json"), encoding: .utf8)
+            #expect(config == "{}")
+            try files.write("moved/other.txt", content: "fine")
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func aWorkspaceInsideTheDataFolderCannotBeWritten(linked: Bool) async throws {
+        try await withDataFolder(linked: linked) { _, data in
+            #expect(canonicalPath(data.path) == data.path)
+            #expect(throws: AppWorkspaceFiles.Failure.self) {
+                try AppWorkspaceFiles(root: data.path).write("mcp.json", content: "x")
+            }
+            let inner = data.appendingPathComponent("Chats")
+            try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+            #expect(throws: AppWorkspaceFiles.Failure.self) {
+                try AppWorkspaceFiles(root: inner.path).write("conversations.json", content: "x")
+            }
+        }
+    }
+
+    @Test(.enabled(if: laneSwitch("TUFF_COMMAND_SANDBOX_TEST")))
+    func commandsCannotWriteAMovedDataFolder() async throws {
+        try await withDataFolder(linked: true) { root, data in
+            for command in ["echo x > moved/TUFF/mcp.json", "mv moved/TUFF moved/old", "mv moved away"] {
+                await #expect(throws: AppCommandFailure.self) {
+                    try await AppWorkspaceCommand(root: root.path, allowWrite: true, allowNetwork: false).run(command)
+                }
+            }
+            let config = try String(contentsOf: data.appendingPathComponent("mcp.json"), encoding: .utf8)
+            #expect(config == "{}")
+        }
+    }
+
+    /// A save that lands while a reviewed deletion is being applied is newer
+    /// than what the person agreed to delete. It must still be there after.
+    @Test func aReviewedDeletionNeverLosesANewerSave() throws {
+        let (base, root) = try fixture()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let files = AppWorkspaceFiles(root: root.path)
+        let target = root.appendingPathComponent("draft.txt"), staged = root.appendingPathComponent("staged.txt")
+        var lost = 0
+        for attempt in 0..<2_000 {
+            try? FileManager.default.removeItem(at: target)
+            try Data("old".utf8).write(to: target)
+            try Data("new".utf8).write(to: staged)
+            DispatchQueue.concurrentPerform(iterations: 2) { side in
+                if side == 0 {
+                    try? files.delete("draft.txt", matching: "old")
+                } else {
+                    usleep(UInt32(attempt % 60))
+                    rename(staged.path, target.path)
+                }
+            }
+            if (try? String(contentsOf: target, encoding: .utf8)) != "new" { lost += 1 }
+        }
+        #expect(lost == 0)
+        let left = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        #expect(left == ["draft.txt"])
+    }
+
     @Test func fileCapabilitiesAreIndependent() throws {
         let write = AppToolCall(id: "w", name: "write_file", arguments: .object([
             "path": .string("x"), "content": .string("content")]))

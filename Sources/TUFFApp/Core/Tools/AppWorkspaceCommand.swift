@@ -95,9 +95,6 @@ struct AppWorkspaceCommand: Sendable {
             // A home folder or Whole Mac workspace contains TUFF's own
             // configuration: mcp.json, MCP approvals, settings, chats. The
             // model's tools must not be able to rewrite what governs them.
-            let rawSupport = TUFFApplicationDirectories.applicationSupportURL()
-                .standardizedFileURL.path
-            let support = canonicalPath(rawSupport) ?? rawSupport
             let rawPrefs = (NSHomeDirectory() as NSString)
                 .appendingPathComponent("Library/Preferences/\(TUFFApplicationDirectories.preferencesSuiteName()).plist")
             let prefs = canonicalPath(rawPrefs) ?? rawPrefs
@@ -124,8 +121,9 @@ struct AppWorkspaceCommand: Sendable {
                 args += ["-D", "\(param)=\(path)"]
                 profile += "\n(deny file-write* (subpath (param \"\(param)\")))"
             }
-            let supportVariants = support.hasPrefix("/System/Volumes/Data/")
-                ? [support] : [support, "/System/Volumes/Data" + support]
+            let supportVariants = AppWorkspaceFiles.protectedFolders().flatMap {
+                $0.hasPrefix("/System/Volumes/Data/") ? [$0] : [$0, "/System/Volumes/Data" + $0]
+            }
             let prefsVariants = prefs.hasPrefix("/System/Volumes/Data/")
                 ? [prefs] : [prefs, "/System/Volumes/Data" + prefs]
             for path in supportVariants { denySubpath(path); collectParents(of: path) }
